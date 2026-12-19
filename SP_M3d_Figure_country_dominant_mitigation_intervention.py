@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-"""Plot the country-level dominant mitigation intervention in Figure 3d.
+"""Plot Figure 3d: country-level dominant mitigation intervention.
 
-This plotter requires a prepared country intervention CSV. Missing
+This plotter consumes the standardized S5.8.3 country source table.  Missing
 rankings and unmatched geometries remain grey and are written to an explicit
-join audit. No country is assigned a fallback intervention.
+join audit; no country is assigned a fallback intervention.
 """
 from __future__ import annotations
+from config_paths import get_data_path, get_input_base
 
 import argparse
 import ast
@@ -23,23 +24,16 @@ from matplotlib.patches import Patch
 import numpy as np
 import pandas as pd
 
-from config_paths import get_data_path, require_results_child, workflow_output
+from config_paths import get_src_base
+from S5_8_3_prepare_country_dominant_mitigation_intervention import (
+    ALLOWED_OUTPUT_ROOT,
+    DEFAULT_OUTPUT_DIR,
+    EXPECTED_STRATEGY_KINDS,
+    STRATEGY_METADATA,
+    ensure_output_child,
+)
 
 
-# Preserve the legend order and the configured location of existing country tables.
-STRATEGY_METADATA = {
-    "ruminant_reduction": {"display_name": "Reduce ruminant", "color": "#911c43"},
-    "losses_ratio": {"display_name": "Reduce waste", "color": "#fb9a99"},
-    "yield_rate": {"display_name": "Improve yield rate", "color": "#e4754f"},
-    "feed_intensity": {"display_name": "Improve feed efficiency", "color": "#fdb75c"},
-    "enteric_fermentation_management": {"display_name": "Enteric fermentation management", "color": "#5c509d"},
-    "manure_management": {"display_name": "Manure management", "color": "#0868ac"},
-    "crop_residue_soil_management": {"display_name": "Crop residue+soil management", "color": "#2bafd7"},
-    "rice_cultivation": {"display_name": "Rice management", "color": "#7bccc4"},
-    "fertilizer_efficiency": {"display_name": "Improve nitrogen efficiency", "color": "#ccebc5"},
-}
-EXPECTED_STRATEGY_KINDS = tuple(STRATEGY_METADATA)
-DEFAULT_OUTPUT_DIR = workflow_output("s58_prepare")
 DEFAULT_INPUT_DATA = DEFAULT_OUTPUT_DIR / "figure3d_country_dominant_intervention.csv"
 DEFAULT_FIGURE_DIR = DEFAULT_OUTPUT_DIR / "figure"
 DEFAULT_REGION_DICTIONARY = Path(get_data_path('dict_v3_path'))
@@ -206,6 +200,34 @@ def prepare_geometry_join(
     ].map(_name_key)
 
     prepared_world = world.copy()
+    # The bundled legacy layer has a single pre-2011 Sudan. Split only its
+    # original footprint using the project's South Sudan boundary.
+    split_sudan = False
+    if shape_iso_col and "728" in set(prepared_source["_m49"]):
+        codes = world[shape_iso_col].map(_iso3)
+        if "SDN" in set(codes) and not codes.isin(["SSD", "SDS"]).any():
+            boundary = Path(get_input_base()) / "Land/Forest_target/south_sudan_legacy_boundary.geojson"
+            south = gpd.read_file(boundary).to_crs(world.crs).geometry.iloc[0]
+            sudan = world.loc[codes.eq("SDN")]
+            if len(sudan) == 1 and sudan.geometry.iloc[0].contains(south.representative_point()):
+                piece = sudan.copy()
+                piece[shape_name_col] = "South Sudan"
+                piece[shape_iso_col] = "SSD"
+                footprint = sudan.geometry.iloc[0]
+                # Older GEOS versions can raise a floating-point flag on valid polygons.
+                # Check the overlay geometry and conservation before using either part.
+                with np.errstate(invalid="ignore"):
+                    southern = footprint.intersection(south, grid_size=1e-9)
+                    northern = footprint.difference(south, grid_size=1e-9)
+                    overlap = northern.intersection(southern).area
+                if (not all(g.is_valid and not g.is_empty for g in (southern, northern))
+                        or not np.isclose(overlap, 0., atol=1e-8)
+                        or not np.isclose(southern.area + northern.area, footprint.area, rtol=1e-8)):
+                    raise ValueError("The Sudan boundary split did not preserve the original footprint")
+                piece.geometry = [southern]
+                prepared_world.at[sudan.index[0], "geometry"] = northern
+                prepared_world = pd.concat([prepared_world, piece], ignore_index=True)
+                split_sudan = True
     prepared_world["_shape_name"] = prepared_world[shape_name_col].fillna("").astype(str)
     prepared_world["_shape_name_key"] = prepared_world["_shape_name"].map(_name_key)
     prepared_world["_shape_iso3"] = (
@@ -265,6 +287,11 @@ def prepare_geometry_join(
         "geometry_record_count",
     ]
     audit = prepared_source[audit_columns].copy()
+    audit["boundary_source"] = "world_polygon"
+    if split_sudan:
+        audit.loc[prepared_source["_m49"].isin(["728", "729"]), "boundary_source"] = (
+            "world_polygon split with south_sudan_legacy_boundary.geojson"
+        )
 
     source_for_join = prepared_source.drop(
         columns=[
@@ -320,53 +347,52 @@ def plot_figure3d(
     simplify_tolerance_degrees: float = 0.05,
 ) -> Dict[str, Path]:
     output_stem.parent.mkdir(parents=True, exist_ok=True)
+    fig, ax = plt.subplots(figsize=(FIGURE_WIDTH_IN, FIGURE_HEIGHT_IN))
+    draw_country_map(ax, joined, title, simplify_tolerance_degrees)
+    fig.subplots_adjust(left=0.035, right=0.995, top=0.93, bottom=0.06)
+
+    outputs = {
+        "png": output_stem.with_suffix(".png"),
+        "svg": output_stem.with_suffix(".svg"),
+        "pdf": output_stem.with_suffix(".pdf"),
+    }
+    for path in outputs.values():
+        fig.savefig(path, dpi=dpi, bbox_inches="tight")
+    plt.close(fig)
+    return outputs
+
+
+def draw_country_map(ax, joined, title, simplify_tolerance_degrees=0.05, *, legend=True):
     tolerance = float(simplify_tolerance_degrees)
     if tolerance < 0:
         raise ValueError("simplify_tolerance_degrees must be non-negative")
     rendered = joined.copy()
     if tolerance > 0:
-        rendered.geometry = rendered.geometry.simplify(
-            tolerance,
-            preserve_topology=True,
-        )
-    fig, ax = plt.subplots(figsize=(FIGURE_WIDTH_IN, FIGURE_HEIGHT_IN))
-    rendered.plot(ax=ax, color=NO_DATA_COLOR, edgecolor="white", linewidth=0.18)
-
-    selected = rendered[
-        rendered.get(
-            "dominant_strategy_kind", pd.Series("", index=rendered.index)
-        )
-        .fillna("")
-        .astype(str)
-        .isin(EXPECTED_STRATEGY_KINDS)
-    ].copy()
-    if not selected.empty:
-        selected["_plot_color"] = selected["dominant_strategy_kind"].map(
-            {
-                kind: str(STRATEGY_METADATA[kind]["color"])
-                for kind in EXPECTED_STRATEGY_KINDS
-            }
-        )
-        selected.plot(
-            ax=ax,
-            color=selected["_plot_color"],
-            edgecolor="white",
-            linewidth=0.18,
-        )
-    rendered.boundary.plot(ax=ax, color=LAND_EDGE_COLOR, linewidth=0.22)
+        # Use a finer resolution for islands where simplification merges rings.
+        # If that also fails, keep the original geometry for those features.
+        pending = rendered.index
+        for resolution in (tolerance, tolerance / 5):
+            with np.errstate(invalid="ignore"):
+                candidates = joined.loc[pending, "geometry"].simplify(resolution, preserve_topology=True)
+            usable = candidates.is_valid & ~candidates.is_empty
+            rendered.loc[candidates.index[usable], "geometry"] = candidates[usable]
+            pending = candidates.index[~usable]
+            if pending.empty:
+                break
+        if len(pending):
+            print(f"[SP_M3D] kept original boundaries for {len(pending)} features")
+    if not rendered.is_valid.all() or rendered.is_empty.any():
+        raise ValueError("Invalid or empty country polygons")
+    palette = {k: meta["color"] for k, meta in STRATEGY_METADATA.items()}
+    colors = rendered["dominant_strategy_kind"].map(palette).fillna(NO_DATA_COLOR)
+    rendered.plot(ax=ax, color=colors, edgecolor=LAND_EDGE_COLOR, linewidth=0.22)
     _style_axes(ax, rendered.total_bounds)
     ax.set_xlabel("")
     ax.set_ylabel("")
-    ax.text(
-        0.01,
-        0.018,
-        title,
-        transform=ax.transAxes,
-        ha="left",
-        va="bottom",
-        fontsize=8,
-        fontweight="bold",
-    )
+    ax.set_title(title, loc="left", weight="bold", fontsize=10, pad=7, color="#172E3E")
+    ax.set_title("Grey indicates no modeled winner", loc="right", color="#546779", fontsize=7.5, pad=7)
+    if not legend:
+        return
     legend_handles = [
         Patch(
             facecolor=str(STRATEGY_METADATA[kind]["color"]),
@@ -388,18 +414,6 @@ def plot_figure3d(
         labelspacing=0.45,
         borderaxespad=0.0,
     )
-    fig.subplots_adjust(left=0.035, right=0.995, top=0.995, bottom=0.06)
-
-    outputs = {
-        "png": output_stem.with_suffix(".png"),
-        "svg": output_stem.with_suffix(".svg"),
-        "pdf": output_stem.with_suffix(".pdf"),
-    }
-    fig.savefig(outputs["png"], dpi=int(dpi))
-    fig.savefig(outputs["svg"], format="svg")
-    fig.savefig(outputs["pdf"], format="pdf")
-    plt.close(fig)
-    return outputs
 
 
 def _build_arg_parser() -> argparse.ArgumentParser:
@@ -426,7 +440,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[Iterable[str]] = None) -> Path:
     args = _build_arg_parser().parse_args(list(argv) if argv is not None else None)
-    output_dir = require_results_child(Path(args.output_dir))
+    output_dir = ensure_output_child(Path(args.output_dir))
     output_dir.mkdir(parents=True, exist_ok=True)
     source = _load_source(Path(args.input_data).expanduser().resolve())
     region_path = Path(args.region_dictionary).expanduser().resolve()

@@ -297,6 +297,14 @@ def summarize_market_balance_frame(
         "physical_balance_residual_t",
         "shortage_rate",
     ]
+    # Older ledgers predate explicit surplus. A current ledger must report both fields.
+    surplus_columns = {"primary_product_surplus_t", "total_accounted_use_t"}
+    has_surplus = bool(surplus_columns.intersection(work.columns))
+    if has_surplus:
+        if not surplus_columns.issubset(work.columns):
+            error = "market balance diagnostics contain an incomplete primary surplus account"
+            return _default_market_summary(error), error
+        numeric_cols.extend(sorted(surplus_columns))
     for col in numeric_cols:
         work[col] = pd.to_numeric(work[col], errors="coerce")
     finite_mask = np.isfinite(work[numeric_cols].to_numpy(dtype=float))
@@ -323,9 +331,10 @@ def summarize_market_balance_frame(
     q_excess = work["excess_t"].to_numpy(dtype=float)
 
     calc_total_use = q_demand + q_bioenergy
-    calc_regional = q_supply + q_net_import - q_demand - q_bioenergy
+    q_surplus = work["primary_product_surplus_t"].to_numpy(dtype=float) if has_surplus else 0.0
+    calc_regional = q_supply + q_net_import - q_demand - q_bioenergy - q_surplus
     calc_clearing = q_net_import + q_excess - q_shortage
-    calc_physical = q_supply + q_shortage - q_excess - q_demand - q_bioenergy
+    calc_physical = q_supply + q_shortage - q_excess - q_demand - q_bioenergy - q_surplus
     scale = np.maximum.reduce(
         [
             np.abs(q_supply),
@@ -344,6 +353,11 @@ def summarize_market_balance_frame(
         "global_clearing_residual_t": calc_clearing,
         "physical_balance_residual_t": calc_physical,
     }
+    if has_surplus:
+        if (q_surplus < -allowed).any():
+            error = "market balance diagnostics contain negative primary product surplus"
+            return _default_market_summary(error), error
+        declared_fields["total_accounted_use_t"] = calc_total_use + q_surplus
     for col, calculated in declared_fields.items():
         declared = work[col].to_numpy(dtype=float)
         mismatch = np.abs(declared - calculated) > allowed

@@ -57,6 +57,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--keep-existing-runs", action="store_false", dest="clear_existing_runs")
     parser.add_argument("--max-runs", type=int, default=None)
     parser.add_argument("--samples", type=int, default=None)
+    parser.add_argument("--figure4-details", action="store_true",
+                        help="Retain the country/process/item reports required for Figure 4c,d.")
     parser.add_argument("--base-reference-dir", type=str,
                         help="Accepted matching BASE shared by all batches.")
     parser.add_argument("--ef-intensity-baseline-emissions-csv", type=str, default=None)
@@ -136,6 +138,11 @@ def _apply_overrides(
             resolved["max_runs"] = int(args.max_runs)
         if args.samples is not None:
             resolved["samples"] = int(args.samples)
+        if getattr(args, "figure4_details", False):
+            if not args.output_dir:
+                raise ValueError("Specify a separate --output-dir for Figure 4 detailed batches")
+            resolved["fast_emis_only"] = False
+            resolved["save_per_run_dirs"] = True
         if args.base_reference_dir:
             resolved.setdefault("override_cfg", {})["base_reference_dir"] = args.base_reference_dir
         if args.ef_intensity_baseline_emissions_csv:
