@@ -1,6 +1,4 @@
 import pandas as pd
-import numpy as np
-import matplotlib.pyplot as plt
 import os
 
 
@@ -12,9 +10,6 @@ INPUT_FILE = 'input/Price_Cost/Cost/macc_results_raw_AGRICULTURE.csv'
 # Output file configuration
 # Combined CSV path
 OUTPUT_CSV = 'input/Price_Cost/Cost/MACC_Final_Data.csv'
-# Figure directory, extracted automatically from the file path
-OUTPUT_IMG_PATH_TEMPLATE = 'input/Price_Cost/Cost/PNG/MACC_Agriculture_Final.png'
-
 # Target year must be filtered to prevent duplicate accumulation.
 TARGET_YEAR = 2030 
 
@@ -95,16 +90,6 @@ def match_ag_tech(tech_name):
 # 3. Main program logic
 
 if __name__ == "__main__":
-    # 0. Prepare paths.
-    # Extract PNG directory: 'input/Price_Cost/Cost/PNG'.
-    img_dir = os.path.dirname(OUTPUT_IMG_PATH_TEMPLATE)
-    # Extract filename prefix: 'MACC_Agriculture_Final'.
-    img_name_prefix = os.path.splitext(os.path.basename(OUTPUT_IMG_PATH_TEMPLATE))[0]
-    
-    if not os.path.exists(img_dir):
-        print(f"Created figure directory: {img_dir}")
-        os.makedirs(img_dir)
-        
     # 1. Read files.
     print(f"Reading file: {INPUT_FILE}")
     if not os.path.exists(INPUT_FILE):
@@ -151,80 +136,3 @@ if __name__ == "__main__":
     
     print(f"Saving country summary CSV to: {OUTPUT_CSV}")
     macc_all.to_csv(OUTPUT_CSV, index=False)
-
-    
-    # 6. Batch plotting: main changes
-    
-    # Get all countries.
-    unique_countries = macc_all[country_col].unique()
-    print(f"Detected {len(unique_countries)} countries; starting batch plotting...")
-    
-    # Use consistent colors across countries.
-    all_processes = macc_all['Process'].unique()
-    colors = plt.cm.tab20(np.linspace(0, 1, len(all_processes)))
-    global_color_map = dict(zip(all_processes, colors))
-    
-    count = 0
-    for country in unique_countries:
-        # Extract country data.
-        country_data = macc_all[macc_all[country_col] == country].copy()
-        
-        # Ensure cost ordering, required for plotting.
-        country_data = country_data.sort_values(by='Unit_Cost')
-        
-        # Recalculate cumulative plotting positions: Width and Left.
-        # Calculate for the current country only.
-        country_data['Cumulative_Reduction'] = country_data['Reduction_potential'].cumsum()
-        country_data['Width'] = country_data['Reduction_potential']
-        country_data['Left'] = country_data['Cumulative_Reduction'] - country_data['Width']
-        
-        # Skip plots for negligible data, such as near-zero abatement.
-        if country_data['Reduction_potential'].sum() < 0.001:
-            continue
-            
-        # Plot.
-        plt.figure(figsize=(12, 8))
-        
-        for proc in country_data['Process'].unique():
-            subset = country_data[country_data['Process'] == proc]
-            plt.bar(
-                subset['Left'], 
-                subset['Unit_Cost'], 
-                width=subset['Width'], 
-                align='edge', 
-                color=global_color_map[proc], 
-                edgecolor='black', 
-                linewidth=0.3,
-                label=proc,
-                alpha=0.9
-            )
-            
-        plt.axhline(0, color='black', linewidth=1.2)
-        plt.xlabel('Cumulative Emission Reduction (MtCO2e)', fontsize=12, fontweight='bold')
-        plt.ylabel('Marginal Abatement Cost ($/tCO2e)', fontsize=12, fontweight='bold')
-        plt.title(f'Agriculture MACC: {country} ({TARGET_YEAR})', fontsize=14)
-        
-        # Deduplicate legend entries.
-        handles, labels = plt.gca().get_legend_handles_labels()
-        by_label = dict(zip(labels, handles))
-        plt.legend(by_label.values(), by_label.keys(), title='Process', bbox_to_anchor=(1.02, 1), loc='upper left')
-        
-        plt.grid(True, axis='y', linestyle='--', alpha=0.3)
-        plt.tight_layout()
-        
-        # Save.
-        # Filename format: MACC_Agriculture_Final_China.png.
-        # Handle special characters in country names, such as slashes/spaces.
-        safe_country_name = str(country).replace('/', '_').replace(' ', '_')
-        file_name = f"{img_name_prefix}_{safe_country_name}.png"
-        save_path = os.path.join(img_dir, file_name)
-        
-        plt.savefig(save_path, dpi=150, bbox_inches='tight')
-        plt.close() # Close the plot to free memory.
-        
-        count += 1
-        if count % 10 == 0:
-            print(f"Generated {count} figures...")
-            
-    print(f"\n>>> All done. Generated {count} country MACC figures.")
-    print(f"Figures saved to: {img_dir}/")

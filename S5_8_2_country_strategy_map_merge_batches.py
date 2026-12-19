@@ -650,7 +650,6 @@ def main() -> None:
             metric="domestic",
             require_v2_provenance=True,
             strict=strict,
-            plot=False,
         ),
         source_files=(
             merged_dir / "country_strategy_long.csv",

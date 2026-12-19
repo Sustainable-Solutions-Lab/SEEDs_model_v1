@@ -107,7 +107,7 @@ def workflow_commands(key: str, args: argparse.Namespace, output: Path) -> tuple
     elif key == "s59":
         selection = ["--mode", args.mode, "--cases", args.cases]
         worker.extend([*selection, "--no-clear-existing-runs", "--stop-on-error", "--threads", str(args.cpus)])
-        merge.extend([*selection, "--plot", *args.reference_args])
+        merge.extend([*selection, *args.reference_args])
 
     worker_body = ['batch_index="${1:-${SLURM_ARRAY_TASK_ID:?missing batch index}}"']
     if worker_exports:
@@ -120,10 +120,7 @@ def workflow_commands(key: str, args: argparse.Namespace, output: Path) -> tuple
         merged = output / settings("workflows","S5_8_2_country_strategy_map_merge_batches")["merged_subdir"]
         merge_commands.append(["S5_8_3_prepare_country_dominant_mitigation_intervention.py",
                                "--input-dir", str(merged), "--output-dir", str(merged / "figure3d"),
-                               "--metric", "domestic", "--strict", "--plot"])
-    if key == "fig2":
-        merge_commands.append(["SP_M2_Figure_contour.py", "--results", str(output / "figure2_results.csv"),
-                               "--output-dir", str(output / "figure")])
+                               "--metric", "domestic", "--strict"])
     if spec.panel_summary:
         merge_commands.append([spec.panel_summary, "--output-dir", str(output)])
     merge_body = [f"{args.python_command} {shlex.join(command)}" for command in merge_commands]
@@ -283,11 +280,11 @@ def main() -> int:
         driver = spec.worker.replace("_batches.py", ".py")
         files = [driver]
     if key == "s59":
-        files.extend(["figure3_results.py", "SP_M3a_Figure_macc_stock_v3.1.py",
+        files.extend(["figure3_results.py",
                       "S5_9_3_figure3.py", "S5_7_3_strategy_macc_cdr_price.py"])
     if key == "fig2":
         files.extend(["figure2_data.py", "S5_3_1_sensitivity_panel_yield_ef.py",
-                      "S5_3_5_figure2_references.py", "SP_M2_Figure_contour.py"])
+                      "S5_3_5_figure2_references.py"])
     if key == "s58":
         files.append("S5_8_3_prepare_country_dominant_mitigation_intervention.py")
     required = [MODEL_DIR / name for name in files if name] + [
@@ -374,7 +371,7 @@ def main() -> int:
                                    "--mode", args.mode, "--threads", str(args.cpus), *args.reference_args])
         scripts["prices"] = ["tiers=(low medium high)",
             f'exec {args.python_command} {common_price} --prices-only --cases "${{tiers[SLURM_ARRAY_TASK_ID-1]}}"']
-        scripts["figure"] = [f"exec {args.python_command} {common_price} --use-prices"]
+        scripts["tables"] = [f"exec {args.python_command} {common_price} --use-prices"]
     for stage, body in scripts.items():
         (run_dir / f"{stage}.sh").write_text("\n".join([*header, *body, ""]), encoding="utf-8")
 
@@ -422,7 +419,7 @@ def main() -> int:
 
     if args.with_prices:
         add_stage("prices", "prices", array="1-3", after=("merge",))
-        add_stage("figure", "figure", after=("prices",))
+        add_stage("tables", "tables", after=("prices",))
 
     plan = run_dir / "submission_plan.json"
     plan.write_text(json.dumps(stages, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

@@ -30,8 +30,6 @@ import hashlib
 import json
 import math
 import os
-import subprocess
-import sys
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -46,7 +44,6 @@ from config_paths import get_code_root, get_results_base, require_results_child
 CODE_ROOT = Path(get_code_root())
 ALLOWED_OUTPUT_ROOT = (CODE_ROOT / "output").resolve()
 DEFAULT_OUTPUT_ROOT = workflow_output('s59')
-PLOT_SCRIPT = Path(__file__).resolve().with_name("SP_M3a_Figure_macc_stock_v3.1.py")
 
 COST_DATABASE_VERSION = "v2.0-2026-09-04"
 COST_DATABASE_SHA256 = "7ad8e7545cfeeb43ed5255c3410dab6ef116190077c44e6a3350eb536f7b0102"
@@ -667,11 +664,10 @@ def _combine_workbooks(
     panel_dirs: Optional[Mapping[str, Path]] = None,
     targets: Mapping[str, float],
     priced_targets: Sequence[float] = (),
-) -> Tuple[Path, float]:
+) -> Path:
     target = output_root / "03_figure_input" / f"Figure3_abc_{mode}_v2.xlsx"
     target.parent.mkdir(parents=True, exist_ok=True)
     provenance: List[Dict[str, object]] = []
-    max_baseline = 0.0
     curves, brackets = [], []
     with pd.ExcelWriter(target, engine="openpyxl") as writer:
         for case in cases:
@@ -689,7 +685,6 @@ def _combine_workbooks(
             baseline = float(readiness["baseline_total_co2eq_gt"])
             if not math.isclose(baseline, float(status["afolu_emissions_gt_co2eq_yr"]), abs_tol=1e-8):
                 raise ValueError(f"MACC and BASE emissions disagree for {case.scenario}")
-            max_baseline = max(max_baseline, baseline)
             prices = {}
             for name, target_gt in targets.items():
                 if target_gt in priced_targets:
@@ -717,55 +712,7 @@ def _combine_workbooks(
         for tab, values in tables.items():
             values.to_excel(writer, sheet_name=tab, index=False)
             values.to_csv(target.with_name(f"Figure3_{mode}{tab}.csv"), index=False)
-    return target, max_baseline
-
-
-def _run_plot(
-    output_root: Path,
-    workbook: Path,
-    cases: Sequence[PanelCase],
-    *,
-    mode: str,
-    max_baseline: float,
-    country_data: Optional[Path] = None,
-) -> Tuple[Path, Path]:
-    y_max = max(22.0, 3.0 * math.ceil((max_baseline + 0.25) / 3.0))
-    stem = f"Figure3_abc_{mode}_v2" if country_data is None else f"Figure3_abcd_{mode}"
-    command = [
-        sys.executable,
-        "-B",
-        str(PLOT_SCRIPT),
-        "--input-xlsx",
-        str(workbook),
-        "--sheets",
-        ",".join(case.sheet for case in cases),
-        "--titles",
-        ",".join(case.title for case in cases),
-        "--output-stem",
-        stem,
-        "--y-max",
-        str(y_max),
-    ]
-    if country_data is not None:
-        command.extend(["--country-data", str(country_data)])
-    env = os.environ.copy()
-    env["NZF_OUTPUT_DIR"] = str(output_root)
-    completed = subprocess.run(
-        command,
-        cwd=str(Path(__file__).resolve().parent),
-        env=env,
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    log_dir = output_root / "logs"
-    log_dir.mkdir(parents=True, exist_ok=True)
-    (log_dir / f"plot_{mode}.stdout.log").write_text(completed.stdout, encoding="utf-8")
-    (log_dir / f"plot_{mode}.stderr.log").write_text(completed.stderr, encoding="utf-8")
-    if completed.returncode != 0:
-        raise RuntimeError(f"Figure 3 plot failed with exit code {completed.returncode}: {completed.stderr}")
-    plot_dir = output_root / "Plot" / "Fig3"
-    return plot_dir / f"{stem}.png", plot_dir / f"{stem}.svg"
+    return target
 
 
 def _target_token(value: float) -> str:
@@ -895,14 +842,12 @@ def _write_run_manifest(
         "input_audit": bool(args.input_audit),
         "module_smoke": bool(args.module_smoke),
         "solver_smoke": bool(args.solver_smoke),
-        "plot": bool(args.plot),
         "cdr_targets_gt": list(args.cdr_target or []),
         "reference_emissions_gt": fig3.references(args),
         "cost_database_version": COST_DATABASE_VERSION,
         "cost_database_sha256": COST_DATABASE_SHA256,
         "source_files": {
             str(Path(__file__).name): _sha256(Path(__file__).resolve()),
-            str(PLOT_SCRIPT.name): _sha256(PLOT_SCRIPT),
             "figure3_results.py": _sha256(Path(fig3.__file__)),
         },
     }
@@ -929,7 +874,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=defaults["solver_smoke"],
         help="Solve one additional reference per selected tier before the intervention design.",
     )
-    parser.add_argument("--plot", action=argparse.BooleanOptionalAction, default=defaults["plot"])
     parser.add_argument(
         "--cdr-target",
         action="append",
@@ -1009,8 +953,8 @@ def run_full_chain(args: argparse.Namespace) -> int:
         if args.mode == "preflight":
             _add_check(
                 rows,
-                component="figure",
-                check="combine_and_plot",
+                component="tables",
+                check="combined_workbook",
                 passed=None,
                 message="preflight has no solved MACC workbook",
             )
@@ -1035,7 +979,7 @@ def run_full_chain(args: argparse.Namespace) -> int:
                     threads=int(args.threads),
                     stop_on_error=bool(args.stop_on_error),
                 )
-            workbook, max_baseline = _combine_workbooks(
+            workbook = _combine_workbooks(
                 output_root,
                 cases,
                 mode=args.mode,
@@ -1044,37 +988,17 @@ def run_full_chain(args: argparse.Namespace) -> int:
             )
             _add_check(
                 rows,
-                component="figure",
+                component="tables",
                 check="combined_workbook",
                 passed=workbook.exists(),
                 observed=str(workbook),
                 expected="existing workbook",
             )
-            if args.plot:
-                png_path, svg_path = _run_plot(
-                    output_root,
-                    workbook,
-                    cases,
-                    mode=args.mode,
-                    max_baseline=max_baseline,
-                )
-                _add_check(
-                    rows,
-                    component="figure",
-                    check="png_and_svg",
-                    passed=png_path.exists() and svg_path.exists(),
-                    observed=f"{png_path};{svg_path}",
-                    expected="PNG and SVG",
-                )
-            else:
-                _add_check(rows, component="figure", check="plot", passed=None)
-
-
         else:
             _add_check(
                 rows,
-                component="figure",
-                check="combine_and_plot",
+                component="tables",
+                check="combined_workbook",
                 passed=False,
                 message="skipped because upstream validation failed",
             )

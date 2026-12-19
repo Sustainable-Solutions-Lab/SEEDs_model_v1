@@ -214,8 +214,6 @@ def main(argv=None):
     summary.to_csv(out / "quartile_summary.csv", index=False)
     curves.to_csv(out / "emission_histograms.csv", index=False)
     (out / "audit.json").write_text(json.dumps(dict(info, levels_gt=levels), indent=2, ensure_ascii=False) + "\n")
-    from SP_M4_Figure4 import render
-    render(shares, summary, curves, levels, info, out, prefix)
     print(f"[Figure 4] {prefix} -> {out}")
     print(json.dumps(info, ensure_ascii=False))
 

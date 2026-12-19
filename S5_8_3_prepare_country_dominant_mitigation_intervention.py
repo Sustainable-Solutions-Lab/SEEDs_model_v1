@@ -5,7 +5,7 @@ The upstream S5.8 design applies each mitigation intervention separately in
 one country while holding the other countries at the matched reference.  This
 module ranks the nine physical mitigation potentials within each country,
 reports exact and near ties, validates the country-by-intervention grid, and
-writes the categorical source table consumed by the Figure 3d map plotter.
+writes the country-level ranking and source tables.
 
 The default ranking metric is the selected country's own emissions reduction,
 which reproduces the scientific definition used by the existing Figure 3d
@@ -113,7 +113,6 @@ class Figure3dSettings:
     expected_country_count: Optional[int] = 190
     require_v2_provenance: bool = True
     strict: bool = True
-    plot: bool = True
 
 
 def _utc_now() -> str:
@@ -738,7 +737,7 @@ def write_figure3d_outputs(
     settings: Optional[Figure3dSettings] = None,
     source_files: Sequence[Path] = (),
 ) -> Tuple[Path, pd.DataFrame]:
-    cfg = settings or Figure3dSettings(output_dir=Path(output_dir), plot=False)
+    cfg = settings or Figure3dSettings(output_dir=Path(output_dir))
     out_dir = ensure_output_child(Path(output_dir))
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -962,7 +961,6 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         default=True,
     )
     parser.add_argument("--strict", action=argparse.BooleanOptionalAction, default=True)
-    parser.add_argument("--plot", action=argparse.BooleanOptionalAction, default=True)
     return parser
 
 
@@ -988,7 +986,6 @@ def main(argv: Optional[Iterable[str]] = None) -> Path:
         ),
         require_v2_provenance=bool(args.require_v2_provenance),
         strict=bool(args.strict),
-        plot=bool(args.plot),
     )
     dominant_path, validation = write_figure3d_outputs(
         long_df,
@@ -998,17 +995,6 @@ def main(argv: Optional[Iterable[str]] = None) -> Path:
         source_files=(long_path, status_path),
     )
     out_dir = dominant_path.parent
-    if settings.plot:
-        import SP_M3d_Figure_country_dominant_mitigation_intervention as plotter
-
-        plotter.main(
-            [
-                "--input-data",
-                str(dominant_path),
-                "--output-dir",
-                str(out_dir / "figure"),
-            ]
-        )
     passed = not validation["status"].eq("FAIL").any()
     print(f"[S5_8_3] source_data={dominant_path}")
     print(f"[S5_8_3] validation={out_dir / 'figure3d_data_quality.csv'}")

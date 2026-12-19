@@ -3,8 +3,7 @@
 
 For every selected bioenergy panel this program delegates the scenario-level
 deduplication and strict cost-provenance checks to the S5.7 merger, validates
-the completed v2.0 chain, combines the panel workbooks, and regenerates the
-PNG/SVG figure.  Persistent output follows the configured results root or an explicit legacy Code/output target.
+the completed v2.0 chain and combines the panel workbooks and CSV tables.
 """
 from __future__ import annotations
 from run_settings import settings as get_setting
@@ -55,13 +54,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--total-batches", type=int, default=None)
     parser.add_argument("--strict", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--input-audit", action=argparse.BooleanOptionalAction, default=None)
-    parser.add_argument("--plot", action=argparse.BooleanOptionalAction, default=None)
     return parser
 
 
 def _resolve_cli(
     args: argparse.Namespace,
-) -> tuple[Path, str, tuple[chain.PanelCase, ...], int, bool, bool, bool]:
+) -> tuple[Path, str, tuple[chain.PanelCase, ...], int, bool, bool]:
     mode = str(args.mode or os.environ.get("S59_MODE", "") or get_setting("slurm","bioenergy_mode")).strip().lower()
     if mode not in {"quick", "exact"}:
         raise ValueError(f"mode must be quick or exact, got {mode!r}")
@@ -85,8 +83,7 @@ def _resolve_cli(
         )
     strict = _optional_bool(args.strict, "S59_MERGE_STRICT", get_setting("workflows","S5_9")["merge_strict"])
     input_audit = _optional_bool(args.input_audit, "S59_INPUT_AUDIT", get_setting("workflows","S5_9")["input_audit"])
-    plot = _optional_bool(args.plot, "S59_PLOT", get_setting("workflows","S5_9")["plot"])
-    return output_root, mode, cases, total_batches, strict, input_audit, plot
+    return output_root, mode, cases, total_batches, strict, input_audit
 
 
 def _manifest_checks(
@@ -185,7 +182,6 @@ def _write_merge_manifest(
     total_batches: int,
     strict: bool,
     input_audit: bool,
-    plot: bool,
     status: str,
     error: str = "",
 ) -> Path:
@@ -199,7 +195,6 @@ def _write_merge_manifest(
         "total_batches": total_batches,
         "strict": strict,
         "input_audit": input_audit,
-        "plot": plot,
         "cost_database_version": chain.COST_DATABASE_VERSION,
         "cost_database_sha256": chain.COST_DATABASE_SHA256,
         "source_sha256": chain._sha256(Path(__file__).resolve()),
@@ -212,7 +207,7 @@ def _write_merge_manifest(
 def run_merge(args: argparse.Namespace) -> int:
     started_at = _utc_now()
     rows: list[chain.ValidationRow] = []
-    output_root, mode, cases, total_batches, strict, input_audit, plot = _resolve_cli(args)
+    output_root, mode, cases, total_batches, strict, input_audit = _resolve_cli(args)
     output_root.mkdir(parents=True, exist_ok=True)
     error = ""
     _write_merge_manifest(
@@ -222,7 +217,6 @@ def run_merge(args: argparse.Namespace) -> int:
         total_batches=total_batches,
         strict=strict,
         input_audit=input_audit,
-        plot=plot,
         status="running",
     )
     previous_output = os.environ.get("NZF_OUTPUT_DIR")
@@ -267,7 +261,7 @@ def run_merge(args: argparse.Namespace) -> int:
         if chain._has_failures(rows):
             raise RuntimeError("Merged panel validation failed")
 
-        workbook, max_baseline = chain._combine_workbooks(
+        workbook = chain._combine_workbooks(
             output_root,
             cases,
             mode=mode,
@@ -276,30 +270,12 @@ def run_merge(args: argparse.Namespace) -> int:
         )
         chain._add_check(
             rows,
-            component="figure",
+            component="tables",
             check="combined_workbook",
             passed=workbook.exists(),
             observed=str(workbook),
             expected="existing workbook",
         )
-        if plot:
-            png_path, svg_path = chain._run_plot(
-                output_root,
-                workbook,
-                cases,
-                mode=mode,
-                max_baseline=max_baseline,
-            )
-            chain._add_check(
-                rows,
-                component="figure",
-                check="png_and_svg",
-                passed=png_path.exists() and svg_path.exists(),
-                observed=f"{png_path};{svg_path}",
-                expected="PNG and SVG",
-            )
-        else:
-            chain._add_check(rows, component="figure", check="plot", passed=None)
     except Exception as exc:
         error = f"{type(exc).__name__}: {exc}"
         chain._add_check(
@@ -331,7 +307,6 @@ def run_merge(args: argparse.Namespace) -> int:
         total_batches=total_batches,
         strict=strict,
         input_audit=input_audit,
-        plot=plot,
         status="completed" if passed else "failed",
         error=error,
     )

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Country-by-strategy sensitivity runs for SP_M3b map data.
+"""Country-by-strategy sensitivity runs for domestic and global emissions.
 
 The workflow evaluates one detailed 2080 reference scenario and every
 country-by-single-strategy endpoint scenario. Each strategy is applied only to
@@ -852,7 +852,6 @@ def _write_summary_outputs(
             metric="domestic",
             require_v2_provenance=True,
             strict=False,
-            plot=False,
         ),
         source_files=(
             out_dir / "country_strategy_long.csv",

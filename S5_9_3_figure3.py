@@ -1,4 +1,4 @@
-"""Rebuild Figure 3 from solved S5.9 panels and, optionally, the S5.8 country runs."""
+"""Prepare Figure 3 result tables from solved S5.9 panels and, optionally, the S5.8 country runs."""
 import argparse
 from pathlib import Path
 
@@ -14,7 +14,7 @@ def main(argv=None):
     parser.add_argument("--cases", default="low,medium,high")
     parser.add_argument("--country-dir", type=Path, help="S5.8 merged or serial directory with country_strategy_long.csv")
     prices = parser.add_mutually_exclusive_group()
-    prices.add_argument("--solve-prices", action="store_true", help="Run the two partial packages per panel, then plot")
+    prices.add_argument("--solve-prices", action="store_true", help="Run the two partial packages per panel and update result tables")
     prices.add_argument("--prices-only", action="store_true", help="Only run the selected panels' 1.5°C price grids")
     prices.add_argument("--use-prices", action="store_true", help="Require matching completed S5.7.3 price grids")
     parser.add_argument("--threads", type=int, default=4)
@@ -47,17 +47,14 @@ def main(argv=None):
                        land_price_grid=args.land_price_grid, threads=args.threads, stop_on_error=True)
         if args.prices_only:
             return
-    country_data = None
     if args.country_dir:
         import S5_8_3_prepare_country_dominant_mitigation_intervention as country
         destination = root / "05_figure3d"
         country.main(["--input-dir", str(args.country_dir), "--output-dir", str(destination),
-                      "--metric", "domestic", "--strict", "--plot"])
-        country_data = destination / "figure3d_country_dominant_intervention.csv"
-    book, maximum = chain._combine_workbooks(root, cases, mode=args.mode, panel_dirs=panels,
+                      "--metric", "domestic", "--strict"])
+    book = chain._combine_workbooks(root, cases, mode=args.mode, panel_dirs=panels,
         targets=targets, priced_targets=[args.target_15c] if (args.solve_prices or args.use_prices) else [])
-    png, svg = chain._run_plot(root, book, cases, mode=args.mode, max_baseline=maximum, country_data=country_data)
-    print(f"[Figure 3] {book}\n[Figure 3] {png}\n[Figure 3] {svg}")
+    print(f"[Figure 3] {book}")
 
 
 if __name__ == "__main__":

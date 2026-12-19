@@ -5,7 +5,7 @@ Generate new MC outputs for Region / Item / Process structure-importance plots.
 This is the production-style S5.5 generator. It runs the same full-variable MC
 sampling path as S5_4, but forces detailed emissions output so each successful
 sample can be aggregated with the same Region / Item / Process definitions used
-by SP_M1a_Figure_pie_structure_pre.py.
+by emission_structure.py.
 
 Main outputs under <output_dir>/structure or <output_dir>/merged_structure:
   - mc_success_structure_emissions.csv
@@ -33,7 +33,7 @@ from luc_process_labels import ITEM_BY_PROCESS
 import S5_4_1_monte_carlo_full_variables as fullmc
 from config_paths import get_results_base
 from S5_cost_summary_outputs import write_sensitivity_cost_summaries
-from SP_M1a_Figure_pie_structure_pre import (
+from emission_structure import (
     AGGREGATE_M49_CODES,
     AGGREGATE_REGION_LABELS,
     _clean_group_col,
@@ -1299,7 +1299,7 @@ def _postprocess(cfg: Dict[str, object]) -> None:
         {"key": "postprocess_scope", "value": str(cfg.get("postprocess_scope", "active"))},
         {"key": "year", "value": int(cfg.get("year", 2080) or 2080)},
         {"key": "groupings", "value": " | ".join(GROUPINGS)},
-        {"key": "aggregation_reference", "value": "SP_M1a_Figure_pie_structure_pre.py"},
+        {"key": "aggregation_reference", "value": "emission_structure.py"},
         {
             "key": "item_allocation_reference",
             "value": "Production-area split for LUC placeholders and Drained organic soils before Item mapping",

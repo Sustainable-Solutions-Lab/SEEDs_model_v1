@@ -8,7 +8,7 @@ from typing import Dict, Iterable, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
-import SP_M1a_Figure_pie_structure_pre as pie_base
+import emission_structure as pie_base
 from config_paths import get_results_base, get_src_base
 from S2_0_load_data import load_nutrient_factors_from_dict_v3
 
