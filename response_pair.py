@@ -46,10 +46,25 @@ def load_pair_profile(path):
     return profile
 
 
+def build_design_effects(param_rows, universe, cfg, *, scenario_id: str):
+    """Resolve the published NET-ZERO and paired designs with the full MC effect rules."""
+    import S5_4_1_monte_carlo_full_variables as fullmc
+
+    effects = fullmc._build_scenario_effects(
+        param_rows,
+        universe,
+        scenario_id=scenario_id,
+        mc_y2020_mode=str(cfg.get("mc_non_ef_mode", "shared") or "shared"),
+        mc_mode_non_ef=str(cfg.get("mc_non_ef_mode", "shared") or "shared"),
+        mc_mode_ef=str(cfg.get("mc_ef_mode", "shared") or "shared"),
+        ef_process_mode=str(cfg.get("ef_process_mode", "all") or "all"),
+    )
+    return fullmc._attach_effect_metadata(effects, param_rows)
+
+
 def run_response_pair(cfg, *, pipeline):
     from S1_0_schema import ScenarioConfig
     from S2_0_load_data import DataPaths, build_universe_from_dict_v3
-    from S5_7_1_strategy_endpoint_rerun_max_reduction_potential import _build_effects
     from model_response import resolve_model_options
     from model_run_status import validate_run_for_resume, scientific_solver_rejection
     from runtime_run_config import RunConfiguration
@@ -96,7 +111,7 @@ def run_response_pair(cfg, *, pipeline):
         params = {'land_carbon_price': next(iter(carbon_prices), 0.),
                   'future_import_share_floor_by': {(r['country'], r['commodity'], int(r['year'])):
                       float(r['reference_import_share_floor']) for r in profile['future_import_share_floor_rows']}}
-        effects = _build_effects([r for r in design if r['kind'] != 'land_carbon_price'], universe,
+        effects = build_design_effects([r for r in design if r['kind'] != 'land_carbon_price'], universe,
                                  profile['effect_config'], scenario_id=case) if design else []
         entry = dict(case=case, status='running', output_dir=str(root / case))
         record['cases'].append(entry)

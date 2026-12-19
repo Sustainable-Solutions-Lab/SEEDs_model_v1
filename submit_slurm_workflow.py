@@ -45,16 +45,6 @@ WORKFLOWS = {
                       "S5_3_3_merge_panel_yield_ef_batches.py", "S5_3_2_panel_data_summary.py"),
     "s53v2": _workflow("s53v2", "S5_3_1_sensitivity_panel_yield_ef_batches_v2.py",
                       "S5_3_3_merge_panel_yield_ef_batches_v2.py", "S5_3_2_panel_data_summary_v2.py"),
-    "s55": _workflow("s55", "S5_5_2_Region-Item-Process_Importance_Gen_batches.py",
-                      "S5_5_3_Region-Item-Process_Importance_merge_batches.py"),
-    "s56": _workflow("s56", "S5_6_1_max_emission_reduction_potential_batches.py",
-                      "S5_6_2_merge_batches.py"),
-    "s57": _workflow("s57", "S5_7_1_strategy_endpoint_rerun_max_reduction_potential_batches.py",
-                      "S5_7_2_strategy_endpoint_rerun_merge_batches.py"),
-    "s58": _workflow("s58", "S5_8_1_country_strategy_map_sensitivity_batches.py",
-                      "S5_8_2_country_strategy_map_merge_batches.py"),
-    "s59": _workflow("s59", "S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves_batches.py",
-                      "S5_9_2_bioenergy_scenario_marginal_abatement_cost_curves_merge_batches.py"),
 }
 
 
@@ -80,8 +70,7 @@ def run_base(cpus: int) -> None:
 def workflow_commands(key: str, args: argparse.Namespace, output: Path) -> tuple[list[str], list[str]]:
     """Build the worker body and the merge commands using the model's CLI contracts."""
     spec = WORKFLOWS[key]
-    output_flag = {"s57": "--out-dir", "s59": "--output-root"}.get(key, "--output-dir")
-    shared = [output_flag, str(output), "--total-batches", str(args.total_batches)]
+    shared = ["--output-dir", str(output), "--total-batches", str(args.total_batches)]
     worker = [spec.worker, *shared, "--resume"]
     merge = [spec.merger, *shared, "--strict"]
     worker_exports = {}
@@ -97,26 +86,12 @@ def workflow_commands(key: str, args: argparse.Namespace, output: Path) -> tuple
         }
         worker = [spec.worker]
         if key == "s50":
-            worker.extend([output_flag, str(output)])
+            worker.extend(["--output-dir", str(output)])
         else:
             worker_exports["VAREFFECT_OUTPUT_DIR"] = str(output)
         index_arg = ""
     elif spec.panel_summary:
         worker.extend(["--batch-enabled", "--keep-existing-runs", "--stop-on-error"])
-    elif key == "s55":
-        worker.extend(["--samples", str(args.samples), "--no-postprocess"])
-        merge = [spec.merger, *shared, "--samples", str(args.samples)]
-    elif key == "s56":
-        worker.extend(["--keep-existing-runs", "--threads", str(args.cpus)])
-    elif key == "s57":
-        worker.extend(["--shapley", "--keep-existing-run-dirs", "--stop-on-error", "--threads", str(args.cpus)])
-        merge.append("--shapley")
-    elif key == "s58":
-        worker.extend(["--keep-existing-runs", "--stop-on-error", "--threads", str(args.cpus)])
-    elif key == "s59":
-        selection = ["--mode", args.mode, "--cases", args.cases]
-        worker.extend([*selection, "--no-clear-existing-runs", "--stop-on-error", "--threads", str(args.cpus)])
-        merge.extend([*selection, "--plot"])
 
     worker_body = ['batch_index="${1:-${SLURM_ARRAY_TASK_ID:?missing batch index}}"']
     if worker_exports:
@@ -125,11 +100,6 @@ def workflow_commands(key: str, args: argparse.Namespace, output: Path) -> tuple
     worker_body.append(f"exec {args.python_command} {shlex.join(worker)}{index_arg}")
 
     merge_commands = [merge]
-    if key == "s58":
-        merged = output / settings("workflows","S5_8_2_country_strategy_map_merge_batches")["merged_subdir"]
-        merge_commands.append(["S5_8_3_prepare_country_dominant_mitigation_intervention.py",
-                               "--input-dir", str(merged), "--output-dir", str(merged / "figure3d"),
-                               "--metric", "domestic", "--strict", "--plot"])
     if spec.panel_summary:
         merge_commands.append([spec.panel_summary, "--output-dir", str(output)])
     merge_body = [f"{args.python_command} {shlex.join(command)}" for command in merge_commands]
@@ -150,8 +120,6 @@ def main() -> int:
     parser.add_argument("--total-batches", type=int, default=os.environ.get("TOTAL_BATCHES"))
     parser.add_argument("--start-batch", type=int, default=os.environ.get("START_BATCH", "1"))
     parser.add_argument("--samples", type=int, help="MC sample count. For S5.1, the count per level.")
-    parser.add_argument("--mode", choices=("exact", "quick"), help="S5.9 mode. Defaults to exact.")
-    parser.add_argument("--cases", help="S5.9 bioenergy cases. Defaults to low,medium,high.")
     args = parser.parse_args()
     key = args.workflow
     # Full MC uses the same standalone jobs from either entry point.
@@ -167,50 +135,30 @@ def main() -> int:
     args.cpus = args.cpus if args.cpus is not None else (spec.cpus if spec else SCHEDULER["base_cpus"])
     if args.cpus < 1:
         parser.error("--cpus must be positive")
-    if key != "s59" and (args.mode is not None or args.cases is not None):
-        parser.error("--mode and --cases apply to S5.9")
     if args.samples is not None and (spec is None or not spec.samples):
-        parser.error("--samples applies to S5.0, S5.1, S5.4 and S5.5")
+        parser.error("--samples applies to S5.0, S5.1 and S5.4")
     if spec:
-        args.mode = args.mode or SCHEDULER["bioenergy_mode"]
-        args.cases = args.cases or SCHEDULER["bioenergy_cases"]
-        if key == "s59":
-            cases = [case.strip() for case in args.cases.split(",")]
-            if len(set(cases)) != len(cases) or any(case not in {"low", "medium", "high"} for case in cases):
-                parser.error("--cases must contain distinct low, medium or high case names")
-            args.cases = ",".join(cases)
         if args.total_batches is None:
-            args.total_batches = SCHEDULER["quick_batches"] if key == "s59" and args.mode == "quick" else spec.batches
+            args.total_batches = spec.batches
         if not 1 <= args.start_batch <= args.total_batches:
             parser.error("--start-batch must be between 1 and --total-batches")
-        if key == "s58" and args.total_batches > 190:
-            parser.error("S5.8 can have at most 190 country batches")
-        if key == "s59":
-            max_batches = 11 if args.mode == "quick" else 512
-            if args.total_batches > max_batches:
-                parser.error(f"--total-batches cannot exceed {max_batches} in {args.mode} mode")
         args.samples = args.samples if args.samples is not None else spec.samples
         if spec.samples and (args.samples < 1 or (key != "s51" and args.samples < args.total_batches)):
-            parser.error("--samples must be positive and must cover all batches for S5.0, S5.4 and S5.5")
+            parser.error("--samples must be positive and must cover all batches for S5.0 and S5.4")
     elif args.merge_only or args.total_batches is not None or args.start_batch != 1:
         parser.error("BASE runs as one job without batch or merge options")
 
     inherited_output = os.environ.get("NZF_OUTPUT_DIR")
     default_root = settings("roots", "SLURM_ROOT")
     results_root = Path(inherited_output or default_root).expanduser().resolve()
-    if key == "s58" and not args.output_dir and os.environ.get("OUTPUT_ROOT"):
-        args.output_dir = Path(os.environ["OUTPUT_ROOT"])
     if args.output_dir:
         output = args.output_dir.expanduser().resolve()
         results_root = output.parent if spec else output
-    elif key == "s59":
-        output = results_root / f"{spec.output}_{args.mode.title()}"
     elif spec:
         # Use the same explicit workflow directory as local workers, resolving
         # OUTPUT_ROOT tokens against the cluster location before expanding them.
         os.environ["NZF_OUTPUT_DIR"] = str(results_root)
-        module = ("S5_5_1_Region-Item-Process_Importance_Gen" if key == "s55"
-                  else Path(spec.worker).stem.replace("_batches",""))
+        module = Path(spec.worker).stem.replace("_batches", "")
         work = settings("workflows", module)
         configured = work.get("variable_effect",work).get("output_dir")
         if configured:
@@ -219,9 +167,6 @@ def main() -> int:
                 output = Path(get_code_root()) / output
             output = output.resolve()
             results_root = output.parent
-        elif key == "s58" and not (inherited_output or os.environ.get("NZF_SLURM_OUTPUT_DIR")):
-            results_root = Path(SCHEDULER["s58_default_root"])
-            output = results_root / settings("outputs", "s58_prepare")
         else:
             output = results_root / spec.output
     else:
@@ -248,8 +193,6 @@ def main() -> int:
                                          "-n", os.environ.get("CONDA_ENV", SCHEDULER["conda_env"]), "--", "python", "-B"])
 
     files = ([spec.worker, spec.merger, spec.panel_summary] if spec else ["S4_0_main.py"])
-    if key == "s58":
-        files.append("S5_8_3_prepare_country_dominant_mitigation_intervention.py")
     required = [MODEL_DIR / name for name in files if name] + [
         Path(get_data_path("dict_v3_path")), Path(get_data_path("scenario_config_xlsx"))]
     missing = [str(path) for path in required if not path.is_file()]

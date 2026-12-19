@@ -165,9 +165,9 @@ _SYSTEM_COST_KIND_ALIASES = {
 }
 
 # Physical process effects are often represented by generic model levers
-# (notably ``emission_factor``). S5.7/S5.8 attach the canonical strategy kind
-# to every ScenarioEffect; these aliases also cover the few unambiguous raw
-# effect/selector forms used by direct pipeline callers.
+# such as ``emission_factor``. Scenario effects carry the strategy kind.
+# The aliases below cover unambiguous raw effects and selectors supplied
+# by callers that invoke the pipeline directly.
 _COST_STRATEGY_KIND_ALIASES = {
     **COST_DATABASE_V2_KIND_TO_KEY,
     "rice_cultivation": "Rice",
@@ -14556,7 +14556,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
 
             # The database is country keyed.  Regional runs receive a
             # deterministic unweighted country mean for every v2 strategy;
-            # country-level runs (the default and S5.8) use the original rows.
+            # country-level runs use the original rows by default.
             if use_regional:
                 regional_cost_values: Dict[Tuple[str, str], List[float]] = {}
                 for (m49_code, database_key), raw_cost in cost_database.unit_costs.items():
@@ -23444,8 +23444,8 @@ def main():
     if run_mode_lower == 'net-zero':
         from collections import Counter
         import hashlib
-        from response_pair import load_pair_profile
-        from S5_7_1_strategy_endpoint_rerun_max_reduction_potential import _build_effects
+        from response_pair import build_design_effects, load_pair_profile
+
         case = get_setting("net_zero")
         raw = Path(get_data_path("net_zero_case")).read_bytes()
         if hashlib.sha256(raw).hexdigest() != case["sha256"]:
@@ -23456,7 +23456,7 @@ def main():
         cfg = ScenarioConfig(years_future=[case["year"]])
         universe = build_universe_from_dict_v3(paths.dict_v3_path, cfg)
         pair = load_pair_profile(CFG["response_pair_profile"])
-        effects = _build_effects(design["design"], universe, pair["effect_config"], scenario_id=case["scenario_id"])
+        effects = build_design_effects(design["design"], universe, pair["effect_config"], scenario_id=case["scenario_id"])
         if Counter(e.kind for e in effects) != design["kinds"]:
             raise ValueError("Resolved NET-ZERO effects differ from the published design")
         return run_one_pipeline(paths, scenario_id=case["scenario_id"],

@@ -2,7 +2,9 @@
 
 **Net-zero food system model · 19 December 2026**
 
-SEEDs links commodity markets to animal diets, land use, greenhouse gas emissions and mitigation costs. A scenario changes assumptions about production, consumption or technology. The model solves for quantities and prices, then calculates emissions from the associated physical activities. This guide follows one run from the input package through a comparison with BASE. The [code catalog](CODE_CATALOG_en.md) provides file-level navigation for all 319 source files, including the 10 earlier analysis and test scripts.
+SEEDs links commodity markets to animal diets, land use, greenhouse gas emissions and mitigation costs. A scenario changes assumptions about production, consumption or technology. The model solves for quantities and prices, then calculates emissions from the associated physical activities. This guide follows one run from the input package through a comparison with BASE. The [code catalog](CODE_CATALOG_en.md) provides file-level navigation for all 301 source files, including the 10 earlier analysis and test scripts.
+
+**Experiment coverage.** This release includes S5.0, S5.1, S5.3 and S5.4. The shared configuration may contain settings for additional experiments. Use the [experiment table](#choosing-an-experiment) to select an available entry point.
 
 **First run.** Start with the [local checks](#first-run), then read [how to accept BASE](#accepting-a-result). For independent cluster batches, go to [Running independent batches](#running-independent-batches). Each command occupies one line. Keep the same Bash session for related steps.
 
@@ -97,7 +99,7 @@ For example, if BASE and a policy emit 12 and 9 Gt CO₂e per year respectively 
 | Setting | Where to look | Effect |
 | --- | --- | --- |
 | Daily edits | `input/Model_config/run_config/run_config.json` | Select the market calibration, run mode, years, numerical settings, workflow design and roots. |
-| Fixed assumptions | `input/Model_config` | Keep `dict_v3.xlsx`, `Scenario_config_new.xlsx`, `luc_response_profiles.json`, `net_zero_case.json`, response-pair profiles and `S5_7_strategy_process_config.json` with the input release. |
+| Fixed assumptions | `input/Model_config` | Keep `dict_v3.xlsx`, `Scenario_config_new.xlsx`, `luc_response_profiles.json`, `net_zero_case.json` and response-pair profiles with the input release. |
 | Selected calibration | `model.market_calibration` | `sensitivity50` uses the active model settings. `configured` applies a different set of overrides. Record the resolved values. |
 | S5.4 design | `workflows.S5_4_1_monte_carlo_full_variables` | Select the sample count, seed, sampling method, batch layout, reporting fields and retry policy. |
 | Output names | `outputs` and workflow-specific output options | A command-line output directory can select a separate experiment folder. |
@@ -238,7 +240,7 @@ From the same local directory and environment, run one of the following commands
 "$PY" -B -u S4_0_main.py RESPONSE-PAIR
 ```
 
-Check the available IDs with `tools/check_run_config.py`. `NET-ZERO` checks the pinned design, resolved effects and required model switches. Its name describes a scenario design. Check the resulting net emissions to see whether they reach zero. [Response pairs](response_pair.py) apply a shared specification to the reference and intervention while preserving their separate outputs. Use a fresh output root when switching designs that share scenario names.
+Check the available IDs with `tools/check_run_config.py`. `NET-ZERO` checks the pinned design, resolved effects and required model switches. It shares the [effect builder](response_pair.py#L49) with paired runs. Its name describes a scenario design. Check the resulting net emissions to see whether they reach zero. [Response pairs](response_pair.py) apply a shared specification to the reference and intervention while preserving their separate outputs. Use a fresh output root when switching designs that share scenario names.
 
 ## Costs and attribution
 
@@ -246,9 +248,7 @@ Read `cost_calculation_method` and `base_cost_calculation_method` before interpr
 
 The [cost database loader](cost_database_v2.py) checks the schema, unit and mapping from strategy to model process. A priced reduction of 20 kt CO₂e per year at 30 USD per tonne represents 600,000 USD per year on that price basis. Retain `cost_basis`, `is_priced`, `unpriced_reason`, currency year, strategy and attribution method when combining rows. Avoid treating an annual total as a unit cost.
 
-[S5.7](S5_7_1_strategy_endpoint_rerun_max_reduction_potential.py) separates costs attributed to a single measure from the change in emissions produced by a combination. A package can alter trade, land and feed jointly. Adding all individual reductions can therefore overstate or understate the package effect.
-
-For an exact Shapley decomposition define $v(S)=E(\varnothing)-E(S)$ using the compatible reference and a set of measures $S$. A measure's contribution is its average marginal change in $v$ over all orders of entry. With nine measures the complete design has $2^9=512$ coalitions, including the empty set. Check coalition completeness, the package total and the sum of contributions. Label an allocation scaled from individual runs as an approximation. [The CDR price analysis](S5_7_3_strategy_macc_cdr_price.py) then applies implementation fractions at a cost threshold and searches land carbon prices for the remaining target.
+A package can alter trade, land and feed jointly. Summing the reductions from separate measures can therefore overstate or understate the reduction from running the package as a whole. Use matched scenario and BASE totals to report the combined change.
 
 ## Bioenergy
 
@@ -328,11 +328,6 @@ Read `pilot/MC_Full_Variables/batches/batch_01_of_200/mc_sample_status.csv` unde
 | [S5.1](S5_1_1_sensitivity_mc_variable_effect.py) | What are the individual effects of yield, feed intensity and emission factors? | Preserve the element units and the normalization used for the effect table. |
 | [S5.3](S5_3_1_sensitivity_panel_yield_ef.py) and [v2](S5_3_1_sensitivity_panel_yield_ef_v2.py) | How do the yield and emissions axes interact with forest and ruminant constraints? | In v2, yield moves opposite to feed intensity. Emission factors, fertilizer and crop soil management move together, opposite to manure management. Keep versions separate. |
 | [S5.4](S5_4_1_monte_carlo_full_variables.py) | How do all sampled variables jointly affect the outcome? | Use eligible cases and match draws by sample and experiment identity. |
-| [S5.5](S5_5_1_Region-Item-Process_Importance_Gen.py) | Which regions, items and processes explain the structure of emissions? | The detailed reruns provide the disaggregation required for this analysis. |
-| [S5.6](S5_6_1_max_emission_reduction_potential.py) | How much could prescribed endpoints change emissions? | Endpoint tests and the [greedy search](S5_6_4_max_reduction_impend.py) provide evaluated cases. Neither establishes a global maximum. |
-| [S5.7](S5_7_1_strategy_endpoint_rerun_max_reduction_potential.py) | What is the contribution of each strategy to the package? | Use the process mapping and check how interactions were allocated. |
-| [S5.8](S5_8_1_country_strategy_map_sensitivity.py) | What happens when one country applies one strategy? | Separate the change within the country from the change across all countries. |
-| [S5.9](S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves.py) | How do cost curves change across bioenergy pathways? | Preflight checks inputs. Quick mode runs 11 evaluations per panel. Exact mode evaluates all 512 coalitions per panel. Check the optional dependencies first. |
 
 ## Running independent batches
 
@@ -373,8 +368,8 @@ Adjust the expected range for a different sample count. Expect one experiment, e
 | `mc_success_fast_summary.csv` and `mc_success_global_process_co2eq.csv` | Compare eligible annual totals and explain them by process. |
 | `mc_success_weighted_elements.csv` | Inspect element means using the base-year production and calorie weighting. A simple average over countries can differ. |
 | `mc_success_realized_ruminant_share.csv` and `mc_success_crop_pasture_land_balance.csv` | Compare realized shares and land outcomes with the interventions requested. |
-| [S5.3 v2 panel summary](S5_3_2_panel_data_summary_v2.py) and [S5.5 structure merger](S5_5_3_Region-Item-Process_Importance_merge_batches.py) | Assemble panel and structure data from the corresponding batch families. |
-| [2020 structure](SP_M1a_Figure_pie_structure_pre.py), [MACC plot](SP_M3a_Figure_macc_stock_v3.1.py), [country preparation](S5_8_3_prepare_country_dominant_mitigation_intervention.py) and [country map](SP_M3d_Figure_country_dominant_mitigation_intervention.py) | Turn selected source tables into figure data and plots. Check the plot-specific data paths, geographic files and units. |
+| [S5.3 v2 panel summary](S5_3_2_panel_data_summary_v2.py) | Assemble panel data from the matching S5.3 v2 batches. |
+| [2020 structure](SP_M1a_Figure_pie_structure_pre.py), [MACC plot](SP_M3a_Figure_macc_stock_v3.1.py) and [country map](SP_M3d_Figure_country_dominant_mitigation_intervention.py) | Supply the matching tables and geographic inputs. The MACC plot reads a prepared workbook. The map reads `figure3d_country_dominant_intervention.csv` through `--input-data`. |
 
 Match within a single experiment using the available sample, scenario, run and specification identifiers. A row in a long table is often one parameter, gas or process. A count of those rows alone is not the number of independent cases.
 
@@ -388,7 +383,7 @@ Use an isolated Python environment. After activating a new environment and setti
 
 The local BASE check used Python 3.13 and Gurobi 13.0.2. Verify other combinations on the actual worker. The optional [PATH installation helper](install_land_market_runtime.py) is specific to the land-market route that uses it. Preparing raster, geospatial, PDF and NetCDF sources can additionally require Rasterio, GDAL, GeoPandas, Shapely, xarray, netCDF4, h5py, pdfplumber or PyMuPDF. [Workbook export](pasture_feed_preprocessing/export_model_inputs.mjs) requires Node.js and `@oai/artifact-tool`. Those preparation steps are independent of the standard prepared-input BASE command.
 
-The production-value branch in [S4](S4_0_main.py) imports an external `unit_cost_calculation` module. Obtain the matching module before using that branch. The [bioenergy smoke runner](ST_bioenergy_full_run_smoke.py) comes from the earlier organization release. Verify its compatibility, workbooks, raw archives and optional libraries before using it with [S5.9](S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves.py#L270).
+The production-value branch in [S4](S4_0_main.py) imports an external `unit_cost_calculation` module. Obtain the matching module before using that branch. The [bioenergy smoke runner](ST_bioenergy_full_run_smoke.py) comes from the earlier organization release. Check the required workbooks, raw archives and optional libraries before using it with this release.
 
 ### Diagnosing failures
 

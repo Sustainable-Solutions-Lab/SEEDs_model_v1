@@ -1,6 +1,6 @@
 # SEEDs v1.2 code catalog
 
-This catalog covers 319 source files in the organization repository. The v1.2 model includes 308 Python files and one JavaScript module. The final section lists 10 analysis and test scripts retained from the earlier release. Start with the [model guide](MODEL_GUIDE_en.md) for a first run.
+This catalog covers 301 source files in the organization repository. The current v1.2 release includes 290 Python files and one JavaScript module. The final section lists 10 analysis and test scripts retained from the earlier release. Start with the [model guide](MODEL_GUIDE_en.md) for a first run.
 
 ## Find a starting point
 
@@ -32,8 +32,8 @@ Each heading gives a path relative to the repository root. **Source** opens the 
 - [Land and carbon](#land-and-carbon) (19)
 - [Emissions and mitigation costs](#emissions-and-mitigation-costs) (7)
 - [Bioenergy](#bioenergy) (15)
-- [Sensitivity and Monte Carlo](#sensitivity-and-monte-carlo) (28)
-- [Strategies and figures](#strategies-and-figures) (18)
+- [Sensitivity and Monte Carlo](#sensitivity-and-monte-carlo) (25)
+- [Figure preparation and plotting](#figure-preparation-and-plotting) (3)
 - [Workflow planner](#workflow-planner) (1)
 - [Preparing prices and production](#preparing-prices-and-production) (32)
 - [Preparing nutrition and scenarios](#preparing-nutrition-and-scenarios) (21)
@@ -51,7 +51,7 @@ Load the shared run JSON and resolve roots, settings and workflow overrides for 
 
 [Source](run_settings.py) (248 lines) · [`code_root`](run_settings.py#L28) · [`settings`](run_settings.py#L227) · [`workflow_config`](run_settings.py#L233)
 
-- Imported by [`S0_40_LUCE_parameter_gen.py`](S0_40_LUCE_parameter_gen.py), [`S1_0_schema.py`](S1_0_schema.py), [`S3_6_scenarios.py`](S3_6_scenarios.py) and 34 more
+- Imported by [`S0_40_LUCE_parameter_gen.py`](S0_40_LUCE_parameter_gen.py), [`S1_0_schema.py`](S1_0_schema.py), [`S3_6_scenarios.py`](S3_6_scenarios.py) and 19 more
 - File names include `run_config.json`
 
 ### `config_paths.py`
@@ -61,7 +61,7 @@ Resolve project paths, data aliases and the output root from configuration and e
 [Source](config_paths.py) (56 lines) · [`get_code_root`](config_paths.py#L10) · [`get_data_path`](config_paths.py#L34) · [`get_results_base`](config_paths.py#L38) · [`workflow_output`](config_paths.py#L43)
 
 - Imports [`run_settings.py`](run_settings.py)
-- Imported by [`S0_01_elasticity_processor.py`](S0_01_elasticity_processor.py), [`S0_02_elasticity_region_fill.py`](S0_02_elasticity_region_fill.py), [`S0_03_feed_system_cal.py`](S0_03_feed_system_cal.py) and 92 more
+- Imported by [`S0_01_elasticity_processor.py`](S0_01_elasticity_processor.py), [`S0_02_elasticity_region_fill.py`](S0_02_elasticity_region_fill.py), [`S0_03_feed_system_cal.py`](S0_03_feed_system_cal.py) and 95 more
 
 ### `tools/check_run_config.py`
 
@@ -115,7 +115,7 @@ Check model form, income treatment, reference settings and result identity when 
 [Source](response_identity.py) (177 lines) · [`select_response_base_reference`](response_identity.py#L75) · [`validate_response_base_reference`](response_identity.py#L32) · [`write_response_manifest`](response_identity.py#L96)
 
 - Imports [`base_reference_contract.py`](base_reference_contract.py), [`luc_response_identity.py`](luc_response_identity.py), [`model_response.py`](model_response.py)
-- Imported by [`S4_0_main.py`](S4_0_main.py), [`S5_0_1_sensitivity_mc_levels.py`](S5_0_1_sensitivity_mc_levels.py), [`S5_1_1_sensitivity_mc_variable_effect.py`](S5_1_1_sensitivity_mc_variable_effect.py) and 13 more
+- Imported by [`S4_0_main.py`](S4_0_main.py), [`S5_0_1_sensitivity_mc_levels.py`](S5_0_1_sensitivity_mc_levels.py), [`S5_1_1_sensitivity_mc_variable_effect.py`](S5_1_1_sensitivity_mc_variable_effect.py) and 7 more
 - File names include `run_status.json`, `model_response_manifest.json`, `emissions_summary_By_Country_Process_Item.csv`
 
 ### `base_reference_contract.py`
@@ -135,7 +135,7 @@ Identify the scenario design and input contents required to resume a completed c
 [Source](scenario_run_identity.py) (138 lines) · [`plain`](scenario_run_identity.py#L19) · [`design_signature`](scenario_run_identity.py#L40) · [`input_content_identity`](scenario_run_identity.py#L57)
 
 - Imports [`model_run_status.py`](model_run_status.py), [`pasture_luc_accounts.py`](pasture_luc_accounts.py)
-- Imported by [`S4_0_main.py`](S4_0_main.py), [`S5_0_1_sensitivity_mc_levels.py`](S5_0_1_sensitivity_mc_levels.py), [`S5_6_1_max_emission_reduction_potential.py`](S5_6_1_max_emission_reduction_potential.py) and 2 more
+- Imported by [`S4_0_main.py`](S4_0_main.py), [`S5_0_1_sensitivity_mc_levels.py`](S5_0_1_sensitivity_mc_levels.py), [`batch_run_validation.py`](batch_run_validation.py) and 1 more
 - File names include `scenario_design.json`
 
 ### `model_run_status.py`
@@ -155,7 +155,7 @@ Verify the provenance of each result before admitting it to a batch merge.
 [Source](batch_run_validation.py) (177 lines) · [`text_value`](batch_run_validation.py#L15) · [`run_key`](batch_run_validation.py#L19) · [`read_current_csv`](batch_run_validation.py#L23)
 
 - Imports [`S5_1_1_sensitivity_mc_variable_effect.py`](S5_1_1_sensitivity_mc_variable_effect.py), [`model_run_status.py`](model_run_status.py), [`response_identity.py`](response_identity.py) and 1 more
-- Imported by [`S5_0_1_sensitivity_mc_levels.py`](S5_0_1_sensitivity_mc_levels.py), [`S5_6_2_merge_batches.py`](S5_6_2_merge_batches.py)
+- Imported by [`S5_0_1_sensitivity_mc_levels.py`](S5_0_1_sensitivity_mc_levels.py)
 - File names include `batch_run_validation.csv`, `model_response_manifest.json`, `emissions_fast_summary.csv`
 
 ## Core model and results
@@ -168,17 +168,17 @@ Run BASE, scenarios or the main Monte Carlo experiment. Assemble each case, solv
 
 [Source](S4_0_main.py) (23,597 lines) · [`main`](S4_0_main.py#L23438) · [`run_one_pipeline`](S4_0_main.py#L23296) · [`_run_one_pipeline_impl`](S4_0_main.py#L9918) · [`build_run_baseline_cache`](S4_0_main.py#L9702) · [`_apply_cli_run_mode`](S4_0_main.py#L23552)
 
-- Imports [`S0_42_Nutrition_scenario_gen.py`](S0_42_Nutrition_scenario_gen.py), [`S1_0_schema.py`](S1_0_schema.py), [`S2_0_load_data.py`](S2_0_load_data.py) and 75 more
-- Imported by [`S5_0_1_sensitivity_mc_levels.py`](S5_0_1_sensitivity_mc_levels.py), [`S5_1_1_sensitivity_mc_variable_effect.py`](S5_1_1_sensitivity_mc_variable_effect.py), [`S5_3_1_sensitivity_panel_yield_ef.py`](S5_3_1_sensitivity_panel_yield_ef.py) and 5 more
+- Imports [`S0_42_Nutrition_scenario_gen.py`](S0_42_Nutrition_scenario_gen.py), [`S1_0_schema.py`](S1_0_schema.py), [`S2_0_load_data.py`](S2_0_load_data.py) and 74 more
+- Imported by [`S5_0_1_sensitivity_mc_levels.py`](S5_0_1_sensitivity_mc_levels.py), [`S5_1_1_sensitivity_mc_variable_effect.py`](S5_1_1_sensitivity_mc_variable_effect.py), [`S5_3_1_sensitivity_panel_yield_ef.py`](S5_3_1_sensitivity_panel_yield_ef.py) and 4 more
 - File names include `emissions_fast_summary.csv`, `realized_ruminant_intake_share.csv`, `model.log`
 
 ### `response_pair.py`
 
-Run paired response cases through the ordinary S4 workflow using common BASE and intervention settings.
+Build scenario effects for NET-ZERO and paired runs. Run the paired BASE and intervention with shared settings through S4.
 
-[Source](response_pair.py) (129 lines) · [`resolve_profile_path`](response_pair.py#L19) · [`load_pair_profile`](response_pair.py#L36) · [`run_response_pair`](response_pair.py#L49)
+[Source](response_pair.py) (144 lines) · [`resolve_profile_path`](response_pair.py#L19) · [`load_pair_profile`](response_pair.py#L36) · [`build_design_effects`](response_pair.py#L49) · [`run_response_pair`](response_pair.py#L65)
 
-- Imports [`S1_0_schema.py`](S1_0_schema.py), [`S2_0_load_data.py`](S2_0_load_data.py), [`S5_7_1_strategy_endpoint_rerun_max_reduction_potential.py`](S5_7_1_strategy_endpoint_rerun_max_reduction_potential.py) and 7 more
+- Imports [`S1_0_schema.py`](S1_0_schema.py), [`S2_0_load_data.py`](S2_0_load_data.py), [`S5_4_1_monte_carlo_full_variables.py`](S5_4_1_monte_carlo_full_variables.py) and 7 more
 - Imported by [`S4_0_main.py`](S4_0_main.py)
 - File names include `response_pair_summary.json`, `luc_response_profiles.json`, `emissions_fast_summary.csv`
 
@@ -189,7 +189,7 @@ Define the model universe, node records and scenario settings. The dictionary su
 [Source](S1_0_schema.py) (103 lines) · [`Node`](S1_0_schema.py#L11) · [`Universe`](S1_0_schema.py#L40) · [`ScenarioConfig`](S1_0_schema.py#L92)
 
 - Imports [`run_settings.py`](run_settings.py)
-- Imported by [`S0_38_Nutrition_profile_recalculated_fromD0.py`](S0_38_Nutrition_profile_recalculated_fromD0.py), [`S0_38_Nutrition_profile_recalculated_fromD0_food.py`](S0_38_Nutrition_profile_recalculated_fromD0_food.py), [`S0_41_Scenario_multiplier_bestHisValue_extract.py`](S0_41_Scenario_multiplier_bestHisValue_extract.py) and 18 more
+- Imported by [`S0_38_Nutrition_profile_recalculated_fromD0.py`](S0_38_Nutrition_profile_recalculated_fromD0.py), [`S0_38_Nutrition_profile_recalculated_fromD0_food.py`](S0_38_Nutrition_profile_recalculated_fromD0_food.py), [`S0_41_Scenario_multiplier_bestHisValue_extract.py`](S0_41_Scenario_multiplier_bestHisValue_extract.py) and 19 more
 
 ### `S2_0_load_data.py`
 
@@ -217,7 +217,7 @@ Read the scenario workbook and apply the selected parameter changes to the model
 [Source](S3_6_scenarios.py) (1,314 lines) · [`load_scenario_config`](S3_6_scenarios.py#L446) · [`apply_scenario_to_data`](S3_6_scenarios.py#L486) · [`load_mc_specs`](S3_6_scenarios.py#L1069) · [`draw_mc_effects`](S3_6_scenarios.py#L1249)
 
 - Imports [`S1_0_schema.py`](S1_0_schema.py), [`config_paths.py`](config_paths.py), [`mc_bound_utils.py`](mc_bound_utils.py) and 2 more
-- Imported by [`S4_0_main.py`](S4_0_main.py), [`S5_1_1_sensitivity_mc_variable_effect.py`](S5_1_1_sensitivity_mc_variable_effect.py), [`S5_3_1_sensitivity_panel_yield_ef.py`](S5_3_1_sensitivity_panel_yield_ef.py) and 3 more
+- Imported by [`S4_0_main.py`](S4_0_main.py), [`S5_1_1_sensitivity_mc_variable_effect.py`](S5_1_1_sensitivity_mc_variable_effect.py), [`S5_3_1_sensitivity_panel_yield_ef.py`](S5_3_1_sensitivity_panel_yield_ef.py) and 4 more
 
 ### `S3_0_ds_linear_regional.py`
 
@@ -226,7 +226,7 @@ Construct and solve the regional market model. The selected response determines 
 [Source](S3_0_ds_linear_regional.py) (16,908 lines) · [Script entry](S3_0_ds_linear_regional.py#L16855) · [`build_linear_regional_model`](S3_0_ds_linear_regional.py#L5134) · [`solve_linear_regional`](S3_0_ds_linear_regional.py#L13100) · [`solve_with_luc_iteration`](S3_0_ds_linear_regional.py#L745) · [`build_nutrition_demand_map`](S3_0_ds_linear_regional.py#L1818)
 
 - Imports [`S1_0_schema.py`](S1_0_schema.py), [`S2_0_load_data.py`](S2_0_load_data.py), [`S3_2_feed_demand.py`](S3_2_feed_demand.py) and 45 more
-- Imported by [`S2_0_load_data.py`](S2_0_load_data.py), [`S3_0_ds_emis_mc_full.py`](S3_0_ds_emis_mc_full.py), [`S4_0_main.py`](S4_0_main.py) and 4 more
+- Imported by [`S2_0_load_data.py`](S2_0_load_data.py), [`S3_0_ds_emis_mc_full.py`](S3_0_ds_emis_mc_full.py), [`S4_0_main.py`](S4_0_main.py) and 5 more
 - File names include `nutrition_missing_report.csv`, `eps_d_distribution.log`, `pc_range_diagnosis.csv`
 
 ### `S3_0_ds_emis_mc_full.py`
@@ -262,7 +262,7 @@ Prepare bioenergy demand and feedstocks for the linked food and land model.
 [Source](S3_3_bioenergy.py) (2,823 lines) · [`BioenergyBundle`](S3_3_bioenergy.py#L252) · [`normalize_m49`](S3_3_bioenergy.py#L295) · [`load_feedstock_parameters`](S3_3_bioenergy.py#L449)
 
 - Imports [`S1_0_schema.py`](S1_0_schema.py), [`bioenergy_carbon_accounting.py`](bioenergy_carbon_accounting.py), [`bioenergy_coproduct_accounting.py`](bioenergy_coproduct_accounting.py) and 8 more
-- Imported by [`S0_50_prepare_bioenergy_history.py`](S0_50_prepare_bioenergy_history.py), [`S0_51_prepare_bioenergy_feedstock_bridge.py`](S0_51_prepare_bioenergy_feedstock_bridge.py), [`S4_0_main.py`](S4_0_main.py) and 3 more
+- Imported by [`S0_50_prepare_bioenergy_history.py`](S0_50_prepare_bioenergy_history.py), [`S0_51_prepare_bioenergy_feedstock_bridge.py`](S0_51_prepare_bioenergy_feedstock_bridge.py), [`S4_0_main.py`](S4_0_main.py) and 5 more
 - File names include `bioenergy_historical_feedstock_use.csv`, `bioenergy_quantity_basis_audit.csv`, `bioenergy_joint_residue_input_ledger.csv`
 
 ### `S3_5_land_use_change.py`
@@ -280,7 +280,7 @@ Aggregate scenario emissions and export the summary workbook and disaggregated t
 [Source](S4_1_results.py) (3,446 lines) · [`EmissionsAggregator`](S4_1_results.py#L170) · [`summarize_emissions`](S4_1_results.py#L1814) · [`summarize_market`](S4_1_results.py#L2341) · [`generate_cost_summary`](S4_1_results.py#L3005)
 
 - Imports [`config_paths.py`](config_paths.py), [`processing_output_reference.py`](processing_output_reference.py), [`runtime_data_cache.py`](runtime_data_cache.py)
-- Imported by [`S0_48_history_emission_summary.py`](S0_48_history_emission_summary.py), [`S4_0_main.py`](S4_0_main.py), [`S5_cost_summary_outputs.py`](S5_cost_summary_outputs.py)
+- Imported by [`S0_48_history_emission_summary.py`](S0_48_history_emission_summary.py), [`S4_0_main.py`](S4_0_main.py), [`S4_3_results_summary_only.py`](S4_3_results_summary_only.py) and 2 more
 - File names include `cost_summary_by_country_measure.csv`, `cost_summary_by_global_measure.csv`, `s4_1_debug_sample.log`
 
 ### `emission_module_manifest.py`
@@ -303,7 +303,7 @@ Resolve response options and evaluate supply and food demand relative to the ref
 [Source](model_response.py) (509 lines) · [`ModelResponseOptions`](model_response.py#L44) · [`resolve_model_options`](model_response.py#L191) · [`food_income_multiplier`](model_response.py#L404) · [`price_response`](model_response.py#L447)
 
 - Imports [`bioenergy_activity_supply.py`](bioenergy_activity_supply.py), [`bioenergy_carbon_accounting.py`](bioenergy_carbon_accounting.py), [`bioenergy_coproduct_accounting.py`](bioenergy_coproduct_accounting.py) and 6 more
-- Imported by [`S2_0_load_data.py`](S2_0_load_data.py), [`S3_0_ds_linear_regional.py`](S3_0_ds_linear_regional.py), [`S4_0_main.py`](S4_0_main.py) and 15 more
+- Imported by [`S2_0_load_data.py`](S2_0_load_data.py), [`S3_0_ds_linear_regional.py`](S3_0_ds_linear_regional.py), [`S4_0_main.py`](S4_0_main.py) and 13 more
 
 ### `baseline_productivity.py`
 
@@ -366,7 +366,7 @@ Reconstruct market balances consistently for solver, scenario and experiment rep
 
 [Source](market_balance_diagnostics.py) (469 lines) · [`build_market_balance_diagnostics`](market_balance_diagnostics.py#L132) · [`summarize_market_balance_frame`](market_balance_diagnostics.py#L253) · [`read_market_balance_summary`](market_balance_diagnostics.py#L423)
 
-- Imported by [`S3_0_ds_linear_regional.py`](S3_0_ds_linear_regional.py), [`S4_0_main.py`](S4_0_main.py), [`S5_1_1_sensitivity_mc_variable_effect.py`](S5_1_1_sensitivity_mc_variable_effect.py) and 2 more
+- Imported by [`S3_0_ds_linear_regional.py`](S3_0_ds_linear_regional.py), [`S4_0_main.py`](S4_0_main.py), [`S5_1_1_sensitivity_mc_variable_effect.py`](S5_1_1_sensitivity_mc_variable_effect.py) and 3 more
 - File names include `commodity_balance_by_commodity.csv`
 
 ### `market_feed_prices.py`
@@ -1283,7 +1283,7 @@ Check that each land transition and area label points in the direction required 
 [Source](luc_process_labels.py) (74 lines) · [`validate_luc_dictionary`](luc_process_labels.py#L39) · [`normalize_historical_labels`](luc_process_labels.py#L57)
 
 - Imports [`runtime_data_cache.py`](runtime_data_cache.py)
-- Imported by [`S0_48_history_emission_summary.py`](S0_48_history_emission_summary.py), [`S0_49_emission_result_summary.py`](S0_49_emission_result_summary.py), [`S4_0_main.py`](S4_0_main.py) and 3 more
+- Imported by [`S0_48_history_emission_summary.py`](S0_48_history_emission_summary.py), [`S0_49_emission_result_summary.py`](S0_49_emission_result_summary.py), [`S4_0_main.py`](S4_0_main.py) and 2 more
 
 ### `luc_response_adapter.py`
 
@@ -1310,7 +1310,7 @@ Identify the land-carbon inputs and settings that must match when a previous run
 [Source](luc_response_identity.py) (139 lines) · [`canonical_luc_identity`](luc_response_identity.py#L62) · [`build_luc_response_identity`](luc_response_identity.py#L71) · [`validate_saved_luc_identity`](luc_response_identity.py#L121)
 
 - Imports [`config_paths.py`](config_paths.py)
-- Imported by [`S4_0_main.py`](S4_0_main.py), [`S5_0_1_sensitivity_mc_levels.py`](S5_0_1_sensitivity_mc_levels.py), [`S5_1_1_sensitivity_mc_variable_effect.py`](S5_1_1_sensitivity_mc_variable_effect.py) and 8 more
+- Imported by [`S4_0_main.py`](S4_0_main.py), [`S5_0_1_sensitivity_mc_levels.py`](S5_0_1_sensitivity_mc_levels.py), [`S5_1_1_sensitivity_mc_variable_effect.py`](S5_1_1_sensitivity_mc_variable_effect.py) and 6 more
 - File names include `LUCE_parameter.xlsx`, `dict_v3.xlsx`
 
 ### `national_retirement_faces.py`
@@ -1427,7 +1427,7 @@ Read and validate the versioned mitigation-cost database used in simulations.
 
 [Source](cost_database_v2.py) (732 lines) · [`CostDatabaseValidationError`](cost_database_v2.py#L89) · [`MitigationCostDatabase`](cost_database_v2.py#L94) · [`file_sha256`](cost_database_v2.py#L140)
 
-- Imported by [`S4_0_main.py`](S4_0_main.py), [`S5_7_1_strategy_endpoint_rerun_max_reduction_potential.py`](S5_7_1_strategy_endpoint_rerun_max_reduction_potential.py)
+- Imported by [`S4_0_main.py`](S4_0_main.py)
 
 ## Bioenergy
 
@@ -1614,7 +1614,7 @@ Collect mitigation cost summaries in a common format across S5 experiments.
 [Source](S5_cost_summary_outputs.py) (313 lines) · [`write_sensitivity_cost_summaries`](S5_cost_summary_outputs.py#L182)
 
 - Imports [`S4_1_results.py`](S4_1_results.py)
-- Imported by [`S5_0_1_sensitivity_mc_levels.py`](S5_0_1_sensitivity_mc_levels.py), [`S5_1_1_sensitivity_mc_variable_effect.py`](S5_1_1_sensitivity_mc_variable_effect.py), [`S5_1_3_merge_variable_effect_batches.py`](S5_1_3_merge_variable_effect_batches.py) and 10 more
+- Imported by [`S5_0_1_sensitivity_mc_levels.py`](S5_0_1_sensitivity_mc_levels.py), [`S5_1_1_sensitivity_mc_variable_effect.py`](S5_1_1_sensitivity_mc_variable_effect.py), [`S5_1_3_merge_variable_effect_batches.py`](S5_1_3_merge_variable_effect_batches.py) and 4 more
 - File names include `sensitivity_cost_summary_by_country_measure.csv`, `sensitivity_cost_summary_by_global_measure.csv`, `sensitivity_cost_summary_audit.csv`
 
 ### `S5_csv_buffer.py`
@@ -1776,7 +1776,7 @@ Draw the full set of uncertain parameters, run S4 for each assigned sample and r
 [Source](S5_4_1_monte_carlo_full_variables.py) (2,519 lines) · [`main`](S5_4_1_monte_carlo_full_variables.py#L1635) · [`_experiment_resume_fingerprint`](S5_4_1_monte_carlo_full_variables.py#L939) · [`_sample_resume_fingerprint`](S5_4_1_monte_carlo_full_variables.py#L921) · [`_append_fast_summary`](S5_4_1_monte_carlo_full_variables.py#L1427)
 
 - Imports [`S1_0_schema.py`](S1_0_schema.py), [`S2_0_load_data.py`](S2_0_load_data.py), [`S4_0_main.py`](S4_0_main.py) and 13 more
-- Imported by [`S5_4_1_monte_carlo_full_variables_batches.py`](S5_4_1_monte_carlo_full_variables_batches.py), [`S5_5_1_Region-Item-Process_Importance_Gen.py`](S5_5_1_Region-Item-Process_Importance_Gen.py), [`S5_6_1_max_emission_reduction_potential.py`](S5_6_1_max_emission_reduction_potential.py) and 3 more
+- Imported by [`S5_4_1_monte_carlo_full_variables_batches.py`](S5_4_1_monte_carlo_full_variables_batches.py), [`response_pair.py`](response_pair.py), [`check_run_config.py`](tools/check_run_config.py)
 - File names include `emissions_summary_By_Country_Process_Item.csv`, `emissions_fast_summary.csv`, `emissions_fast_global_detail.csv`
 
 ### `S5_4_1_monte_carlo_full_variables_batches.py`
@@ -1794,176 +1794,11 @@ Validate and combine the S5.4 batch tables. Use strict mode when assessing a pro
 [Source](S5_4_2_merge_batches.py) (545 lines) · [`main`](S5_4_2_merge_batches.py#L426) · [`_validate_merged_experiment_identity`](S5_4_2_merge_batches.py#L346) · [`_merge_one_csv`](S5_4_2_merge_batches.py#L192)
 
 - Imports [`S5_cost_summary_outputs.py`](S5_cost_summary_outputs.py), [`config_paths.py`](config_paths.py), [`mc_batch_config.py`](mc_batch_config.py) and 2 more
-- Imported by [`S5_5_3_Region-Item-Process_Importance_merge_batches.py`](S5_5_3_Region-Item-Process_Importance_merge_batches.py)
 - File names include `mc_sample_status.csv`, `mc_draws_long.csv`, `mc_success_fast_summary.csv`
 
-### `S5_5_1_Region-Item-Process_Importance_Gen.py`
+## Figure preparation and plotting
 
-Generate Monte Carlo runs with the disaggregation needed for region, item and process importance.
-
-[Source](S5_5_1_Region-Item-Process_Importance_Gen.py) (1,419 lines) · [`main`](S5_5_1_Region-Item-Process_Importance_Gen.py#L1397)
-
-- Imports [`S5_4_1_monte_carlo_full_variables.py`](S5_4_1_monte_carlo_full_variables.py), [`S5_cost_summary_outputs.py`](S5_cost_summary_outputs.py), [`SP_M1a_Figure_pie_structure_pre.py`](SP_M1a_Figure_pie_structure_pre.py) and 3 more
-- File names include `emissions_summary_By_Country_Process_Item.csv`, `emissions_summary_By_Country_Process_Item.xlsx`, `mc_sample_status.csv`
-
-### `S5_5_2_Region-Item-Process_Importance_Gen_batches.py`
-
-Execute one detailed structure-importance batch.
-
-[Source](S5_5_2_Region-Item-Process_Importance_Gen_batches.py) (157 lines) · [`main`](S5_5_2_Region-Item-Process_Importance_Gen_batches.py#L133)
-
-### `S5_5_3_Region-Item-Process_Importance_merge_batches.py`
-
-Aggregate the detailed Monte Carlo outputs along the three reporting dimensions.
-
-[Source](S5_5_3_Region-Item-Process_Importance_merge_batches.py) (137 lines) · [`main`](S5_5_3_Region-Item-Process_Importance_merge_batches.py#L96)
-
-- Imports [`S5_4_2_merge_batches.py`](S5_4_2_merge_batches.py)
-- File names include `mc_sample_status.csv`
-
-## Strategies and figures
-
-Trace each endpoint experiment to its merge step. The SP scripts consume selected tables and can require additional plotting inputs.
-
-### `S5_6_1_max_emission_reduction_potential.py`
-
-Build deterministic endpoints from uncertainty bounds and test their reduction potential through S4.
-
-[Source](S5_6_1_max_emission_reduction_potential.py) (1,100 lines) · [`main`](S5_6_1_max_emission_reduction_potential.py#L1028) · [`ScenarioPlan`](S5_6_1_max_emission_reduction_potential.py#L113) · [`parse_args`](S5_6_1_max_emission_reduction_potential.py#L961)
-
-- Imports [`S1_0_schema.py`](S1_0_schema.py), [`S2_0_load_data.py`](S2_0_load_data.py), [`S4_0_main.py`](S4_0_main.py) and 9 more
-- Imported by [`S5_6_1_max_emission_reduction_potential_batches.py`](S5_6_1_max_emission_reduction_potential_batches.py), [`S5_6_2_merge_batches.py`](S5_6_2_merge_batches.py), [`S5_6_4_max_reduction_impend.py`](S5_6_4_max_reduction_impend.py) and 2 more
-- File names include `emissions_summary_By_Country.csv`, `emissions_fast_summary.csv`, `global_max_strategy_long.csv`
-
-### `S5_6_1_max_emission_reduction_potential_batches.py`
-
-Run one partition of the maximum-reduction endpoint tests.
-
-[Source](S5_6_1_max_emission_reduction_potential_batches.py) (264 lines) · [`main`](S5_6_1_max_emission_reduction_potential_batches.py#L235)
-
-- Imports [`S1_0_schema.py`](S1_0_schema.py), [`S2_0_load_data.py`](S2_0_load_data.py), [`S5_6_1_max_emission_reduction_potential.py`](S5_6_1_max_emission_reduction_potential.py) and 1 more
-
-### `S5_6_2_merge_batches.py`
-
-Combine batch results for the endpoint experiment.
-
-[Source](S5_6_2_merge_batches.py) (335 lines) · [`main`](S5_6_2_merge_batches.py#L225)
-
-- Imports [`S1_0_schema.py`](S1_0_schema.py), [`S2_0_load_data.py`](S2_0_load_data.py), [`S5_6_1_max_emission_reduction_potential.py`](S5_6_1_max_emission_reduction_potential.py) and 3 more
-- File names include `scenario_status.csv`, `strategy_design_long.csv`, `batch_merge_manifest.csv`
-
-### `S5_6_4_max_reduction_impend.py`
-
-Search greedily for a feasible combination of changes near the maximum-reduction endpoint.
-
-[Source](S5_6_4_max_reduction_impend.py) (883 lines) · [`main`](S5_6_4_max_reduction_impend.py#L740) · [`parse_args`](S5_6_4_max_reduction_impend.py#L699)
-
-- Imports [`S1_0_schema.py`](S1_0_schema.py), [`S2_0_load_data.py`](S2_0_load_data.py), [`S4_0_main.py`](S4_0_main.py) and 6 more
-- File names include `emissions_fast_global_detail.csv`, `cost_summary.csv`, `first_feasible_emissions_top50.csv`
-
-### `S5_7_1_strategy_endpoint_rerun_max_reduction_potential.py`
-
-Rerun strategy endpoints with the full model to estimate the impact of each strategy.
-
-[Source](S5_7_1_strategy_endpoint_rerun_max_reduction_potential.py) (2,413 lines) · [`main`](S5_7_1_strategy_endpoint_rerun_max_reduction_potential.py#L2295) · [`parse_args`](S5_7_1_strategy_endpoint_rerun_max_reduction_potential.py#L1188)
-
-- Imports [`S5_4_1_monte_carlo_full_variables.py`](S5_4_1_monte_carlo_full_variables.py), [`S5_6_1_max_emission_reduction_potential.py`](S5_6_1_max_emission_reduction_potential.py), [`config_paths.py`](config_paths.py) and 4 more
-- Imported by [`S4_0_main.py`](S4_0_main.py), [`S5_7_1_strategy_endpoint_rerun_max_reduction_potential_batches.py`](S5_7_1_strategy_endpoint_rerun_max_reduction_potential_batches.py), [`S5_7_2_strategy_endpoint_rerun_merge_batches.py`](S5_7_2_strategy_endpoint_rerun_merge_batches.py) and 5 more
-- File names include `food_mitigation_cost_database_v2.0.json`, `cost_summary.csv`, `macc_singleton_cost_detail.csv`
-
-### `S5_7_1_strategy_endpoint_rerun_max_reduction_potential_batches.py`
-
-Execute the assigned strategy endpoint cases.
-
-[Source](S5_7_1_strategy_endpoint_rerun_max_reduction_potential_batches.py) (261 lines) · [`main`](S5_7_1_strategy_endpoint_rerun_max_reduction_potential_batches.py#L230)
-
-- Imports [`S5_7_1_strategy_endpoint_rerun_max_reduction_potential.py`](S5_7_1_strategy_endpoint_rerun_max_reduction_potential.py), [`run_settings.py`](run_settings.py)
-
-### `S5_7_2_strategy_endpoint_rerun_merge_batches.py`
-
-Merge the full strategy reruns for comparison with the common counterfactual.
-
-[Source](S5_7_2_strategy_endpoint_rerun_merge_batches.py) (513 lines) · [`main`](S5_7_2_strategy_endpoint_rerun_merge_batches.py#L507) · [`run_merge`](S5_7_2_strategy_endpoint_rerun_merge_batches.py#L361)
-
-- Imports [`S5_7_1_strategy_endpoint_rerun_max_reduction_potential.py`](S5_7_1_strategy_endpoint_rerun_max_reduction_potential.py), [`response_identity.py`](response_identity.py), [`run_settings.py`](run_settings.py)
-- Imported by [`S5_9_2_bioenergy_scenario_marginal_abatement_cost_curves_merge_batches.py`](S5_9_2_bioenergy_scenario_marginal_abatement_cost_curves_merge_batches.py)
-- File names include `cost_summary.csv`, `scenario_status.csv`, `strategy_design_long.csv`
-
-### `S5_7_3_strategy_macc_cdr_price.py`
-
-Estimate the land carbon prices required along the strategy marginal abatement cost curve.
-
-[Source](S5_7_3_strategy_macc_cdr_price.py) (589 lines) · [`main`](S5_7_3_strategy_macc_cdr_price.py#L487) · [`parse_args`](S5_7_3_strategy_macc_cdr_price.py#L446)
-
-- Imports [`S5_7_1_strategy_endpoint_rerun_max_reduction_potential.py`](S5_7_1_strategy_endpoint_rerun_max_reduction_potential.py), [`S5_cost_summary_outputs.py`](S5_cost_summary_outputs.py), [`run_settings.py`](run_settings.py)
-- Imported by [`S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves.py`](S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves.py)
-- File names include `macc_strategy_cost_profiles.csv`, `macc_strategy_curve_totals.csv`, `cdr_land_price_response.csv`
-
-### `S5_8_1_country_strategy_map_sensitivity.py`
-
-Apply a strategy in a selected country to estimate its effect for mapping.
-
-[Source](S5_8_1_country_strategy_map_sensitivity.py) (1,077 lines) · [`main`](S5_8_1_country_strategy_map_sensitivity.py#L930) · [`ensure_output_child`](S5_8_1_country_strategy_map_sensitivity.py#L54)
-
-- Imports [`S5_6_1_max_emission_reduction_potential.py`](S5_6_1_max_emission_reduction_potential.py), [`S5_7_1_strategy_endpoint_rerun_max_reduction_potential.py`](S5_7_1_strategy_endpoint_rerun_max_reduction_potential.py), [`S5_8_3_prepare_country_dominant_mitigation_intervention.py`](S5_8_3_prepare_country_dominant_mitigation_intervention.py) and 3 more
-- Imported by [`S5_8_1_country_strategy_map_sensitivity_batches.py`](S5_8_1_country_strategy_map_sensitivity_batches.py), [`S5_8_2_country_strategy_map_merge_batches.py`](S5_8_2_country_strategy_map_merge_batches.py)
-- File names include `cost_summary.csv`, `emissions_summary_By_Country.csv`, `emissions_summary_By_Country_Process_Item.csv`
-
-### `S5_8_1_country_strategy_map_sensitivity_batches.py`
-
-Run one partition of the country and strategy combinations.
-
-[Source](S5_8_1_country_strategy_map_sensitivity_batches.py) (241 lines) · [`main`](S5_8_1_country_strategy_map_sensitivity_batches.py#L215)
-
-- Imports [`S5_8_1_country_strategy_map_sensitivity.py`](S5_8_1_country_strategy_map_sensitivity.py), [`run_settings.py`](run_settings.py)
-
-### `S5_8_2_country_strategy_map_merge_batches.py`
-
-Combine the country-level strategy sensitivity batches.
-
-[Source](S5_8_2_country_strategy_map_merge_batches.py) (691 lines) · [`main`](S5_8_2_country_strategy_map_merge_batches.py#L363)
-
-- Imports [`S5_8_1_country_strategy_map_sensitivity.py`](S5_8_1_country_strategy_map_sensitivity.py), [`S5_8_3_prepare_country_dominant_mitigation_intervention.py`](S5_8_3_prepare_country_dominant_mitigation_intervention.py), [`S5_cost_summary_outputs.py`](S5_cost_summary_outputs.py) and 2 more
-- File names include `batch_merge_manifest.csv`, `scenario_status.csv`, `strategy_design_long.csv`
-
-### `S5_8_3_prepare_country_dominant_mitigation_intervention.py`
-
-Trace the dominant mitigation intervention selected for each country back to its source results.
-
-[Source](S5_8_3_prepare_country_dominant_mitigation_intervention.py) (962 lines) · [`main`](S5_8_3_prepare_country_dominant_mitigation_intervention.py#L911) · [`Figure3dSettings`](S5_8_3_prepare_country_dominant_mitigation_intervention.py#L105) · [`ensure_output_child`](S5_8_3_prepare_country_dominant_mitigation_intervention.py#L143)
-
-- Imports [`SP_M3d_Figure_country_dominant_mitigation_intervention.py`](SP_M3d_Figure_country_dominant_mitigation_intervention.py), [`config_paths.py`](config_paths.py)
-- Imported by [`S5_8_1_country_strategy_map_sensitivity.py`](S5_8_1_country_strategy_map_sensitivity.py), [`S5_8_2_country_strategy_map_merge_batches.py`](S5_8_2_country_strategy_map_merge_batches.py), [`SP_M3d_Figure_country_dominant_mitigation_intervention.py`](SP_M3d_Figure_country_dominant_mitigation_intervention.py)
-- File names include `figure3d_country_strategy_ranked.csv`, `figure3d_country_dominant_intervention.csv`, `figure3d_category_summary.csv`
-
-### `S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves.py`
-
-Evaluate marginal abatement cost curves under alternative bioenergy scenarios.
-
-[Source](S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves.py) (984 lines) · [`main`](S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves.py#L978) · [`PanelCase`](S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves.py#L82) · [`resolve_output_root`](S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves.py#L122)
-
-- Imports [`S0_53_prepare_bioenergy_scenarios.py`](S0_53_prepare_bioenergy_scenarios.py), [`S5_7_1_strategy_endpoint_rerun_max_reduction_potential.py`](S5_7_1_strategy_endpoint_rerun_max_reduction_potential.py), [`S5_7_3_strategy_macc_cdr_price.py`](S5_7_3_strategy_macc_cdr_price.py) and 2 more
-- Imported by [`S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves_batches.py`](S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves_batches.py), [`S5_9_2_bioenergy_scenario_marginal_abatement_cost_curves_merge_batches.py`](S5_9_2_bioenergy_scenario_marginal_abatement_cost_curves_merge_batches.py)
-- File names include `bioenergy_scenario_allocation_audit.csv`, `bioenergy_scenario_global_targets.csv`, `scenario_status.csv`
-
-### `S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves_batches.py`
-
-Execute the assigned bioenergy and abatement-cost cases.
-
-[Source](S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves_batches.py) (303 lines) · [`main`](S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves_batches.py#L285) · [`BatchSettings`](S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves_batches.py#L40) · [`build_arg_parser`](S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves_batches.py#L94)
-
-- Imports [`S5_7_1_strategy_endpoint_rerun_max_reduction_potential.py`](S5_7_1_strategy_endpoint_rerun_max_reduction_potential.py), [`S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves.py`](S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves.py), [`run_settings.py`](run_settings.py)
-- Imported by [`S5_9_2_bioenergy_scenario_marginal_abatement_cost_curves_merge_batches.py`](S5_9_2_bioenergy_scenario_marginal_abatement_cost_curves_merge_batches.py)
-- File names include `batch_plan_manifest.csv`, `scenario_status.csv`
-
-### `S5_9_2_bioenergy_scenario_marginal_abatement_cost_curves_merge_batches.py`
-
-Combine the bioenergy cost-curve partitions for downstream analysis.
-
-[Source](S5_9_2_bioenergy_scenario_marginal_abatement_cost_curves_merge_batches.py) (346 lines) · [`main`](S5_9_2_bioenergy_scenario_marginal_abatement_cost_curves_merge_batches.py#L340) · [`build_arg_parser`](S5_9_2_bioenergy_scenario_marginal_abatement_cost_curves_merge_batches.py#L49) · [`run_merge`](S5_9_2_bioenergy_scenario_marginal_abatement_cost_curves_merge_batches.py#L208)
-
-- Imports [`S5_7_2_strategy_endpoint_rerun_merge_batches.py`](S5_7_2_strategy_endpoint_rerun_merge_batches.py), [`S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves.py`](S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves.py), [`S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves_batches.py`](S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves_batches.py) and 1 more
-- File names include `batch_merge_manifest.json`
+The plotting scripts read prepared tables. The country map requires an existing country intervention CSV and a compatible boundary file.
 
 ### `SP_M1a_Figure_pie_structure_pre.py`
 
@@ -1972,7 +1807,7 @@ Prepare the 2020 emissions composition table for the structure figure.
 [Source](SP_M1a_Figure_pie_structure_pre.py) (472 lines) · [`main`](SP_M1a_Figure_pie_structure_pre.py#L466) · [`build_y2020_emis_structure_summary`](SP_M1a_Figure_pie_structure_pre.py#L444)
 
 - Imports [`config_paths.py`](config_paths.py)
-- Imported by [`S0_49_emission_result_summary.py`](S0_49_emission_result_summary.py), [`S5_5_1_Region-Item-Process_Importance_Gen.py`](S5_5_1_Region-Item-Process_Importance_Gen.py)
+- Imported by [`S0_49_emission_result_summary.py`](S0_49_emission_result_summary.py)
 - File names include `Y2020_Emis_structure_summary.xlsx`, `Emission_history_1961-2020_summary.xlsx`, `emissions_summary_By_Country_Process_Item.csv`
 
 ### `SP_M3a_Figure_macc_stock_v3.1.py`
@@ -1988,10 +1823,9 @@ Plot remaining emissions along the global cost curve for three bioenergy cases.
 
 Draw the country map of dominant mitigation interventions.
 
-[Source](SP_M3d_Figure_country_dominant_mitigation_intervention.py) (482 lines) · [`main`](SP_M3d_Figure_country_dominant_mitigation_intervention.py#L421) · [`prepare_geometry_join`](SP_M3d_Figure_country_dominant_mitigation_intervention.py#L155) · [`plot_figure3d`](SP_M3d_Figure_country_dominant_mitigation_intervention.py#L308)
+[Source](SP_M3d_Figure_country_dominant_mitigation_intervention.py) (488 lines) · [`main`](SP_M3d_Figure_country_dominant_mitigation_intervention.py#L427) · [`prepare_geometry_join`](SP_M3d_Figure_country_dominant_mitigation_intervention.py#L161) · [`plot_figure3d`](SP_M3d_Figure_country_dominant_mitigation_intervention.py#L314)
 
-- Imports [`S5_8_3_prepare_country_dominant_mitigation_intervention.py`](S5_8_3_prepare_country_dominant_mitigation_intervention.py), [`config_paths.py`](config_paths.py)
-- Imported by [`S5_8_3_prepare_country_dominant_mitigation_intervention.py`](S5_8_3_prepare_country_dominant_mitigation_intervention.py)
+- Imports [`config_paths.py`](config_paths.py)
 - File names include `figure3d_country_dominant_intervention.csv`, `figure3d_geometry_join_audit.csv`, `figure3d_plot_manifest.json`
 
 ## Workflow planner
@@ -2000,9 +1834,9 @@ The Python planner supports site-specific Slurm deployments. Its S5.4 dispatch r
 
 ### `submit_slurm_workflow.py`
 
-Plan Slurm workflows, write worker commands and check the result of a BASE solve.
+Plan BASE, S5.0, S5.1 and S5.3 jobs, write worker commands and check the result of a BASE solve.
 
-[Source](submit_slurm_workflow.py) (395 lines) · [`main`](submit_slurm_workflow.py#L139) · [`Workflow`](submit_slurm_workflow.py#L20) · [`run_base`](submit_slurm_workflow.py#L61)
+[Source](submit_slurm_workflow.py) (338 lines) · [`main`](submit_slurm_workflow.py#L109) · [`Workflow`](submit_slurm_workflow.py#L20) · [`run_base`](submit_slurm_workflow.py#L51)
 
 - Imports [`S4_0_main.py`](S4_0_main.py), [`config_paths.py`](config_paths.py), [`model_run_status.py`](model_run_status.py) and 1 more
 - File names include `submission_plan.json`, `submitted_jobs.tsv`
@@ -2513,7 +2347,7 @@ Generate the low, medium and high bioenergy scenario tables.
 [Source](S0_53_prepare_bioenergy_scenarios.py) (1,607 lines) · [`main`](S0_53_prepare_bioenergy_scenarios.py#L1580) · [`FeedstockSpec`](S0_53_prepare_bioenergy_scenarios.py#L364) · [`normalize_m49`](S0_53_prepare_bioenergy_scenarios.py#L549)
 
 - Imports [`S0_53_prepare_sci_bioenergy.py`](S0_53_prepare_sci_bioenergy.py), [`config_paths.py`](config_paths.py)
-- Imported by [`S0_51_prepare_bioenergy_feedstock_bridge.py`](S0_51_prepare_bioenergy_feedstock_bridge.py), [`S0_53_prepare_sci_bioenergy.py`](S0_53_prepare_sci_bioenergy.py), [`S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves.py`](S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves.py) and 1 more
+- Imported by [`S0_51_prepare_bioenergy_feedstock_bridge.py`](S0_51_prepare_bioenergy_feedstock_bridge.py), [`S0_53_prepare_sci_bioenergy.py`](S0_53_prepare_sci_bioenergy.py), [`bioenergy_sci.py`](bioenergy_sci.py)
 - File names include `bioenergy_country_profiles.csv`, `bioenergy_resource_constraints.csv`, `bioenergy_energy_crop_country_yields.csv`
 
 ### `S0_53_prepare_sci_bioenergy.py`

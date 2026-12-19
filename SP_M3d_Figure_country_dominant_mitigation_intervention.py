@@ -1,12 +1,11 @@
 # -*- coding: utf-8 -*-
-"""Plot Figure 3d: country-level dominant mitigation intervention.
+"""Plot the country-level dominant mitigation intervention in Figure 3d.
 
-This plotter consumes the standardized S5.8.3 country source table.  Missing
+This plotter requires a prepared country intervention CSV. Missing
 rankings and unmatched geometries remain grey and are written to an explicit
-join audit; no country is assigned a fallback intervention.
+join audit. No country is assigned a fallback intervention.
 """
 from __future__ import annotations
-from config_paths import get_data_path
 
 import argparse
 import ast
@@ -24,16 +23,23 @@ from matplotlib.patches import Patch
 import numpy as np
 import pandas as pd
 
-from config_paths import get_src_base
-from S5_8_3_prepare_country_dominant_mitigation_intervention import (
-    ALLOWED_OUTPUT_ROOT,
-    DEFAULT_OUTPUT_DIR,
-    EXPECTED_STRATEGY_KINDS,
-    STRATEGY_METADATA,
-    ensure_output_child,
-)
+from config_paths import get_data_path, require_results_child, workflow_output
 
 
+# Preserve the legend order and the configured location of existing country tables.
+STRATEGY_METADATA = {
+    "ruminant_reduction": {"display_name": "Reduce ruminant", "color": "#911c43"},
+    "losses_ratio": {"display_name": "Reduce waste", "color": "#fb9a99"},
+    "yield_rate": {"display_name": "Improve yield rate", "color": "#e4754f"},
+    "feed_intensity": {"display_name": "Improve feed efficiency", "color": "#fdb75c"},
+    "enteric_fermentation_management": {"display_name": "Enteric fermentation management", "color": "#5c509d"},
+    "manure_management": {"display_name": "Manure management", "color": "#0868ac"},
+    "crop_residue_soil_management": {"display_name": "Crop residue+soil management", "color": "#2bafd7"},
+    "rice_cultivation": {"display_name": "Rice management", "color": "#7bccc4"},
+    "fertilizer_efficiency": {"display_name": "Improve nitrogen efficiency", "color": "#ccebc5"},
+}
+EXPECTED_STRATEGY_KINDS = tuple(STRATEGY_METADATA)
+DEFAULT_OUTPUT_DIR = workflow_output("s58_prepare")
 DEFAULT_INPUT_DATA = DEFAULT_OUTPUT_DIR / "figure3d_country_dominant_intervention.csv"
 DEFAULT_FIGURE_DIR = DEFAULT_OUTPUT_DIR / "figure"
 DEFAULT_REGION_DICTIONARY = Path(get_data_path('dict_v3_path'))
@@ -420,7 +426,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[Iterable[str]] = None) -> Path:
     args = _build_arg_parser().parse_args(list(argv) if argv is not None else None)
-    output_dir = ensure_output_child(Path(args.output_dir))
+    output_dir = require_results_child(Path(args.output_dir))
     output_dir.mkdir(parents=True, exist_ok=True)
     source = _load_source(Path(args.input_data).expanduser().resolve())
     region_path = Path(args.region_dictionary).expanduser().resolve()
