@@ -2,7 +2,7 @@
 
 **Net-zero food system model · 19 December 2026**
 
-SEEDs links commodity markets to animal diets, land use, greenhouse gas emissions and mitigation costs. A scenario changes assumptions about production, consumption or technology. The model solves for quantities and prices, then calculates emissions from the associated physical activities. This guide follows one run from the input package through a comparison with BASE. The [code catalog](CODE_CATALOG_en.md) provides file-level navigation for all 323 source files, including the 14 earlier analysis and test scripts.
+SEEDs links commodity markets to animal diets, land use, greenhouse gas emissions and mitigation costs. A scenario changes assumptions about production, consumption or technology. The model solves for quantities and prices, then calculates emissions from the associated physical activities. This guide follows one run from the input package through a comparison with BASE. The [code catalog](CODE_CATALOG_en.md) provides file-level navigation for all 319 source files, including the 10 earlier analysis and test scripts.
 
 **First run.** Start with the [local checks](#first-run), then read [how to accept BASE](#accepting-a-result). For independent cluster batches, go to [Running independent batches](#running-independent-batches). Each command occupies one line. Keep the same Bash session for related steps.
 

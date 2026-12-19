@@ -1,6 +1,6 @@
 # SEEDs v1.2 code catalog
 
-This catalog covers 323 source files in the organization repository. The v1.2 model includes 308 Python files and one JavaScript module. The final section lists 14 analysis and test scripts retained from the earlier release. Start with the [model guide](MODEL_GUIDE_en.md) for a first run.
+This catalog covers 319 source files in the organization repository. The v1.2 model includes 308 Python files and one JavaScript module. The final section lists 10 analysis and test scripts retained from the earlier release. Start with the [model guide](MODEL_GUIDE_en.md) for a first run.
 
 ## Find a starting point
 
@@ -39,7 +39,7 @@ Each heading gives a path relative to the repository root. **Source** opens the 
 - [Preparing nutrition and scenarios](#preparing-nutrition-and-scenarios) (21)
 - [Preparing energy and land inputs](#preparing-energy-and-land-inputs) (26)
 - [Specialist input preparation](#specialist-input-preparation) (14)
-- [Additional analysis and test scripts](#additional-analysis-and-test-scripts) (14)
+- [Additional analysis and test scripts](#additional-analysis-and-test-scripts) (10)
 
 ## Run settings and provenance
 
@@ -2841,30 +2841,6 @@ These files remain available for earlier analyses. Check their input paths and e
 Regenerate summaries from saved scenario outputs.
 
 [Source](S4_3_results_summary_only.py) (176 lines) · [`main`](S4_3_results_summary_only.py#L77) · [`_discover_detail_long_files`](S4_3_results_summary_only.py#L29) · [`_discover_emis_files`](S4_3_results_summary_only.py#L50)
-
-### `S5_0_1_diagnose_small_variable_importance.py`
-
-Check whether small strategy variables vary in the S5.0 design and contribute to the response.
-
-[Source](S5_0_1_diagnose_small_variable_importance.py) (500 lines) · [`main`](S5_0_1_diagnose_small_variable_importance.py#L451) · [`_build_arg_parser`](S5_0_1_diagnose_small_variable_importance.py#L71) · [`_summary_dir`](S5_0_1_diagnose_small_variable_importance.py#L82)
-
-### `S5_1_2_rebuild_fig_effect_sensivity_data.py`
-
-Rebuild S5.1 figure data and histograms from saved global emissions.
-
-[Source](S5_1_2_rebuild_fig_effect_sensivity_data.py) (483 lines) · [`main`](S5_1_2_rebuild_fig_effect_sensivity_data.py#L274) · [`_ensure_dir`](S5_1_2_rebuild_fig_effect_sensivity_data.py#L43) · [`_input_root`](S5_1_2_rebuild_fig_effect_sensivity_data.py#L47)
-
-### `S5_4_3_extreme_robustness_test.py`
-
-Run five endpoint scenarios as a diagnostic for the S5.4 sampling pipeline.
-
-[Source](S5_4_3_extreme_robustness_test.py) (343 lines) · [`main`](S5_4_3_extreme_robustness_test.py#L317) · [`build_extreme_unit_matrix`](S5_4_3_extreme_robustness_test.py#L117) · [`parse_args`](S5_4_3_extreme_robustness_test.py#L299)
-
-### `S5_5_0_Region-Item-Process_Importance_extract_previous.py`
-
-Estimate the contribution of regions, items and processes from previous runs.
-
-[Source](S5_5_0_Region-Item-Process_Importance_extract_previous.py) (1,378 lines) · [`main`](S5_5_0_Region-Item-Process_Importance_extract_previous.py#L1371) · [`build_region_item_process_importance`](S5_5_0_Region-Item-Process_Importance_extract_previous.py#L1263) · [`_input_root`](S5_5_0_Region-Item-Process_Importance_extract_previous.py#L107)
 
 ### `SA0_1_Population_analysis.py`
 
