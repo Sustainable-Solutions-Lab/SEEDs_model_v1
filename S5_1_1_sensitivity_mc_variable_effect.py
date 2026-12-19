@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """
 MC sensitivity runner dedicated to:
   A) yield + feed intensity
@@ -10,15 +10,17 @@ MC bounds are treated as direct values using Element unit semantics
 GHG emissions (CO2eq, Gt) samples for each group.
 """
 
-# Functional overview (S5_1)
-# Purpose: run sensitivity experiments in variable_effect and mc modes.
-# Inputs: Scenario_config_new.xlsx and baseline/emissions parameter tables.
-# Sheet selection:
-# variable_effect reads `MC_effect_low_land_new` (overridable via CONFIG["variable_effect"]["mc_sheet_prefer"]).
-# mc reads `MC` through load_mc_specs(), with sheet_name='MC' fixed.
-# Outputs: targets.csv, <group>/summary/samples.csv, MC/*.xlsx.
-
 from __future__ import annotations
+from config_paths import get_data_path, workflow_output
+
+import copy
+from S5_in_memory_summary import validated_summary_frame
+from S5_csv_buffer import CsvRowBuffer
+from response_identity import guard_summary_replacement, validate_response_output_identity
+from response_mc import mc_bioenergy_settings, mc_input_identity, prepare_mc_runtime
+from runtime_run_config import RunConfiguration
+from luc_response_identity import build_luc_response_identity
+from response_identity import model_response_identity
 
 import gc
 from pathlib import Path
@@ -52,6 +54,7 @@ from S3_0_ds_linear_regional import (
 )
 from S3_6_scenarios import (
     ScenarioEffect,
+    _mc_element_to_kind as _scenario_mc_element_to_kind,
     _normalize_mc_unit,
     _parse_mc_bound_value,
     _select_commodities,
@@ -59,7 +62,7 @@ from S3_6_scenarios import (
     _select_processes,
     load_mc_specs,
 )
-from S4_0_main import CFG, MCPrecheckFailed, build_run_baseline_cache, run_one_pipeline
+from S4_0_main import CFG, MCPrecheckFailed, build_run_baseline_cache, paths as model_paths, run_one_pipeline
 from S5_cost_summary_outputs import write_sensitivity_cost_summaries
 
 DEFAULT_NUTRITION_PROFILE_SHEET = "low_land_new"
@@ -117,288 +120,9 @@ def _normalize_low_land_new_mc_specs(
 
 # Config (edit here)
 
-CONFIG = {
-    "seed": 42,
-    "year": 2080,
-    "unit_scale": 1e-6,  # kt -> Gt
-    "mode": "variable_effect",  # "mc" | "variable_effect"
-    # Variable-effect sensitivity (fix one variable at set rate levels; MC others)
-    "variable_effect": {
-        "enabled": True,
-        "samples_per_level": 2000,
-        "mc_sheet_prefer": LOW_LAND_NEW_MC_EFFECT_SHEET,
-        "nutrition_profile_sheet": DEFAULT_NUTRITION_PROFILE_SHEET,
-        "target_kinds": {
-            # rate relative to Y2020 baseline (e.g., +0.2 means +20%)
-            "yield_rate": [-0.2, 0.0, 0.5, 0.9],   # [-0.2, 0.0, 0.4, 0.8, 1.0]
-            "emission_factor": [-0.9, -0.5, 0.0, 0.2],
-            # low_land_new interprets ruminant_reduction as an absolute
-            # ruminant kcal-share cap in [0, 1].
-            "ruminant_reduction": [0.0, 0.25, 0.5, 0.75, 1.0],
-          # "losses_ratio": [-0.8, -0.6, -0.4, -0.2, 0.0, 0.2],
-          # "crop_soil_management_ratio": [-0.8, -0.6, -0.4, -0.2, 0.0, 0.2],
-        },
-        "output_dir": "",  # empty -> <NZF_OUTPUT_DIR>/MC_Sensitivity_Variable_Effect
-        "resume": False,
-        "output_fig5": {
-            "enabled": True,
-            "write_targets": True,
-        },
-        "targets": [
-            ("1.5D", 0.9),
-            ("2D", 4.2),
-            ("Current", 12.6),
-        ],
-        "use_linear": True,
-        "future_last_only": True,
-        "use_regional": False,
-        "pre_macc_e0": False,
-        "use_fao_modules": True,
-        "domestic_supply_simulation_mode": "hard_equation",
-        "supply_curtailment_enabled": False,
-        "supply_curtailment_penalty": 1e10,
-        # Only compute fast emissions summary; skip DS/market/cost outputs
-        "fast_emis_only": False,
-        "market_gap_max_rate": 0.05,
-        "sampling": {
-            "method": "lhs_antithetic",
-            # MC_effect sampling scope controls how the normalized random U is
-            # shared before mapping through each row's Min_bound/Max_bound:
-            # "element": one U per Element/kind. This is the default;
-            # all ruminant_reduction rows share one sampled rate.
-            # "element_process_item": one U per Element + Process + Item.
-            # "element_process_item_region": also split by Region_cat.
-            # "element_process_item_ghg": also split by GHG.
-            # "row": every MC_effect row is independent.
-            "scope": "element",
-            # Optional discrete snapping after continuous draw. For
-            # low_land_new, ruminant_reduction is an absolute share cap with
-            # 1%-step candidates. The active Min_bound/Max_bound in
-            # MC_effect_low_land_new still controls the sampled range.
-            "discrete_levels_enabled": True,
-            # False: map raw U directly over the discrete grid inside each
-            # row's Min_bound/Max_bound.
-            # True: apply quantile_bounds first, then snap to nearest level.
-            "discrete_levels_use_quantile_bounds": False,
-            "discrete_levels_by_kind": {
-                "ruminant_reduction": list(RUMINANT_REDUCTION_DISCRETE_LEVELS),
-            },
-            "mix_ratio": 0.6,
-            "shuffle": True,
-            "scramble": True,
-            "quantile_bounds": (0.0, 1.0),
-        },
-        "precheck": {
-            "enabled": False,
-            "max_resample": 0,
-        },
-        "nutrition_soft_constraints": {
-            "enabled": False,
-            "max_slack_rate": 0.1,
-            "slack_penalty": 1e16,
-            "demand_method": None,
-            "nutrition_band_epsilon": 0.1,
-        },
-        "land_soft_constraints": {
-            "enabled": False,
-            "max_over_cap_rate": 0.02,
-            "slack_penalty_per_ha": 1e10,
-        },
-        # Non-EF sampling u mode (applies to ALL bounds, not just Y2020_XX):
-        # Controls how the random position u is shared across countries/commodities
-        # for non-EF variables (e.g., yield_rate, losses_ratio).
-        # "shared": one u shared across all countries/commodities
-        # "per_country": u differs by country
-        # "per_commodity": u differs by commodity (shared across countries)
-        # "per_country_commodity": u differs by country+commodity
-        "mc_non_ef_mode": "shared",
-        # EF sampling u mode (applies to ALL bounds):
-        # Controls how u is shared for emission_factor rows (before process grouping).
-        # "shared": one u shared across all countries/commodities
-        # "per_country": u differs by country
-        # "per_commodity": u differs by commodity (shared across countries)
-        # "per_country_commodity": u differs by country+commodity
-        "mc_ef_mode": "shared",
-        # EF u grouping by process:
-        # Controls whether Process further splits u for EF.
-        # "all": ignore process (one u per country/commodity)
-        # "by_process": include actual process (u differs by process)
-        "ef_process_mode": "all",
-        "batch": {
-            "enabled": False,
-            "total_batches": 100,
-            "batch_index": 1,
-            "assignment": "round_robin",  # 'round_robin' | 'contiguous'
-            "batches_subdir": "batches",
-        },
-    },
-    "mc": {
-        "samples": 20,
-        "output_dir": "",  # empty -> <NZF_OUTPUT_DIR>/MC_Sensitivity_Yield_EF
-        "group": "both",  # "yield_feed" | "emission_factor" | "both"
-        "targets": [
-            ("1.5D", 0.9),
-            ("2D", 5.0),
-            ("Current", 12.6),
-        ],
-        "resume": False,
-        "use_linear": True,
-        "future_last_only": True,
-        "use_regional": False,
-        "pre_macc_e0": False,
-        "use_fao_modules": True,
-        "domestic_supply_simulation_mode": "hard_equation",
-        "supply_curtailment_enabled": False,
-        "supply_curtailment_penalty": 1e10,
-        # Only compute fast emissions summary; skip DS/market/cost outputs
-        "fast_emis_only": False,
-        "market_gap_max_rate": 0.05,
-        # Sampling config (affects how MC values are drawn within bounds)
-        # method:
-        # "uniform": independent uniform draws
-        # "lhs": Latin Hypercube (good coverage with small samples)
-        # "lhs_antithetic": LHS paired with (1-u); default for stable fixed-budget MC
-        # "range": deterministic stratified points incl. 0/1 endpoints (small-sample range coverage)
-        # "halton": low-discrepancy sequence
-        # "mixed": mix of lhs + uniform for multi-dimensional diversity
-        # Brief descriptions:
-        # uniform: independent uniform sampling, with equal probability across each dimension's interval.
-        # lhs: Latin hypercube sampling, providing more even coverage with few samples.
-        # lhs_antithetic: LHS with antithetic pairs, stabilizing means/quantiles for a fixed sample count.
-        # range: stratified fixed grid including endpoints, suitable for scanning ranges with few samples.
-        # halton: a low-discrepancy sequence with relatively uniform coverage.
-        # mixed: combines lhs and uniform to balance coverage and randomness.
-        "sampling": {
-            "method": "lhs_antithetic",
-            # MC_effect sampling scope controls how the normalized random U is
-            # shared before mapping through each row's Min_bound/Max_bound:
-            # "element": one U per Element/kind. This is the default;
-            # all ruminant_reduction rows share one sampled rate.
-            # "element_process_item": one U per Element + Process + Item.
-            # "element_process_item_region": also split by Region_cat.
-            # "element_process_item_ghg": also split by GHG.
-            # "row": every MC_effect row is independent.
-            "scope": "element",
-            # Optional discrete snapping after continuous draw. For
-            # low_land_new, ruminant_reduction is an absolute share cap with
-            # 1%-step candidates. The active Min_bound/Max_bound in
-            # MC_effect_low_land_new still controls the sampled range.
-            "discrete_levels_enabled": True,
-            # False: map raw U directly over the discrete grid inside each
-            # row's Min_bound/Max_bound.
-            # True: apply quantile_bounds first, then snap to nearest level.
-            "discrete_levels_use_quantile_bounds": False,
-            "discrete_levels_by_kind": {
-                "ruminant_reduction": list(RUMINANT_REDUCTION_DISCRETE_LEVELS),
-            },
-            "mix_ratio": 0.6,     # used by "mixed": share of LHS samples
-            "shuffle": True,      # shuffle mixed samples
-            "scramble": True,     # scramble halton sequence
-            # Quantile bounds within [Min_bound, Max_bound]; use the full range.
-            "quantile_bounds": (0.0, 1.0),
-        },
-        # Adaptive resampling: shrink quantile ranges for specific groups after MC precheck failure
-        # Recommended defaults:
-        # enabled: True (works only when precheck.enabled = True)
-        # mode: "group_quantile" (shrink only selected groups)
-        # target_groups: ["land"] (land-demand related drivers)
-        # shrink_step: 0.02 (each failure tightens bounds by 2% on both sides)
-        # min_q_low/max_q_high: 0.2/0.8 (avoid over-shrinking to a point mass)
-        # Optional enhancements:
-        # directional: bias bounds toward feasibility-friendly direction (e.g., higher yield)
-        # region_targeting: only adjust rows that overlap failed regions (plus "All" if enabled)
-        # severity: scale shrink/bias by over-cap severity (need/cap - 1)
-        "adaptive_resample": {
-            "enabled": True,
-            "mode": "group_quantile",
-            "target_groups": ["land"],
-            "shrink_step": 0.02,
-            "min_q_low": 0.2,
-            "max_q_high": 0.8,
-            # Group definitions: map group -> kinds (lowercase)
-            "groups": {
-                "land": ["yield_rate", "feed_intensity", "ruminant_reduction", "fertilizer_rate"],
-                "ef": ["emission_factor", "crop_soil_management_ratio"],
-                "other": [],
-            },
-            # Directional bias settings
-            "directional": {
-                "enabled": True,
-                "bias_step": 0.02,   # shift bounds per failure (scaled by severity)
-                "max_bias": 0.2,     # cap total shift to avoid extreme clipping
-                # kind -> direction ("up" favors higher values, "down" favors lower values)
-                "kind_direction": {
-                    "yield_rate": "up",
-                    "feed_intensity": "up",
-                    "ruminant_reduction": "down",
-                    "fertilizer_rate": "down",
-                },
-            },
-            # Region-targeted adjustment (only rows intersecting failed regions)
-            "region_targeting": {
-                "enabled": True,
-                "include_all": True,  # also adjust rows with Region_cat=All
-            },
-            # Severity scaling (based on need/cap ratio)
-            "severity": {
-                "enabled": True,
-                "max_scale": 3.0,     # shrink/bias multiplier cap (1 + min(severity, max_scale))
-            },
-        },
-        # MC feasibility precheck: reject samples with land_need > land_cap + max_expansion
-        "precheck": {
-            "enabled": False,      # only used by MC sensitivity
-            "max_resample": 0,   # max redraw attempts per sample
-        },
-        # Soft nutrition constraints in energy units (MC only): allow small demand shortfalls/surpluses to avoid hard infeasibility.
-        # When enabled, max_slack_rate caps total shortfall/surplus as a fraction of total demand in energy units.
-        "nutrition_soft_constraints": {
-            "enabled": False,
-            "max_slack_rate": 0.1,   # 10% demand slack cap
-            "slack_penalty": 1e16,    # keep large to discourage slack
-            # Optional override; set to "nutrition_band" to soften nutrition demand
-            "demand_method": None,
-            "nutrition_band_epsilon": 0.1,
-        },
-        # Soft land constraints (MC only): allow small land-cap exceedances (ha) and penalize them in the objective.
-        # enabled: False
-        # max_over_cap_rate: 0.02 allows at most a 2% exceedance.
-        # slack_penalty_per_ha: 1e10 is the penalty per excess hectare and must be sufficiently large.
-        "land_soft_constraints": {
-            "enabled": False,
-            "max_over_cap_rate": 0.02,
-            "slack_penalty_per_ha": 1e10,
-        },
-        # Non-EF sampling u mode (applies to ALL bounds, not just Y2020_XX):
-        # Control how the sampling fraction u for non-EF variables is shared across countries/commodities.
-        # "shared": use the same u for all countries/commodities, improving consistency and interpretability.
-        # "per_country": sample independently for each country.
-        # "per_commodity": sample independently for each commodity; all countries share that commodity's u.
-        # "per_country_commodity": sample independently for each country-commodity pair.
-        "mc_non_ef_mode": "shared",
-        # EF sampling u mode (applies to ALL bounds):
-        # Control how emission_factor u is shared across countries/commodities; ef_process_mode controls Process separately.
-        # "shared": use the same u for all countries/commodities.
-        # "per_country": sample independently for each country.
-        # "per_commodity": sample independently for each commodity; all countries share that commodity's u.
-        # "per_country_commodity": independent for each country-commodity pair.
-        "mc_ef_mode": "shared",
-        # EF u grouping by process:
-        # Whether to subdivide u further by Process.
-        # "all": ignore Process (default).
-        # "by_process": sample independently for each actual Process.
-        "ef_process_mode": "all",
-    },
-    # Element unit notes (Scenario path; MC draws direct values from bounds):
-    # rate: 2080 change relative to 2020 (linear ramp to future years); yield/fertilizer/EF use 1+rate,
-    # feed_intensity uses 1+rate
-    # multiplier: direct multiplier (linear ramp to future years)
-    # amount: absolute level (e.g., $/tCO2e), constant for future years
-    # absolute: absolute value (e.g., t/ha, t/head, kgN/ha), overwrites the parameter itself
-    # best_value: read the specified column from Scenario_variable_historical_range.xlsx and apply like absolute
-    # Note: MC values are numeric draws; "best_value" behaves like absolute here, "profile" is not used in MC.
-    # Bounds can be "Y2020_XX" (e.g., Y2020_90) to express a multiplier around the 2020 baseline.
-}
+from run_settings import workflow_config
+
+CONFIG = workflow_config("S5_1_1_sensitivity_mc_variable_effect")
 
 GROUPS: Dict[str, Dict[str, object]] = {
     "yield_feed": {
@@ -427,7 +151,8 @@ def _append_log(path: Path, message: str) -> None:
         pass
 
 
-def _reset_output_file(path: Path) -> None:
+def _reset_output_file(path: Path, options) -> None:
+    guard_summary_replacement(path, options)
     try:
         if path.exists():
             path.unlink()
@@ -465,8 +190,12 @@ def _dedupe_csv_by_scenario(path: Path) -> pd.DataFrame:
 def _read_validated_run_csv(
     path: Path,
     validation: ResumeValidation,
+    summary_sink: Optional[dict] = None,
 ) -> pd.DataFrame:
     """Read a current-run CSV only when every row has the exact run identity."""
+    memory = validated_summary_frame(summary_sink, validation, path, artifact_matches_validated_run)
+    if memory is not None:
+        return memory
     if not artifact_matches_validated_run(path, validation):
         return pd.DataFrame()
     try:
@@ -497,6 +226,7 @@ def _validated_resume_artifacts(
     *,
     expected_scenario_id: str,
     expected_resume_fingerprint: str,
+    summary_sink: Optional[dict] = None,
 ) -> Tuple[ResumeValidation, pd.DataFrame, pd.DataFrame]:
     """Validate status/manifest first, then open both required fast artifacts."""
     validation = validate_run_for_resume(
@@ -516,10 +246,12 @@ def _validated_resume_artifacts(
     summary_df = _read_validated_run_csv(
         scenario_dir / "Emis" / "emissions_fast_summary.csv",
         validation,
+        summary_sink,
     )
     detail_df = _read_validated_run_csv(
         scenario_dir / "Emis" / "emissions_fast_global_detail.csv",
         validation,
+        summary_sink,
     )
     return validation, summary_df, detail_df
 
@@ -551,10 +283,15 @@ def _s51_resume_fingerprint(
     param_rows: List[Dict[str, object]],
     run_cfg: Dict[str, object],
     year: int,
+    response_options=None,
+    experiment_inputs=None,
 ) -> str:
     """Bind reuse to this exact S5.1 draw and its effective solve options."""
     return build_resume_fingerprint(
         {
+            "model_response_identity": model_response_identity(CFG, run_cfg.get("override_cfg"), options=response_options),
+            "mc_inputs": experiment_inputs,
+            "luc_accounting_identity": build_luc_response_identity(CFG, run_cfg.get("override_cfg")),
             "schema": 1,
             "runner": "S5_1_1_sensitivity_mc_variable_effect",
             "runner_mode": str(runner_mode),
@@ -655,15 +392,9 @@ def _load_mc_specs_effect(
         prefer_sheet,
         nutrition_profile_sheet=nutrition_profile_sheet,
     )
-    xls = pd.ExcelFile(xlsx_path)
-    if prefer_sheet not in xls.sheet_names:
-        raise ValueError(f"Missing MC sheet: {prefer_sheet}")
-    sheet = prefer_sheet
-    df = pd.read_excel(xlsx_path, sheet_name=sheet)
-    df.columns = [str(c).strip() for c in df.columns]
     return _normalize_low_land_new_mc_specs(
-        df,
-        sheet_name=sheet,
+        load_mc_specs(xlsx_path, sheet=prefer_sheet),
+        sheet_name=prefer_sheet,
         nutrition_profile_sheet=nutrition_profile_sheet,
     )
 
@@ -678,36 +409,36 @@ def _fig5_key_label(kind: str, rate_value: float) -> Tuple[str, str, str]:
     kind_l = str(kind or "").strip().lower()
     if abs(rate_value) < 1e-9:
         if kind_l == "yield_rate":
-            return "yield", "yield_current", "当前产率"
+            return "yield", "yield_current", "Current yield"
         if kind_l == "emission_factor":
-            return "emission_factor", "ef_current", "当前EF"
+            return "emission_factor", "ef_current", "Current EF"
         if kind_l == "ruminant_reduction":
-            return "ruminant_reduction", "ruminant_share_0", "反刍热量占比0%"
+            return "ruminant_reduction", "ruminant_share_0", "Ruminant kcal share 0%"
         if kind_l == "losses_ratio":
-            return "losses_ratio", "losses_current", "当前损耗"
+            return "losses_ratio", "losses_current", "Current losses"
         if kind_l == "crop_soil_management_ratio":
-            return "crop_soil_management_ratio", "crop_soil_current", "当前作物土壤管理"
+            return "crop_soil_management_ratio", "crop_soil_current", "Current crop-soil management"
     pct = int(round(abs(rate_value) * 100))
     direction = "up" if rate_value > 0 else "down"
     if kind_l == "yield_rate":
         key = f"yield_{direction}_{pct}"
-        label = f"产率提升{pct}%" if rate_value > 0 else f"产率降低{pct}%"
+        label = f"Yield +{pct}%" if rate_value > 0 else f"Yield -{pct}%"
         return "yield", key, label
     if kind_l == "emission_factor":
         key = f"ef_{direction}_{pct}"
-        label = f"EF升高{pct}%" if rate_value > 0 else f"EF降低{pct}%"
+        label = f"EF +{pct}%" if rate_value > 0 else f"EF -{pct}%"
         return "emission_factor", key, label
     if kind_l == "ruminant_reduction":
         key = f"ruminant_share_{pct}"
-        label = f"反刍热量占比{pct}%"
+        label = f"Ruminant kcal share {pct}%"
         return "ruminant_reduction", key, label
     if kind_l == "losses_ratio":
         key = f"losses_{direction}_{pct}"
-        label = f"损耗升高{pct}%" if rate_value > 0 else f"损耗降低{pct}%"
+        label = f"Losses +{pct}%" if rate_value > 0 else f"Losses -{pct}%"
         return "losses_ratio", key, label
     if kind_l == "crop_soil_management_ratio":
         key = f"crop_soil_{direction}_{pct}"
-        label = f"作物土壤管理升高{pct}%" if rate_value > 0 else f"作物土壤管理降低{pct}%"
+        label = f"Crop-soil management +{pct}%" if rate_value > 0 else f"Crop-soil management -{pct}%"
         return "crop_soil_management_ratio", key, label
     return "", "", ""
 
@@ -940,7 +671,7 @@ def _run_variable_effect(args: Dict[str, object]) -> None:
     if not bool(cfg.get("enabled", True)):
         raise RuntimeError("variable_effect is disabled in CONFIG.")
 
-    args["paths"] = DataPaths()
+    args["paths"] = copy.copy(model_paths)
     scenario_cfg = ScenarioConfig()
     universe = build_universe_from_dict_v3(args["paths"].dict_v3_path, scenario_cfg)
     base_year = int(scenario_cfg.years_hist_end or 2020)
@@ -963,7 +694,7 @@ def _run_variable_effect(args: Dict[str, object]) -> None:
     base_out = (
         Path(cfg.get("output_dir") or "")
         if cfg.get("output_dir")
-        else Path(get_results_base()) / "MC_Sensitivity_Variable_Effect"
+        else workflow_output('s51')
     )
     _ensure_dir(base_out)
     batch_state = _resolve_batch_settings(cfg.get("batch", {}) or {})
@@ -979,13 +710,14 @@ def _run_variable_effect(args: Dict[str, object]) -> None:
     mc_samples_dir = output_paths["mc_samples_dir"]
     runs_dir = output_paths["runs_dir"]
 
-    baselines = _load_mc_baselines(args["paths"], universe, base_year=base_year)
-    shared_run_cache = build_run_baseline_cache(
-        args["paths"],
-        scenario_cfg,
-        universe,
-        future_last_only=bool(cfg.get("future_last_only", True)),
+    baselines = (_load_mc_baselines(args["paths"], universe, base_year=base_year)
+                 if bool(cfg.get("save_sample_workbook", False)) else {})
+    settings, response_options, shared_run_cache = prepare_mc_runtime(
+        args["paths"], CFG, seed=int(args["seed"]), output_dir=base_out, pipeline=run_one_pipeline,
+        baseline_factory=build_run_baseline_cache, config=scenario_cfg, universe=universe,
+        prepare_missing=int(batch_state["index"]) == 1,
     )
+    experiment_inputs = mc_input_identity(args["paths"], settings)
     mc_mode_default = str(CFG.get("mc_y2020_non_ef_mode", "shared")).strip().lower() or "shared"
     mc_mode_non_ef, mc_mode_ef, ef_process_mode = _resolve_mc_modes(cfg)
 
@@ -1027,9 +759,9 @@ def _run_variable_effect(args: Dict[str, object]) -> None:
     # Summary tables are derived outputs, never resume authorities.  Rebuild
     # them from the per-scenario provenance decisions below so a newly failed
     # rerun cannot leave an older "valid" row in the final sample table.
-    _reset_output_file(out_path)
-    _reset_output_file(status_path)
-    _reset_output_file(meta_path)
+    _reset_output_file(out_path, response_options)
+    _reset_output_file(status_path, response_options)
+    _reset_output_file(meta_path, response_options)
 
     print(f"[S5_1_1] output_dir={output_paths['active_output_dir']}")
     print(
@@ -1050,248 +782,262 @@ def _run_variable_effect(args: Dict[str, object]) -> None:
     valid_runs = 0
     invalid_runs = 0
     skipped_runs = 0
-    for local_idx, task_index in enumerate(task_indices, start=1):
-        task = tasks[task_index]
-        kind = str(task["kind"])
-        rate_val = float(task["rate_value"])
-        level_tag = str(task["level_tag"])
-        sample_idx = int(task["sample_index"])
-        sample_id = int(task["sample_id"])
-        scenario_id = str(task["scenario_id"])
+    with CsvRowBuffer(int(cfg.get("flush_every_n_runs", 10))) as output_buffer:
+        for local_idx, task_index in enumerate(task_indices, start=1):
+            task = tasks[task_index]
+            kind = str(task["kind"])
+            rate_val = float(task["rate_value"])
+            level_tag = str(task["level_tag"])
+            sample_idx = int(task["sample_index"])
+            sample_id = int(task["sample_id"])
+            scenario_id = str(task["scenario_id"])
+            summary_sink = {}
 
-        unit_row = None
-        param_rows = None
-        effects = None
-        rows_by_kind = None
-        status_row = _apply_batch_meta(
-            {
-                "task_id": int(task["task_id"]),
-                "variable": kind,
-                "rate_value": rate_val,
-                "level_tag": level_tag,
-                "sample_id": sample_id,
-                "scenario_id": scenario_id,
-                "scenario_dir": str(runs_dir / scenario_id),
-                "run_id": "",
-                "resume_fingerprint": "",
-                "status": "unknown",
-                "emissions_2080_gt": np.nan,
-                "message": "",
-            },
-            batch_state,
-        )
-        try:
-            unit_row = unit_matrix[sample_idx] if sample_idx < len(unit_matrix) else _draw_unit_row_for_specs(
-                specs_df,
-                seed=int(args["seed"]) + sample_idx * 1000,
-                config=cfg.get("sampling", {}),
-            )
-            param_rows = _draw_mc_param_rows(
-                specs_df,
-                unit_row=unit_row,
-                quantile_bounds=q_bounds,
-                group_q_bounds=None,
-                group_lookup=None,
-                row_q_bounds=None,
-                sampling_cfg=cfg.get("sampling", {}),
-            )
-            changed = _override_param_rows(param_rows, kind=kind, rate_value=rate_val)
-            if changed == 0:
-                print(f"[WARN] No rate rows overridden for {kind} at {rate_val}.")
-            scenario_resume_fingerprint = _s51_resume_fingerprint(
-                runner_mode="variable_effect",
-                scenario_id=scenario_id,
-                param_rows=param_rows,
-                run_cfg=cfg,
-                year=int(args["year"]),
-            )
-            status_row["resume_fingerprint"] = scenario_resume_fingerprint
-
-            effects = _build_scenario_effects(
-                param_rows,
-                universe,
-                scenario_id=scenario_id,
-                mc_y2020_mode=mc_mode_non_ef,
-                mc_mode_non_ef=mc_mode_non_ef,
-                mc_mode_ef=mc_mode_ef,
-                ef_process_mode=ef_process_mode,
-            )
-            rows_by_kind = _build_mc_sample_rows(
-                effects,
-                universe=universe,
-                baselines=baselines,
-                scenario_id=scenario_id,
-                sample_id=sample_id,
-                attempt=1,
-                mc_mode_default=mc_mode_default,
-                mc_mode_non_ef=mc_mode_non_ef,
-                mc_mode_ef=mc_mode_ef,
-                ef_process_mode=ef_process_mode,
-            )
-            _write_mc_sample_xlsx(
-                mc_samples_dir,
-                scenario_id=scenario_id,
-                sample_id=sample_id,
-                attempt=1,
-                rows_by_kind=rows_by_kind,
-            )
-
-            scenario_dir = runs_dir / scenario_id
-            emis_dir = scenario_dir / "Emis"
-            emis_path = emis_dir / "emissions_summary.xlsx"
-            resume_validation: Optional[ResumeValidation] = None
-            resume_summary_df = pd.DataFrame()
-            resume_detail_df = pd.DataFrame()
-            reuse_existing = False
-            if resume_enabled:
-                (
-                    resume_validation,
-                    resume_summary_df,
-                    resume_detail_df,
-                ) = _validated_resume_artifacts(
-                    scenario_dir,
-                    expected_scenario_id=scenario_id,
-                    expected_resume_fingerprint=scenario_resume_fingerprint,
-                )
-                reuse_existing = _resume_artifacts_ready(
-                    scenario_dir,
-                    resume_validation,
-                    resume_summary_df,
-                    resume_detail_df,
-                )
-                if reuse_existing:
-                    skipped_runs += 1
-                    status_row["message"] = (
-                        f"validated resume run_id={resume_validation.run_id}"
-                    )
-                    if skipped_runs == 1 or skipped_runs % 50 == 0:
-                        print(
-                            f"[S5_1_1] validated resume {skipped_runs}: {scenario_id} "
-                            f"(task {local_idx}/{assigned_tasks})"
-                        )
-                else:
-                    reason = (
-                        resume_validation.reason
-                        if not resume_validation.allowed
-                        else "missing_stale_or_identity_mismatched_required_artifacts"
-                    )
-                    print(f"[S5_1_1] resume rejected for {scenario_id}: {reason}; rerun")
-
-            if not reuse_existing:
-                run_one_pipeline(
-                    args["paths"],
-                    pre_macc_e0=CFG["premacc_e0"],
-                    scenario_id=scenario_id,
-                    scenario_params=None,
-                    scenario_effects=effects,
-                    solve=CFG["solve"],
-                    use_fao_modules=CFG["use_fao_modules"],
-                    future_last_only=CFG["future_last_only"],
-                    use_linear=CFG["use_linear_model"],
-                    fast_emis_only=bool(cfg.get("fast_emis_only", False)),
-                    fast_emis_year=int(args["year"]),
-                    resume_fingerprint=scenario_resume_fingerprint,
-                    save_root=str(runs_dir),
-                    mc_precheck=precheck_enabled,
-                    mc_precheck_year=int(args["year"]),
-                    prebuilt_config=scenario_cfg,
-                    prebuilt_universe=universe,
-                    prebuilt_run_cache=shared_run_cache,
-                )
-
-                (
-                    resume_validation,
-                    resume_summary_df,
-                    resume_detail_df,
-                ) = _validated_resume_artifacts(
-                    scenario_dir,
-                    expected_scenario_id=scenario_id,
-                    expected_resume_fingerprint=scenario_resume_fingerprint,
-                )
-                if not _resume_artifacts_ready(
-                    scenario_dir,
-                    resume_validation,
-                    resume_summary_df,
-                    resume_detail_df,
-                ):
-                    reason = (
-                        resume_validation.reason
-                        if not resume_validation.allowed
-                        else "missing_stale_or_identity_mismatched_required_artifacts"
-                    )
-                    raise RuntimeError(
-                        f"run completed without reusable current-generation outputs: {reason}"
-                    )
-            status_row["run_id"] = resume_validation.run_id
-
-            neg_msg = _validate_nonluc_fast_emissions(
-                scenario_dir,
-                validation=resume_validation,
-            )
-            if neg_msg:
-                invalid_runs += 1
-                status_row["status"] = "invalid_fast_emissions"
-                status_row["message"] = neg_msg
-                print(f"[S5_1_1] skip {scenario_id}: {neg_msg}")
-                continue
-
-            gap_msg = _validate_market_balance_gap(
-                scenario_dir,
-                max_gap_rate=float(cfg.get("market_gap_max_rate", 0.05) or 0.05),
-                validation=resume_validation,
-            )
-            if gap_msg:
-                invalid_runs += 1
-                status_row["status"] = "invalid_market_balance"
-                status_row["message"] = gap_msg
-                print(f"[S5_1_1] skip {scenario_id}: {gap_msg}")
-                continue
-
-            emis_gt = _read_global_emissions_2080_gt(
-                emis_path,
-                year=args["year"],
-                unit_scale=args["unit_scale"],
-                validation=resume_validation,
-            )
-            status_row["emissions_2080_gt"] = emis_gt
-            if np.isfinite(emis_gt):
-                _append_rows_csv(
-                    [{
-                        "variable": kind,
-                        "rate_value": rate_val,
-                        "level_tag": level_tag,
-                        "sample_id": sample_id,
-                        "scenario_id": scenario_id,
-                        "run_id": resume_validation.run_id,
-                        "resume_fingerprint": scenario_resume_fingerprint,
-                        "emissions_2080_gt": emis_gt,
-                    }],
-                    out_path,
-                )
-                valid_runs += 1
-                status_row["status"] = "valid"
-                if valid_runs == 1 or valid_runs % 25 == 0 or local_idx == assigned_tasks:
-                    print(
-                        f"[S5_1_1] valid {valid_runs}/{assigned_tasks} in active run "
-                        f"({scenario_id}, task {local_idx}/{assigned_tasks})"
-                    )
-            else:
-                invalid_runs += 1
-                status_row["status"] = "invalid_emissions"
-                status_row["message"] = "emissions_2080_gt is NaN or non-finite"
-                print(f"[S5_1_1] skip invalid output {scenario_id}: emissions_2080_gt is NaN")
-        except Exception as exc:
-            invalid_runs += 1
-            status_row["status"] = "run_error"
-            status_row["message"] = str(exc)
-            print(f"[S5_1_1] skip failed task {scenario_id}: {exc}")
-        finally:
-            _append_rows_csv([status_row], status_path)
             unit_row = None
             param_rows = None
             effects = None
             rows_by_kind = None
-            gc.collect()
+            status_row = _apply_batch_meta(
+                {
+                    "task_id": int(task["task_id"]),
+                    "variable": kind,
+                    "rate_value": rate_val,
+                    "level_tag": level_tag,
+                    "sample_id": sample_id,
+                    "scenario_id": scenario_id,
+                    "scenario_dir": str(runs_dir / scenario_id),
+                    "run_id": "",
+                    "resume_fingerprint": "",
+                    "status": "unknown",
+                    "emissions_2080_gt": np.nan,
+                    "message": "",
+                },
+                batch_state,
+            )
+            try:
+                unit_row = unit_matrix[sample_idx] if sample_idx < len(unit_matrix) else _draw_unit_row_for_specs(
+                    specs_df,
+                    seed=int(args["seed"]) + sample_idx * 1000,
+                    config=cfg.get("sampling", {}),
+                )
+                param_rows = _draw_mc_param_rows(
+                    specs_df,
+                    unit_row=unit_row,
+                    quantile_bounds=q_bounds,
+                    group_q_bounds=None,
+                    group_lookup=None,
+                    row_q_bounds=None,
+                    sampling_cfg=cfg.get("sampling", {}),
+                )
+                changed = _override_param_rows(param_rows, kind=kind, rate_value=rate_val)
+                if changed == 0:
+                    print(f"[WARN] No rate rows overridden for {kind} at {rate_val}.")
+                scenario_resume_fingerprint = _s51_resume_fingerprint(
+                    runner_mode="variable_effect",
+                    scenario_id=scenario_id,
+                    param_rows=param_rows,
+                    run_cfg=cfg,
+                    year=int(args["year"]),
+                    response_options=response_options,
+                    experiment_inputs=experiment_inputs,
+                )
+                status_row["resume_fingerprint"] = scenario_resume_fingerprint
+
+                effects = _build_scenario_effects(
+                    param_rows,
+                    universe,
+                    scenario_id=scenario_id,
+                    mc_y2020_mode=mc_mode_non_ef,
+                    mc_mode_non_ef=mc_mode_non_ef,
+                    mc_mode_ef=mc_mode_ef,
+                    ef_process_mode=ef_process_mode,
+                )
+                if bool(cfg.get("save_sample_workbook", False)):
+                    rows_by_kind = _build_mc_sample_rows(
+                        effects,
+                        universe=universe,
+                        baselines=baselines,
+                        scenario_id=scenario_id,
+                        sample_id=sample_id,
+                        attempt=1,
+                        mc_mode_default=mc_mode_default,
+                        mc_mode_non_ef=mc_mode_non_ef,
+                        mc_mode_ef=mc_mode_ef,
+                        ef_process_mode=ef_process_mode,
+                    )
+                    _write_mc_sample_xlsx(
+                        mc_samples_dir,
+                        scenario_id=scenario_id,
+                        sample_id=sample_id,
+                        attempt=1,
+                        rows_by_kind=rows_by_kind,
+                    )
+
+                scenario_dir = runs_dir / scenario_id
+                emis_dir = scenario_dir / "Emis"
+                emis_path = emis_dir / "emissions_summary.xlsx"
+                resume_validation: Optional[ResumeValidation] = None
+                resume_summary_df = pd.DataFrame()
+                resume_detail_df = pd.DataFrame()
+                reuse_existing = False
+                if resume_enabled:
+                    (
+                        resume_validation,
+                        resume_summary_df,
+                        resume_detail_df,
+                    ) = _validated_resume_artifacts(
+                        scenario_dir,
+                        summary_sink=summary_sink,
+                        expected_scenario_id=scenario_id,
+                        expected_resume_fingerprint=scenario_resume_fingerprint,
+                    )
+                    reuse_existing = _resume_artifacts_ready(
+                        scenario_dir,
+                        resume_validation,
+                        resume_summary_df,
+                        resume_detail_df,
+                    )
+                    if reuse_existing:
+                        skipped_runs += 1
+                        status_row["message"] = (
+                            f"validated resume run_id={resume_validation.run_id}"
+                        )
+                        if skipped_runs == 1 or skipped_runs % 50 == 0:
+                            print(
+                                f"[S5_1_1] validated resume {skipped_runs}: {scenario_id} "
+                                f"(task {local_idx}/{assigned_tasks})"
+                            )
+                    else:
+                        reason = (
+                            resume_validation.reason
+                            if not resume_validation.allowed
+                            else "missing_stale_or_identity_mismatched_required_artifacts"
+                        )
+                        print(f"[S5_1_1] resume rejected for {scenario_id}: {reason}; rerun")
+
+                if not reuse_existing:
+                    run_one_pipeline(
+                        args["paths"],
+                        summary_sink=summary_sink,
+                        pre_macc_e0=CFG["premacc_e0"],
+                        scenario_id=scenario_id,
+                        scenario_params=None,
+                        scenario_effects=effects,
+                        solve=CFG["solve"],
+                        use_fao_modules=CFG["use_fao_modules"],
+                        future_last_only=CFG["future_last_only"],
+                        use_linear=CFG["use_linear_model"],
+                        fast_emis_only=bool(cfg.get("fast_emis_only", False)),
+                        fast_emis_year=int(args["year"]),
+                        resume_fingerprint=scenario_resume_fingerprint,
+                        save_root=str(runs_dir),
+                        mc_precheck=precheck_enabled,
+                        mc_precheck_year=int(args["year"]),
+                        prebuilt_config=scenario_cfg,
+                        prebuilt_universe=universe,
+                        prebuilt_run_cache=shared_run_cache,
+                        response_options=response_options,
+                        runtime_config=RunConfiguration.capture(mc_bioenergy_settings(
+                            settings, seed=int(args["seed"]), sample_id=sample_id,
+                        )),
+                    )
+
+                    (
+                        resume_validation,
+                        resume_summary_df,
+                        resume_detail_df,
+                    ) = _validated_resume_artifacts(
+                        scenario_dir,
+                        summary_sink=summary_sink,
+                        expected_scenario_id=scenario_id,
+                        expected_resume_fingerprint=scenario_resume_fingerprint,
+                    )
+                    if not _resume_artifacts_ready(
+                        scenario_dir,
+                        resume_validation,
+                        resume_summary_df,
+                        resume_detail_df,
+                    ):
+                        reason = (
+                            resume_validation.reason
+                            if not resume_validation.allowed
+                            else "missing_stale_or_identity_mismatched_required_artifacts"
+                        )
+                        raise RuntimeError(
+                            f"run completed without reusable current-generation outputs: {reason}"
+                        )
+                status_row["run_id"] = resume_validation.run_id
+
+                neg_msg = _validate_nonluc_fast_emissions(
+                    scenario_dir,
+                    summary_sink=summary_sink,
+                    validation=resume_validation,
+                )
+                if neg_msg:
+                    invalid_runs += 1
+                    status_row["status"] = "invalid_fast_emissions"
+                    status_row["message"] = neg_msg
+                    print(f"[S5_1_1] skip {scenario_id}: {neg_msg}")
+                    continue
+
+                gap_msg = _validate_market_balance_gap(
+                    scenario_dir,
+                    max_gap_rate=float(cfg.get("market_gap_max_rate", 0.05) or 0.05),
+                    validation=resume_validation,
+                )
+                if gap_msg:
+                    invalid_runs += 1
+                    status_row["status"] = "invalid_market_balance"
+                    status_row["message"] = gap_msg
+                    print(f"[S5_1_1] skip {scenario_id}: {gap_msg}")
+                    continue
+
+                emis_gt = _read_global_emissions_2080_gt(
+                    emis_path,
+                    summary_sink=summary_sink,
+                    year=args["year"],
+                    unit_scale=args["unit_scale"],
+                    validation=resume_validation,
+                )
+                status_row["emissions_2080_gt"] = emis_gt
+                if np.isfinite(emis_gt):
+                    output_buffer.append(
+                        [{
+                            "variable": kind,
+                            "rate_value": rate_val,
+                            "level_tag": level_tag,
+                            "sample_id": sample_id,
+                            "scenario_id": scenario_id,
+                            "run_id": resume_validation.run_id,
+                            "resume_fingerprint": scenario_resume_fingerprint,
+                            "emissions_2080_gt": emis_gt,
+                        }],
+                        out_path,
+                    )
+                    valid_runs += 1
+                    status_row["status"] = "valid"
+                    if valid_runs == 1 or valid_runs % 25 == 0 or local_idx == assigned_tasks:
+                        print(
+                            f"[S5_1_1] valid {valid_runs}/{assigned_tasks} in active run "
+                            f"({scenario_id}, task {local_idx}/{assigned_tasks})"
+                        )
+                else:
+                    invalid_runs += 1
+                    status_row["status"] = "invalid_emissions"
+                    status_row["message"] = "emissions_2080_gt is NaN or non-finite"
+                    print(f"[S5_1_1] skip invalid output {scenario_id}: emissions_2080_gt is NaN")
+            except Exception as exc:
+                invalid_runs += 1
+                status_row["status"] = "run_error"
+                status_row["message"] = str(exc)
+                print(f"[S5_1_1] skip failed task {scenario_id}: {exc}")
+            finally:
+                output_buffer.append([status_row], status_path)
+                unit_row = None
+                param_rows = None
+                effects = None
+                rows_by_kind = None
+                gc.collect()
 
     final_valid_runs, final_attempted_runs, final_invalid_runs = _variable_effect_counts_from_outputs(
         out_path,
@@ -1352,10 +1098,11 @@ def _read_global_emissions_2080_gt(
     year: int,
     unit_scale: float,
     validation: Optional[ResumeValidation] = None,
+    summary_sink: Optional[dict] = None,
 ) -> float:
     fast_csv = emis_xlsx.parent / "emissions_fast_summary.csv"
     if validation is not None:
-        df = _read_validated_run_csv(fast_csv, validation)
+        df = _read_validated_run_csv(fast_csv, validation, summary_sink)
         if df.empty:
             return float("nan")
     elif fast_csv.exists():
@@ -1397,11 +1144,12 @@ def _validate_nonluc_fast_emissions(
     *,
     tol_kt: float = 1e-9,
     validation: Optional[ResumeValidation] = None,
+    summary_sink: Optional[dict] = None,
 ) -> Optional[str]:
     """Return an error message if fast GCE/GLE details look physically invalid."""
     detail_path = Path(run_dir) / "Emis" / "emissions_fast_global_detail.csv"
     if validation is not None:
-        df = _read_validated_run_csv(detail_path, validation)
+        df = _read_validated_run_csv(detail_path, validation, summary_sink)
         if df.empty:
             return (
                 "fast emission detail is missing, stale, empty, or has a "
@@ -1500,28 +1248,8 @@ def _validate_market_balance_gap(
 
 
 def _mc_element_to_kind(elem: str) -> Optional[str]:
-    elem_l = str(elem or "").strip().lower()
-    if not elem_l:
-        return None
-    if "land" in elem_l and ("carbon" in elem_l or "co2" in elem_l) and "price" in elem_l:
-        return "land_carbon_price"
-    if "ruminant" in elem_l or "ruminate" in elem_l or "intake" in elem_l:
-        return "ruminant_reduction"
-    if "feed" in elem_l and ("intensity" in elem_l or "eff" in elem_l):
-        return "feed_intensity"
-    if "fertilizer" in elem_l or "fertlizer" in elem_l:
-        return "fertilizer_rate"
-    if "manure" in elem_l and ("ratio" in elem_l or "management" in elem_l):
-        return "manure_management_ratio"
-    if "yield" in elem_l and "feed" not in elem_l:
-        return "yield_rate"
-    if "loss" in elem_l or "waste" in elem_l:
-        return "losses_ratio"
-    if "crop_soil_management" in elem_l or ("soil" in elem_l and "management" in elem_l and "ratio" in elem_l):
-        return "crop_soil_management_ratio"
-    if "ef" in elem_l or "emission" in elem_l:
-        return "emission_factor"
-    return None
+    return _normalize_kind(_scenario_mc_element_to_kind(elem)) or None
+
 
 def _normalize_mc_specs(specs_df: pd.DataFrame, *, aggregate_non_ef: bool = False) -> pd.DataFrame:
     """Normalize MC specs. Optionally aggregate non-EF by Element+Unit+Item (default: keep original rows)."""
@@ -1546,6 +1274,9 @@ def _normalize_mc_specs(specs_df: pd.DataFrame, *, aggregate_non_ef: bool = Fals
         max_is_y2020.append(bool(hi_y))
     df["Min_bound"] = min_vals
     df["Max_bound"] = max_vals
+    invalid = ~np.isfinite(df[["Min_bound", "Max_bound"]].astype(float)).all(axis=1)
+    if invalid.any():
+        raise ValueError(f"Missing or non-finite MC bounds at Excel rows {list(df.index[invalid] + 2)}")
     df["Min_is_y2020"] = min_is_y2020
     df["Max_is_y2020"] = max_is_y2020
     df["y2020_bound"] = df["Min_is_y2020"] | df["Max_is_y2020"]
@@ -2519,7 +2250,7 @@ def _load_mc_baselines(paths: DataPaths, universe, *, base_year: int) -> Dict[st
         base_year=base_year,
         universe=universe,
     )
-    comp_path = Path(get_input_base()) / "Production_Trade" / "Demand_composition.xlsx"
+    comp_path = Path(get_data_path('demand_composition'))
     losses_raw = _load_demand_composition_losses_ratio(str(comp_path))
     losses_base: Dict[Tuple[str, str], float] = {}
     demand_item_map: Dict[str, List[str]] = {}
@@ -2563,10 +2294,9 @@ def _load_mc_baselines(paths: DataPaths, universe, *, base_year: int) -> Dict[st
 
     ef_base: Dict[Tuple[str, str, str, str], float] = {}
     ef_unit: Dict[Tuple[str, str, str, str], str] = {}
-    src_base = Path(get_src_base())
-    gle_df = _load_ef_params(src_base / "GLE_parameters.xlsx", sheet_name=0, base_year=base_year)
-    gce_df = _load_ef_params(src_base / "GCE_parameters.xlsx", sheet_name="GCE_parameters", base_year=base_year)
-    soil_df = _load_ef_params(src_base / "Soil_parameters.xlsx", sheet_name=0, base_year=base_year)
+    gle_df = _load_ef_params(Path(get_data_path("gle_parameters_xlsx")), sheet_name=0, base_year=base_year)
+    gce_df = _load_ef_params(Path(get_data_path("gce_parameters_xlsx")), sheet_name="GCE_parameters", base_year=base_year)
+    soil_df = _load_ef_params(Path(get_data_path("soil_parameters_xlsx")), sheet_name=0, base_year=base_year)
     for df in (gle_df, gce_df, soil_df):
         if df is None or df.empty:
             continue
@@ -2585,7 +2315,7 @@ def _load_mc_baselines(paths: DataPaths, universe, *, base_year: int) -> Dict[st
                         ef_unit[key] = str(r["__unit"])
                     except Exception:
                         continue
-    fish_panel = Path(get_input_base()) / "Aquaculture" / "fish_seafood_country_panel_2000_present.xlsx"
+    fish_panel = Path(get_data_path('fish_panel'))
     ef_base.update(_load_fish_ef_base(fish_panel, base_year=base_year))
     fish_units = _load_fish_ef_units(fish_panel)
     for (item, proc, ghg), u in fish_units.items():
@@ -3010,29 +2740,29 @@ def _write_mc_sample_xlsx(out_dir: Path,
     out_path = out_dir / f"{scenario_id}_attempt{attempt:02d}.xlsx"
     with pd.ExcelWriter(out_path) as writer:
         meta_rows = [
-            {"key": "scenario_id", "value": scenario_id, "description": "MC 场景编号"},
-            {"key": "sample_id", "value": sample_id, "description": "样本序号(从1开始)"},
-            {"key": "attempt", "value": attempt, "description": "该样本的第几次尝试(重采样计数)"},
-            {"key": "column.scenario_id", "value": "", "description": "同 scenario_id"},
-            {"key": "column.sample_id", "value": "", "description": "同 sample_id"},
-            {"key": "column.attempt", "value": "", "description": "同 attempt"},
-            {"key": "column.country", "value": "", "description": "国家/地区名称"},
-            {"key": "column.commodity", "value": "", "description": "商品/品类名称"},
-            {"key": "column.process", "value": "", "description": "排放过程(仅 emission_factor / crop_soil_management_ratio)"},
-            {"key": "column.ghg", "value": "", "description": "GHG 类型(仅 emission_factor)"},
-            {"key": "column.mc_unit", "value": "", "description": "MC配置中的单位类型(rate/multiplier/amount/absolute)"},
-            {"key": "column.value_unit", "value": "", "description": "模型变量真实单位(如t/ha、t/head、kgN/ha、ratio等)"},
-            {"key": "column.value_y2020", "value": "", "description": "基期Y2020的实际值(按国家-商品取值)"},
-            {"key": "column.value_draw", "value": "", "description": "抽样值；存在Y2020边界时记为实际使用的u(=mc_u)"},
-            {"key": "column.value_sample", "value": "", "description": "用于模型的最终值；若有Y2020边界则先算min/max再用mc_u线性插值"},
-            {"key": "column.ratio", "value": "", "description": "相对基期比例(value_sample/value_y2020)。若基期缺失且Y2020边界为双比例，则按lo/hi与u计算"},
-            {"key": "column.mc_u", "value": "", "description": "抽样位置u∈[0,1]，已应用q_low/q_high裁剪"},
-            {"key": "column.min_bound", "value": "", "description": "原始最小边界(解析后数值，例如Y2020_90转为0.9)"},
-            {"key": "column.max_bound", "value": "", "description": "原始最大边界(解析后数值)"},
-            {"key": "column.min_bound_value", "value": "", "description": "按国家基期换算后的最小边界值(绝对值)"},
-            {"key": "column.max_bound_value", "value": "", "description": "按国家基期换算后的最大边界值(绝对值)"},
-            {"key": "column.min_is_y2020", "value": "", "description": "Min_bound 是否为 Y2020 比例边界"},
-            {"key": "column.max_is_y2020", "value": "", "description": "Max_bound 是否为 Y2020 比例边界"},
+            {"key": "scenario_id", "value": scenario_id, "description": "MC scenario ID"},
+            {"key": "sample_id", "value": sample_id, "description": "Sample index (1-based)"},
+            {"key": "attempt", "value": attempt, "description": "Attempt index for this sample (resampling counter)"},
+            {"key": "column.scenario_id", "value": "", "description": "Same as scenario_id"},
+            {"key": "column.sample_id", "value": "", "description": "Same as sample_id"},
+            {"key": "column.attempt", "value": "", "description": "Same as attempt"},
+            {"key": "column.country", "value": "", "description": "Country/region name"},
+            {"key": "column.commodity", "value": "", "description": "Commodity/item name"},
+            {"key": "column.process", "value": "", "description": "Emission process (emission_factor / crop_soil_management_ratio only)"},
+            {"key": "column.ghg", "value": "", "description": "GHG type (emission_factor only)"},
+            {"key": "column.mc_unit", "value": "", "description": "Unit type in MC config (rate/multiplier/amount/absolute)"},
+            {"key": "column.value_unit", "value": "", "description": "Physical model variable unit (e.g., t/ha, t/head, kgN/ha, ratio)"},
+            {"key": "column.value_y2020", "value": "", "description": "Actual Y2020 baseline value (by country-commodity)"},
+            {"key": "column.value_draw", "value": "", "description": "Sampled draw; recorded as u (=mc_u) when Y2020 bounds apply"},
+            {"key": "column.value_sample", "value": "", "description": "Final value used in model; linearly interpolated via mc_u between min/max when Y2020 bounds apply"},
+            {"key": "column.ratio", "value": "", "description": "Ratio to baseline (value_sample/value_y2020); computed from lo/hi and u if baseline is missing and both bounds are Y2020 ratios"},
+            {"key": "column.mc_u", "value": "", "description": "Sampled quantile u in [0,1] after q_low/q_high clipping"},
+            {"key": "column.min_bound", "value": "", "description": "Raw minimum bound (parsed numeric value, e.g., Y2020_90 -> 0.9)"},
+            {"key": "column.max_bound", "value": "", "description": "Raw maximum bound (parsed numeric value)"},
+            {"key": "column.min_bound_value", "value": "", "description": "Minimum bound converted to absolute country-baseline value"},
+            {"key": "column.max_bound_value", "value": "", "description": "Maximum bound converted to absolute country-baseline value"},
+            {"key": "column.min_is_y2020", "value": "", "description": "Whether Min_bound is a Y2020 relative ratio bound"},
+            {"key": "column.max_is_y2020", "value": "", "description": "Whether Max_bound is a Y2020 relative ratio bound"},
         ]
         meta = pd.DataFrame(meta_rows)
         meta.to_excel(writer, sheet_name="meta", index=False)
@@ -3274,16 +3004,17 @@ def main() -> None:
         return
     _configure_cfg(mc_cfg)
 
-    args["paths"] = DataPaths()
+    args["paths"] = copy.copy(model_paths)
     cfg = ScenarioConfig()
     universe = build_universe_from_dict_v3(args["paths"].dict_v3_path, cfg)
     region_members = _build_region_members(universe)
     base_year = int(cfg.years_hist_end or 2020)
 
-    specs_df = load_mc_specs(args["paths"].scenario_config_xlsx)
-    if specs_df is None or specs_df.empty:
-        raise RuntimeError("MC specs sheet is empty or missing.")
-    specs_df = _normalize_mc_specs(specs_df)
+    specs_df = _normalize_mc_specs(_load_mc_specs_effect(
+        args["paths"].scenario_config_xlsx,
+        prefer_sheet=mc_cfg.get("mc_sheet_prefer") or CFG["mc_sheet"],
+        nutrition_profile_sheet=CFG["nutrition_profile_sheet"],
+    ))
 
     base_out = (
         Path(mc_cfg.get("output_dir") or "")
@@ -3291,9 +3022,15 @@ def main() -> None:
         else Path(get_results_base()) / "MC_Sensitivity_Yield_EF"
     )
     _ensure_dir(base_out)
+    settings, response_options, shared_run_cache = prepare_mc_runtime(
+        args["paths"], CFG, seed=int(args["seed"]), output_dir=base_out, pipeline=run_one_pipeline,
+        baseline_factory=build_run_baseline_cache, config=cfg, universe=universe,
+    )
+    experiment_inputs = mc_input_identity(args["paths"], settings)
     mc_samples_dir = base_out / "MC"
     _ensure_dir(mc_samples_dir)
-    baselines = _load_mc_baselines(args["paths"], universe, base_year=base_year)
+    baselines = (_load_mc_baselines(args["paths"], universe, base_year=base_year)
+                 if bool(mc_cfg.get("save_sample_workbook", False)) else {})
     mc_mode_default = str(CFG.get("mc_y2020_non_ef_mode", "shared")).strip().lower() or "shared"
     mc_mode_non_ef, mc_mode_ef, ef_process_mode = _resolve_mc_modes(mc_cfg)
 
@@ -3317,7 +3054,7 @@ def main() -> None:
         summary_dir = group_out / "summary"
         _ensure_dir(summary_dir)
         summary_dirs[group_key] = summary_dir
-        _reset_output_file(summary_dir / "samples.csv")
+        _reset_output_file(summary_dir / "samples.csv", response_options)
 
     unit_matrix = _sample_unit_matrix_for_specs(
         specs_df,
@@ -3356,282 +3093,299 @@ def main() -> None:
     precheck_enabled = bool(precheck_cfg.get("enabled", False))
     max_resample = int(precheck_cfg.get("max_resample", 0) or 0)
 
-    for idx in range(int(mc_cfg.get("samples", 0))):
-        sample_id = idx + 1
-        scenario_id = f"MC_{sample_id:05d}"
-        attempt = 0
-        group_q_bounds = None
-        row_q_bounds = None
-        if adapt_enabled and adapt_mode == "group_quantile":
-            group_q_bounds = _init_group_q_bounds(q_bounds, groups_cfg, target_groups)
-        while True:
-            if attempt == 0:
-                unit_row = unit_matrix[idx]
-            else:
-                unit_row = _draw_unit_row_for_specs(
-                    specs_df,
-                    seed=int(args["seed"]) + idx * 1000 + attempt,
-                    config=mc_cfg.get("sampling", {}),
-                )
-            param_rows = _draw_mc_param_rows(
-                specs_df,
-                unit_row=unit_row,
-                quantile_bounds=q_bounds,
-                group_q_bounds=group_q_bounds,
-                group_lookup=group_lookup,
-                row_q_bounds=row_q_bounds,
-                sampling_cfg=mc_cfg.get("sampling", {}),
-            )
-            scenario_resume_fingerprint = _s51_resume_fingerprint(
-                runner_mode="mc",
-                scenario_id=scenario_id,
-                param_rows=param_rows,
-                run_cfg=mc_cfg,
-                year=int(args["year"]),
-            )
-            effects = _build_scenario_effects(
-                param_rows,
-                universe,
-                scenario_id=scenario_id,
-                mc_y2020_mode=str(mc_cfg.get("mc_non_ef_mode", "shared")),
-                mc_mode_non_ef=mc_mode_non_ef,
-                mc_mode_ef=mc_mode_ef,
-                ef_process_mode=ef_process_mode,
-            )
-            attempt_id = attempt + 1
-            rows_by_kind = _build_mc_sample_rows(
-                effects,
-                universe=universe,
-                baselines=baselines,
-                scenario_id=scenario_id,
-                sample_id=sample_id,
-                attempt=attempt_id,
-                mc_mode_default=mc_mode_default,
-                mc_mode_non_ef=mc_mode_non_ef,
-                mc_mode_ef=mc_mode_ef,
-                ef_process_mode=ef_process_mode,
-            )
-            _write_mc_sample_xlsx(
-                mc_samples_dir,
-                scenario_id=scenario_id,
-                sample_id=sample_id,
-                attempt=attempt_id,
-                rows_by_kind=rows_by_kind,
-            )
-
-            scenario_dir = runs_dir / scenario_id
-            emis_dir = scenario_dir / "Emis"
-            emis_path = emis_dir / "emissions_summary.xlsx"
-            resample_log = base_out / "resample.log"
-            model_log = scenario_dir / "Log" / "model.log"
-            resume_validation: Optional[ResumeValidation] = None
-            resume_summary_df = pd.DataFrame()
-            resume_detail_df = pd.DataFrame()
-            reuse_existing = False
-            if bool(mc_cfg.get("resume")):
-                (
-                    resume_validation,
-                    resume_summary_df,
-                    resume_detail_df,
-                ) = _validated_resume_artifacts(
-                    scenario_dir,
-                    expected_scenario_id=scenario_id,
-                    expected_resume_fingerprint=scenario_resume_fingerprint,
-                )
-                reuse_existing = _resume_artifacts_ready(
-                    scenario_dir,
-                    resume_validation,
-                    resume_summary_df,
-                    resume_detail_df,
-                )
-                if reuse_existing:
-                    print(
-                        f"[S5_1_1] validated resume {scenario_id}: "
-                        f"run_id={resume_validation.run_id}"
-                    )
+    with CsvRowBuffer(int(mc_cfg.get("flush_every_n_runs", 10))) as output_buffer:
+        for idx in range(int(mc_cfg.get("samples", 0))):
+            sample_id = idx + 1
+            scenario_id = f"MC_{sample_id:05d}"
+            summary_sink = {}
+            attempt = 0
+            group_q_bounds = None
+            row_q_bounds = None
+            if adapt_enabled and adapt_mode == "group_quantile":
+                group_q_bounds = _init_group_q_bounds(q_bounds, groups_cfg, target_groups)
+            while True:
+                if attempt == 0:
+                    unit_row = unit_matrix[idx]
                 else:
-                    reason = (
-                        resume_validation.reason
-                        if not resume_validation.allowed
-                        else "missing_stale_or_identity_mismatched_required_artifacts"
+                    unit_row = _draw_unit_row_for_specs(
+                        specs_df,
+                        seed=int(args["seed"]) + idx * 1000 + attempt,
+                        config=mc_cfg.get("sampling", {}),
                     )
-                    print(f"[S5_1_1] resume rejected for {scenario_id}: {reason}; rerun")
-
-            if not reuse_existing:
-                try:
-                    run_one_pipeline(
-                        args["paths"],
-                        pre_macc_e0=CFG["premacc_e0"],
+                param_rows = _draw_mc_param_rows(
+                    specs_df,
+                    unit_row=unit_row,
+                    quantile_bounds=q_bounds,
+                    group_q_bounds=group_q_bounds,
+                    group_lookup=group_lookup,
+                    row_q_bounds=row_q_bounds,
+                    sampling_cfg=mc_cfg.get("sampling", {}),
+                )
+                scenario_resume_fingerprint = _s51_resume_fingerprint(
+                    runner_mode="mc",
+                    scenario_id=scenario_id,
+                    param_rows=param_rows,
+                    run_cfg=mc_cfg,
+                    year=int(args["year"]),
+                    response_options=response_options,
+                    experiment_inputs=experiment_inputs,
+                )
+                effects = _build_scenario_effects(
+                    param_rows,
+                    universe,
+                    scenario_id=scenario_id,
+                    mc_y2020_mode=str(mc_cfg.get("mc_non_ef_mode", "shared")),
+                    mc_mode_non_ef=mc_mode_non_ef,
+                    mc_mode_ef=mc_mode_ef,
+                    ef_process_mode=ef_process_mode,
+                )
+                attempt_id = attempt + 1
+                if bool(mc_cfg.get("save_sample_workbook", False)):
+                    rows_by_kind = _build_mc_sample_rows(
+                        effects,
+                        universe=universe,
+                        baselines=baselines,
                         scenario_id=scenario_id,
-                        scenario_params=None,
-                        scenario_effects=effects,
-                        solve=CFG["solve"],
-                        use_fao_modules=CFG["use_fao_modules"],
-                        future_last_only=CFG["future_last_only"],
-                        use_linear=CFG["use_linear_model"],
-                        fast_emis_only=bool(mc_cfg.get("fast_emis_only", True)),
-                        fast_emis_year=int(args["year"]),
-                        resume_fingerprint=scenario_resume_fingerprint,
-                        save_root=str(runs_dir),
-                        mc_precheck=precheck_enabled,
-                        mc_precheck_year=int(args["year"]),
+                        sample_id=sample_id,
+                        attempt=attempt_id,
+                        mc_mode_default=mc_mode_default,
+                        mc_mode_non_ef=mc_mode_non_ef,
+                        mc_mode_ef=mc_mode_ef,
+                        ef_process_mode=ef_process_mode,
                     )
-                except MCPrecheckFailed as exc:
-                    attempt += 1
-                    header = f"[MC-RESAMPLE] {scenario_id} attempt {attempt} failed: {exc}"
-                    print(header)
-                    _append_log(resample_log, header)
-                    _append_log(model_log, header)
-                    cfg_msg = (
-                        f"[MC-RESAMPLE] config: adapt_enabled={adapt_enabled}, mode={adapt_mode}, "
-                        f"target_groups={target_groups}, shrink_step={shrink_step}, "
-                        f"min_q_low={min_q_low}, max_q_high={max_q_high}, base_q_bounds={q_bounds}"
+                    _write_mc_sample_xlsx(
+                        mc_samples_dir,
+                        scenario_id=scenario_id,
+                        sample_id=sample_id,
+                        attempt=attempt_id,
+                        rows_by_kind=rows_by_kind,
                     )
-                    print(cfg_msg)
-                    _append_log(resample_log, cfg_msg)
-                    _append_log(model_log, cfg_msg)
-                    failed_regions, failed_countries, severity = _extract_failed_regions(exc, universe)
-                    try:
-                        max_scale = float(severity_cfg.get("max_scale", 0.0))
-                    except Exception:
-                        max_scale = 0.0
-                    severity_scale = 1.0
-                    if bool(severity_cfg.get("enabled", False)) and severity > 0:
-                        if max_scale > 0:
-                            severity_scale = 1.0 + min(severity, max_scale)
-                        else:
-                            severity_scale = 1.0 + severity
-                    if failed_regions:
-                        msg = f"[MC-RESAMPLE] failed regions: {len(failed_regions)}"
-                        print(msg)
-                        _append_log(resample_log, msg)
-                        _append_log(model_log, msg)
-                    if severity > 0:
-                        msg = f"[MC-RESAMPLE] severity scale: {severity_scale:.2f} (max severity={severity:.3f})"
-                        print(msg)
-                        _append_log(resample_log, msg)
-                        _append_log(model_log, msg)
-                    if adapt_enabled and adapt_mode == "group_quantile" and group_q_bounds is not None:
-                        before_bounds = dict(group_q_bounds)
-                        _shrink_group_bounds(
-                            group_q_bounds,
-                            target_groups=target_groups,
-                            shrink_step=shrink_step,
-                            min_q_low=min_q_low,
-                            max_q_high=max_q_high,
-                            scale=severity_scale,
+
+                scenario_dir = runs_dir / scenario_id
+                emis_dir = scenario_dir / "Emis"
+                emis_path = emis_dir / "emissions_summary.xlsx"
+                resample_log = base_out / "resample.log"
+                model_log = scenario_dir / "Log" / "model.log"
+                resume_validation: Optional[ResumeValidation] = None
+                resume_summary_df = pd.DataFrame()
+                resume_detail_df = pd.DataFrame()
+                reuse_existing = False
+                if bool(mc_cfg.get("resume")):
+                    (
+                        resume_validation,
+                        resume_summary_df,
+                        resume_detail_df,
+                    ) = _validated_resume_artifacts(
+                        scenario_dir,
+                        summary_sink=summary_sink,
+                        expected_scenario_id=scenario_id,
+                        expected_resume_fingerprint=scenario_resume_fingerprint,
+                    )
+                    reuse_existing = _resume_artifacts_ready(
+                        scenario_dir,
+                        resume_validation,
+                        resume_summary_df,
+                        resume_detail_df,
+                    )
+                    if reuse_existing:
+                        print(
+                            f"[S5_1_1] validated resume {scenario_id}: "
+                            f"run_id={resume_validation.run_id}"
                         )
-                        if before_bounds != group_q_bounds:
-                            changed = [
-                                f"{g}: {before_bounds[g]} -> {group_q_bounds[g]}"
-                                for g in group_q_bounds
-                                if before_bounds.get(g) != group_q_bounds.get(g)
-                            ]
-                            if changed:
-                                msg = f"[MC-RESAMPLE] adjusted group quantile bounds: {', '.join(changed)}"
+                    else:
+                        reason = (
+                            resume_validation.reason
+                            if not resume_validation.allowed
+                            else "missing_stale_or_identity_mismatched_required_artifacts"
+                        )
+                        print(f"[S5_1_1] resume rejected for {scenario_id}: {reason}; rerun")
+
+                if not reuse_existing:
+                    try:
+                        run_one_pipeline(
+                            args["paths"],
+                            summary_sink=summary_sink,
+                            pre_macc_e0=CFG["premacc_e0"],
+                            scenario_id=scenario_id,
+                            scenario_params=None,
+                            scenario_effects=effects,
+                            solve=CFG["solve"],
+                            use_fao_modules=CFG["use_fao_modules"],
+                            future_last_only=CFG["future_last_only"],
+                            use_linear=CFG["use_linear_model"],
+                            fast_emis_only=bool(mc_cfg.get("fast_emis_only", True)),
+                            fast_emis_year=int(args["year"]),
+                            resume_fingerprint=scenario_resume_fingerprint,
+                            save_root=str(runs_dir),
+                            mc_precheck=precheck_enabled,
+                            mc_precheck_year=int(args["year"]),
+                            prebuilt_config=cfg,
+                            prebuilt_universe=universe,
+                            prebuilt_run_cache=shared_run_cache,
+                            response_options=response_options,
+                            runtime_config=RunConfiguration.capture(mc_bioenergy_settings(
+                                settings, seed=int(args["seed"]), sample_id=sample_id,
+                            )),
+                        )
+                    except MCPrecheckFailed as exc:
+                        attempt += 1
+                        header = f"[MC-RESAMPLE] {scenario_id} attempt {attempt} failed: {exc}"
+                        print(header)
+                        _append_log(resample_log, header)
+                        _append_log(model_log, header)
+                        cfg_msg = (
+                            f"[MC-RESAMPLE] config: adapt_enabled={adapt_enabled}, mode={adapt_mode}, "
+                            f"target_groups={target_groups}, shrink_step={shrink_step}, "
+                            f"min_q_low={min_q_low}, max_q_high={max_q_high}, base_q_bounds={q_bounds}"
+                        )
+                        print(cfg_msg)
+                        _append_log(resample_log, cfg_msg)
+                        _append_log(model_log, cfg_msg)
+                        failed_regions, failed_countries, severity = _extract_failed_regions(exc, universe)
+                        try:
+                            max_scale = float(severity_cfg.get("max_scale", 0.0))
+                        except Exception:
+                            max_scale = 0.0
+                        severity_scale = 1.0
+                        if bool(severity_cfg.get("enabled", False)) and severity > 0:
+                            if max_scale > 0:
+                                severity_scale = 1.0 + min(severity, max_scale)
+                            else:
+                                severity_scale = 1.0 + severity
+                        if failed_regions:
+                            msg = f"[MC-RESAMPLE] failed regions: {len(failed_regions)}"
+                            print(msg)
+                            _append_log(resample_log, msg)
+                            _append_log(model_log, msg)
+                        if severity > 0:
+                            msg = f"[MC-RESAMPLE] severity scale: {severity_scale:.2f} (max severity={severity:.3f})"
+                            print(msg)
+                            _append_log(resample_log, msg)
+                            _append_log(model_log, msg)
+                        if adapt_enabled and adapt_mode == "group_quantile" and group_q_bounds is not None:
+                            before_bounds = dict(group_q_bounds)
+                            _shrink_group_bounds(
+                                group_q_bounds,
+                                target_groups=target_groups,
+                                shrink_step=shrink_step,
+                                min_q_low=min_q_low,
+                                max_q_high=max_q_high,
+                                scale=severity_scale,
+                            )
+                            if before_bounds != group_q_bounds:
+                                changed = [
+                                    f"{g}: {before_bounds[g]} -> {group_q_bounds[g]}"
+                                    for g in group_q_bounds
+                                    if before_bounds.get(g) != group_q_bounds.get(g)
+                                ]
+                                if changed:
+                                    msg = f"[MC-RESAMPLE] adjusted group quantile bounds: {', '.join(changed)}"
+                                    print(msg)
+                                    _append_log(resample_log, msg)
+                                    _append_log(model_log, msg)
+                            else:
+                                msg = "[MC-RESAMPLE] no group quantile adjustment applied"
                                 print(msg)
                                 _append_log(resample_log, msg)
                                 _append_log(model_log, msg)
                         else:
-                            msg = "[MC-RESAMPLE] no group quantile adjustment applied"
+                            msg = "[MC-RESAMPLE] no adaptive resample adjustment (disabled or not configured)"
                             print(msg)
                             _append_log(resample_log, msg)
                             _append_log(model_log, msg)
-                    else:
-                        msg = "[MC-RESAMPLE] no adaptive resample adjustment (disabled or not configured)"
-                        print(msg)
-                        _append_log(resample_log, msg)
-                        _append_log(model_log, msg)
-                    if adapt_enabled and adapt_mode == "group_quantile":
-                        row_q_bounds, stats = _build_row_q_bounds(
-                            specs_df,
-                            base_bounds=q_bounds,
-                            group_lookup=group_lookup,
-                            group_q_bounds=group_q_bounds,
-                            direction_cfg=direction_cfg,
-                            region_cfg=region_cfg,
-                            failed_regions=failed_regions,
-                            failed_countries=failed_countries,
-                            region_members=region_members,
-                            min_q_low=min_q_low,
-                            max_q_high=max_q_high,
-                            severity_scale=severity_scale,
-                        )
-                        if stats.get("adjusted_rows", 0) > 0:
-                            msg = (
-                                f"[MC-RESAMPLE] directional/region adjustments: "
-                                f"targeted_rows={stats.get('targeted_rows', 0)}, "
-                                f"adjusted_rows={stats.get('adjusted_rows', 0)}"
+                        if adapt_enabled and adapt_mode == "group_quantile":
+                            row_q_bounds, stats = _build_row_q_bounds(
+                                specs_df,
+                                base_bounds=q_bounds,
+                                group_lookup=group_lookup,
+                                group_q_bounds=group_q_bounds,
+                                direction_cfg=direction_cfg,
+                                region_cfg=region_cfg,
+                                failed_regions=failed_regions,
+                                failed_countries=failed_countries,
+                                region_members=region_members,
+                                min_q_low=min_q_low,
+                                max_q_high=max_q_high,
+                                severity_scale=severity_scale,
                             )
-                            print(msg)
-                            _append_log(resample_log, msg)
-                            _append_log(model_log, msg)
-                    if max_resample <= 0 or attempt > max_resample:
-                        raise RuntimeError(
-                            f"MC precheck failed after {attempt} attempts for {scenario_id}: {exc}"
-                        ) from exc
-                    continue
+                            if stats.get("adjusted_rows", 0) > 0:
+                                msg = (
+                                    f"[MC-RESAMPLE] directional/region adjustments: "
+                                    f"targeted_rows={stats.get('targeted_rows', 0)}, "
+                                    f"adjusted_rows={stats.get('adjusted_rows', 0)}"
+                                )
+                                print(msg)
+                                _append_log(resample_log, msg)
+                                _append_log(model_log, msg)
+                        if max_resample <= 0 or attempt > max_resample:
+                            raise RuntimeError(
+                                f"MC precheck failed after {attempt} attempts for {scenario_id}: {exc}"
+                            ) from exc
+                        continue
 
-                (
+                    (
+                        resume_validation,
+                        resume_summary_df,
+                        resume_detail_df,
+                    ) = _validated_resume_artifacts(
+                        scenario_dir,
+                        summary_sink=summary_sink,
+                        expected_scenario_id=scenario_id,
+                        expected_resume_fingerprint=scenario_resume_fingerprint,
+                    )
+                if not _resume_artifacts_ready(
+                    scenario_dir,
                     resume_validation,
                     resume_summary_df,
                     resume_detail_df,
-                ) = _validated_resume_artifacts(
-                    scenario_dir,
-                    expected_scenario_id=scenario_id,
-                    expected_resume_fingerprint=scenario_resume_fingerprint,
-                )
-            if not _resume_artifacts_ready(
-                scenario_dir,
-                resume_validation,
-                resume_summary_df,
-                resume_detail_df,
-            ):
-                reason = (
-                    resume_validation.reason
-                    if resume_validation is not None and not resume_validation.allowed
-                    else "missing_stale_or_identity_mismatched_required_artifacts"
-                )
-                raise RuntimeError(
-                    f"run completed without reusable current-generation outputs: {reason}"
-                )
-            break
+                ):
+                    reason = (
+                        resume_validation.reason
+                        if resume_validation is not None and not resume_validation.allowed
+                        else "missing_stale_or_identity_mismatched_required_artifacts"
+                    )
+                    raise RuntimeError(
+                        f"run completed without reusable current-generation outputs: {reason}"
+                    )
+                break
 
-        run_dir = runs_dir / scenario_id
-        neg_msg = _validate_nonluc_fast_emissions(
-            run_dir,
-            validation=resume_validation,
-        )
-        if neg_msg:
-            print(f"[S5_1_1] skip {scenario_id}: {neg_msg}")
-            continue
+            run_dir = runs_dir / scenario_id
+            neg_msg = _validate_nonluc_fast_emissions(
+                run_dir,
+                summary_sink=summary_sink,
+                validation=resume_validation,
+            )
+            if neg_msg:
+                print(f"[S5_1_1] skip {scenario_id}: {neg_msg}")
+                continue
 
-        gap_msg = _validate_market_balance_gap(
-            run_dir,
-            max_gap_rate=float(mc_cfg.get("market_gap_max_rate", 0.05) or 0.05),
-            validation=resume_validation,
-        )
-        if gap_msg:
-            print(f"[S5_1_1] skip {scenario_id}: {gap_msg}")
-            continue
+            gap_msg = _validate_market_balance_gap(
+                run_dir,
+                max_gap_rate=float(mc_cfg.get("market_gap_max_rate", 0.05) or 0.05),
+                validation=resume_validation,
+            )
+            if gap_msg:
+                print(f"[S5_1_1] skip {scenario_id}: {gap_msg}")
+                continue
 
-        emis_gt = _read_global_emissions_2080_gt(
-            emis_path,
-            year=args["year"],
-            unit_scale=args["unit_scale"],
-            validation=resume_validation,
-        )
-        base_row = {
-            "sample_id": sample_id,
-            "scenario_id": scenario_id,
-            "run_id": resume_validation.run_id,
-            "resume_fingerprint": scenario_resume_fingerprint,
-            "emissions_2080_gt": emis_gt,
-        }
-        for group_key in groups_to_run:
-            row = dict(base_row)
-            row.update(_build_param_map(param_rows, group_key))
-            _append_rows_csv([row], summary_dirs[group_key] / "samples.csv")
+            emis_gt = _read_global_emissions_2080_gt(
+                emis_path,
+                summary_sink=summary_sink,
+                year=args["year"],
+                unit_scale=args["unit_scale"],
+                validation=resume_validation,
+            )
+            base_row = {
+                "sample_id": sample_id,
+                "scenario_id": scenario_id,
+                "run_id": resume_validation.run_id,
+                "resume_fingerprint": scenario_resume_fingerprint,
+                "emissions_2080_gt": emis_gt,
+            }
+            for group_key in groups_to_run:
+                row = dict(base_row)
+                row.update(_build_param_map(param_rows, group_key))
+                output_buffer.append([row], summary_dirs[group_key] / "samples.csv")
 
     out_paths: List[Path] = []
     cost_status_frames: List[pd.DataFrame] = []

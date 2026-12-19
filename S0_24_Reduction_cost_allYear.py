@@ -5,8 +5,8 @@ import os
 
 # 1. Configuration parameters
 
-INPUT_FILE = '../../input/Price_Cost/Cost/macc_results_raw_AGRICULTURE.csv'
-OUTPUT_EXCEL = '../../input/Price_Cost/Cost/MACC_Weighted_Cost_by_Species_AllYears.xlsx'
+INPUT_FILE = 'input/Price_Cost/Cost/macc_results_raw_AGRICULTURE.csv'
+OUTPUT_EXCEL = 'input/Price_Cost/Cost/MACC_Weighted_Cost_by_Species_AllYears.xlsx'
 
 
 # 2. Classification and matching logic, unchanged
@@ -30,8 +30,8 @@ ag_mapping_rules = {
     'application': 'Manure applied to soils', 'spread': 'Manure applied to soils', 'injection': 'Manure applied to soils',
     'drained': 'Drained organic soils', 'organic soil': 'Drained organic soils', 'water table': 'Drained organic soils',
     'burning': 'Burning crop residues',
-    'reforestation': 'De/Reforestation_crop', 'afforestation': 'De/Reforestation_crop', 'forest': 'De/Reforestation_crop',
-    'silvopasture': 'De/Reforestation_pasture'
+    'reforestation': 'Reforestation_crop', 'afforestation': 'Reforestation_crop', 'forest': 'Reforestation_crop',
+    'silvopasture': 'Reforestation_pasture'
 }
 
 def match_ag_tech(tech_name):
@@ -68,9 +68,9 @@ if __name__ == "__main__":
         os.makedirs(output_dir)
 
     # 1. Read and preprocess.
-    print(f"正在读取文件: {INPUT_FILE}")
+    print(f"Reading file: {INPUT_FILE}")
     if not os.path.exists(INPUT_FILE):
-        raise FileNotFoundError("未找到输入文件！")
+        raise FileNotFoundError("Input file not found.")
         
     df_raw = pd.read_csv(INPUT_FILE)
     df_raw.columns = df_raw.columns.str.strip()
@@ -78,7 +78,7 @@ if __name__ == "__main__":
     df_raw.rename(columns={'tech_long': 'Technology', 'q_total': 'Reduction_potential', 'p': 'Unit_Cost'}, inplace=True)
     
     # Preprocess Process and Species.
-    print("正在进行技术分类匹配...")
+    print("Matching technology categories...")
     df_raw['Process'] = df_raw['Technology'].apply(match_ag_tech)
     df_raw['Species'] = df_raw.apply(get_species, axis=1)
     
@@ -90,20 +90,20 @@ if __name__ == "__main__":
         all_years = sorted(df_raw['year'].dropna().unique().tolist())
         # Convert years to integers, e.g. 2030.0 -> 2030.
         all_years = [int(y) for y in all_years]
-        print(f"检测到文件包含的年份: {all_years}")
+        print(f"Detected years in file: {all_years}")
     else:
-        print("警告: 文件中未找到 'year' 列，将作为单一数据集处理。")
+        print("Warning: 'year' column not found; processing as a single dataset.")
         all_years = ['All_Data']
 
     # 3. Loop through years and write Excel.
     summary_counts_list = [] # Store summary statistics.
     
-    print(f"准备写入 Excel: {OUTPUT_EXCEL}")
+    print(f"Preparing to write Excel: {OUTPUT_EXCEL}")
     try:
         with pd.ExcelWriter(OUTPUT_EXCEL, engine='openpyxl') as writer:
             
             for target_year in all_years:
-                print(f"\n>>> 处理年份: {target_year}")
+                print(f"\n>>> Processing year: {target_year}")
                 
                 # A. Select data.
                 if target_year == 'All_Data':
@@ -112,7 +112,7 @@ if __name__ == "__main__":
                     df_year = df_raw[df_raw['year'] == target_year].copy()
                 
                 if df_year.empty:
-                    print(f"    警告: 该年份无数据，跳过。")
+                    print(f"    Warning: no data for this year; skipping.")
                     continue
                 
                 # B. Weighted average costs in sheets 2020, 2030, etc.
@@ -134,7 +134,7 @@ if __name__ == "__main__":
                 # Write the sheet.
                 sheet_name = str(target_year)
                 df_detail.to_excel(writer, sheet_name=sheet_name, index=False)
-                print(f"    已生成 Sheet: {sheet_name}")
+                print(f"    Generated Sheet: {sheet_name}")
 
                 # C. Count records.
                 # Count by country and Process.
@@ -144,16 +144,16 @@ if __name__ == "__main__":
             
             # 4. Generate a summary-statistics sheet.
             if summary_counts_list:
-                print("\n>>> 正在生成汇总统计表 (Summary_Data_Counts)...")
+                print("\n>>> Generating summary count table (Summary_Data_Counts)...")
                 df_summary_counts = pd.concat(summary_counts_list, ignore_index=True)
                 cols = ['Year', country_col, 'Process', 'Data_Rows_Count']
                 df_summary_counts = df_summary_counts[cols]
                 df_summary_counts = df_summary_counts.sort_values(by=['Year', country_col, 'Process'])
                 
                 df_summary_counts.to_excel(writer, sheet_name='Summary_Data_Counts', index=False)
-                print(f"    已写入 Sheet: Summary_Data_Counts")
+                print(f"    Written Sheet: Summary_Data_Counts")
             
-            print(f"\n>>> 全部完成！Excel 已保存至: {OUTPUT_EXCEL}")
+            print(f"\n>>> All done. Excel saved to: {OUTPUT_EXCEL}")
 
     except Exception as e:
-        print(f"\n 保存失败: {e}")
+        print(f"\nSave failed: {e}")

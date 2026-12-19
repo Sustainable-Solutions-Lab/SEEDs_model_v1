@@ -1,4 +1,4 @@
-﻿"""
+"""
 Simplified supply-demand equilibrium model: linear elasticities, regional aggregation, full emissions and constraints.
 ================================================================
 
@@ -23,7 +23,12 @@ Objectives:
 """
 
 from __future__ import annotations
+from config_paths import get_data_path
 from feed_product_accounts import bounded_feed_credit
+from production_scope import resident_production_excluded
+from model_response import ModelResponseOptions, ResponseDataError, resolve_model_options, food_income_multiplier, load_income_parameter_evidence, nonprice_supply_shift
+from response_nonlinear import NativeResponseEquations, optimize_native, select_native_land_sources, audit_nonlinear_solution
+from solver_budget import SolveBudget, SolveBudgetExceeded, attach_budget, optimize_budgeted
 from armington_ces import (attach_ces_sources, update_ces_approximation,
                            prepare_quantity_projection, recover_projected_ces, ces_value)
 import json
@@ -33,7 +38,7 @@ import logging
 import pickle
 from pathlib import Path
 from typing import Dict, List, Tuple, Optional, Any, Union, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from collections import defaultdict
 
 import gurobipy as gp
@@ -45,6 +50,7 @@ from model_run_status import normalize_solver_status, solver_result_is_extractab
 from runtime_data_cache import read_tabular_cached
 
 from S3_5_land_use_change import LUCConfig
+from config_paths import get_input_base, get_src_base
 
 TC2CO2 = 44.0 / 12.0
 LOSS_RATIO_EPS = 1e-9
@@ -142,6 +148,26 @@ def _resolve_production_cost_weight(
     if not np.isfinite(weight) or weight <= 0.0:
         return 0.0
     return weight
+
+
+def _fold_fixed_objective_terms(model, objectives, *, mutable_bound_variables=()):
+    """Substitute permanent fixed values; retain penalties on reopened variables."""
+    model.update()
+    mutable_indices = {variable.index for variable in mutable_bound_variables}
+    records = []
+    for stage, expression in objectives.items():
+        for k in reversed(range(expression.size())):
+            variable = expression.getVar(k)
+            if variable.LB != variable.UB or variable.index in mutable_indices:
+                continue
+            coefficient = expression.getCoeff(k)
+            constant = coefficient * variable.LB
+            records.append(dict(stage=stage, variable=variable.VarName,
+                                coefficient=coefficient, fixed_value=variable.LB,
+                                constant_contribution=constant))
+            expression.remove(k)
+            expression.addConstant(constant)
+    return records
 
 
 def _build_production_cost_objective(
@@ -427,148 +453,10 @@ def _reconcile_base_land_stock(
     tol: float = 1e-6,
     log_unmet: bool = True,
 ) -> Tuple[Dict[str, float], Dict[str, float], Dict[str, float]]:
-    """
-    Reconcile base land stock with base production-implied land demand.
-
-    Multi-future rolling solves can fail when base cropland/grassland stock is
-    materially below Q0/yield-implied land demand. Reconcile the base stock by
-    moving surplus cropland/grassland first, then forest, while conserving
-    total land.
-    """
-    crop_area = {str(k): float(v or 0.0) for k, v in (base_cropland_area or {}).items()}
-    grass_area = {str(k): float(v or 0.0) for k, v in (base_grassland_area or {}).items()}
-    forest_area = {str(k): float(v or 0.0) for k, v in (base_forest_area or {}).items()}
-
-    adjusted = []
-    unmet = []
-    all_regions = (
-        set(crop_area.keys())
-        | set(grass_area.keys())
-        | set(forest_area.keys())
-        | {str(k) for k in (base_cropland_demand or {}).keys()}
-        | {str(k) for k in (base_grassland_demand or {}).keys()}
-    )
-
-    for r in all_regions:
-        crop = float(crop_area.get(r, 0.0) or 0.0)
-        grass = float(grass_area.get(r, 0.0) or 0.0)
-        forest = float(forest_area.get(r, 0.0) or 0.0)
-        crop_need = max(float((base_cropland_demand or {}).get(r, 0.0) or 0.0), 0.0)
-        grass_need = max(float((base_grassland_demand or {}).get(r, 0.0) or 0.0), 0.0)
-        total_before = crop + grass + forest
-
-        moved_g2c = 0.0
-        moved_f2c = 0.0
-        moved_c2g = 0.0
-        moved_f2g = 0.0
-
-        crop_deficit = max(crop_need - crop, 0.0)
-        if crop_deficit > tol:
-            grass_surplus = max(grass - grass_need, 0.0)
-            moved_g2c = min(crop_deficit, grass_surplus)
-            crop += moved_g2c
-            grass -= moved_g2c
-            crop_deficit = max(crop_need - crop, 0.0)
-            if crop_deficit > tol:
-                moved_f2c = min(crop_deficit, forest)
-                crop += moved_f2c
-                forest -= moved_f2c
-
-        grass_deficit = max(grass_need - grass, 0.0)
-        if grass_deficit > tol:
-            crop_surplus = max(crop - crop_need, 0.0)
-            moved_c2g = min(grass_deficit, crop_surplus)
-            grass += moved_c2g
-            crop -= moved_c2g
-            grass_deficit = max(grass_need - grass, 0.0)
-            if grass_deficit > tol:
-                moved_f2g = min(grass_deficit, forest)
-                grass += moved_f2g
-                forest -= moved_f2g
-
-        crop = max(crop, 0.0)
-        grass = max(grass, 0.0)
-        forest = max(forest, 0.0)
-
-        total_after = crop + grass + forest
-        if abs(total_after - total_before) > 1e-4 and logger is not None:
-            logger.warning(
-                "[LINEAR] %s land reconcile total drift: region=%s before=%.6e after=%.6e",
-                context,
-                r,
-                total_before,
-                total_after,
-            )
-
-        crop_area[r] = crop
-        grass_area[r] = grass
-        forest_area[r] = forest
-
-        if any(abs(v) > tol for v in (moved_g2c, moved_f2c, moved_c2g, moved_f2g)):
-            adjusted.append(
-                (
-                    r,
-                    crop,
-                    grass,
-                    forest,
-                    crop_need,
-                    grass_need,
-                    moved_g2c,
-                    moved_f2c,
-                    moved_c2g,
-                    moved_f2g,
-                )
-            )
-
-        rem_crop = max(crop_need - crop, 0.0)
-        rem_grass = max(grass_need - grass, 0.0)
-        if rem_crop > 1e-3 or rem_grass > 1e-3:
-            unmet.append((r, rem_crop, rem_grass, total_before, crop_need, grass_need))
-
-    if logger is not None and adjusted:
-        logger.info(
-            "[LINEAR] %s land reconcile active: adjusted_regions=%d",
-            context,
-            len(adjusted),
-        )
-        for sample in adjusted[:10]:
-            r, crop, grass, forest, crop_need, grass_need, moved_g2c, moved_f2c, moved_c2g, moved_f2g = sample
-            logger.info(
-                "[LINEAR] %s land reconcile sample region=%s crop=%.6e grass=%.6e forest=%.6e "
-                "(crop_need=%.6e grass_need=%.6e g2c=%.6e f2c=%.6e c2g=%.6e f2g=%.6e)",
-                context,
-                r,
-                crop,
-                grass,
-                forest,
-                crop_need,
-                grass_need,
-                moved_g2c,
-                moved_f2c,
-                moved_c2g,
-                moved_f2g,
-            )
-    if logger is not None and unmet and log_unmet:
-        logger.warning(
-            "[LINEAR] %s land reconcile unmet demand remains in %d regions",
-            context,
-            len(unmet),
-        )
-        for sample in unmet[:10]:
-            r, rem_crop, rem_grass, total_before, crop_need, grass_need = sample
-            logger.warning(
-                "[LINEAR] %s land reconcile unmet sample region=%s rem_crop=%.6e rem_grass=%.6e "
-                "(total_before=%.6e crop_need=%.6e grass_need=%.6e)",
-                context,
-                r,
-                rem_crop,
-                rem_grass,
-                total_before,
-                crop_need,
-                grass_need,
-            )
-
-    return crop_area, grass_area, forest_area
+    """Compatibility entry: validate reference accounts without changing any land stock."""
+    from pasture_luc_accounts import baseline_check
+    baseline_check(base_cropland_area,base_grassland_area,base_forest_area,base_cropland_demand,base_grassland_demand)
+    return dict(base_cropland_area),dict(base_grassland_area),dict(base_forest_area)
 
 def _compute_luc_emissions_from_solution(
     qs: Dict[Tuple[str, str, int], float],
@@ -590,6 +478,7 @@ def _compute_luc_emissions_from_solution(
     base_grassland_area: Optional[Dict[str, float]] = None,
     luc_shift_area_mode: str = 'abs',
     feed_background_pasture: Optional[Dict[Tuple[str, int], float]] = None,
+    cotton_joint_accounts: Optional[List[Dict[str, Any]]] = None,
 ) -> Tuple[
     Dict[Tuple[str, int], float],
     Dict[Tuple[str, int], float],
@@ -631,8 +520,25 @@ def _compute_luc_emissions_from_solution(
 
     crop_demand = defaultdict(float)
     grass_demand = defaultdict(float)
+    joint_crops = set()
+    for row in cotton_joint_accounts or []:
+        key = row['country'], row['year']
+        joint_crops.add(key)
+        crop_demand[key] += row['cotton_area_ha'] + row['other_oilcrops_area_ha']
     for (r, j, t), val in qs.items():
+        if (r,t) in joint_crops and j in {'Oilpalm','Cotton'}:
+            continue
+        # Future LUC uses the baseline and future years only.
+        if t < hist_end_year:
+            continue
         if j == "Fish, Seafood":
+            continue
+        # Zero physical production uses no cropland, including import-only
+        # accounts without a calibrated domestic yield. Positive/negative
+        # quantities still follow the existing yield and quantity checks.
+        qs_raw = float(val or 0.0)
+        if qs_raw == 0.0:
+            crop_demand[(r, t)] += 0.0  # Retain the baseline stock offset for this year.
             continue
         node_data = idx.get((r, j, t)) if idx else None
         yield_j = _cropland_yield0(
@@ -642,7 +548,6 @@ def _compute_luc_emissions_from_solution(
             year=t,
             context="luc_crop_area",
         )
-        qs_raw = float(val or 0.0)
         coef_grass = 0.0
         if grassland_method == 'dynamic' and node_data is not None:
             coef_grass = float(node_data.get('grassland_coef', 0.0) or 0.0)
@@ -676,7 +581,12 @@ def _compute_luc_emissions_from_solution(
 
     base_crop_demand = defaultdict(float)
     base_grass_demand = defaultdict(float)
+    for row in cotton_joint_accounts or []:
+        if row['year']==hist_end_year:
+            base_crop_demand[row['country']] += row['cotton_area_ha'] + row['other_oilcrops_area_ha']
     for (r, j, t), node_data in idx.items():
+        if (r,t) in joint_crops and j in {'Oilpalm','Cotton'}:
+            continue
         if t != hist_end_year:
             continue
         if j == "Fish, Seafood":
@@ -836,7 +746,7 @@ def solve_with_luc_iteration(
     nodes: List[Any],
     commodities: List[str],
     years: List[int],
-    time_limit: float = 300.0,
+    time_limit: Optional[float] = None,
     dict_v3_path: Optional[str] = None,
     output_dir: Optional[str] = None,
     gurobi_log_path: Optional[str] = None,
@@ -852,8 +762,14 @@ def solve_with_luc_iteration(
     price_wedge_by_region: Optional[Dict[str, float]] = None,
     market_clearing_mode: str = 'country_trade',
     armington_sigma_by_comm: Optional[Dict[Any, float]] = None,
+    world_price_closure: str = 'arithmetic_mean',
+    trade_export_source_reference_mode: str = 'calibrated_only',
+    armington_source_sigma_by_comm: Optional[Dict[str, float]] = None,
     trade_base_net_import: Optional[Dict[Tuple[str, str], float]] = None,
     trade_base_volume: Optional[Dict[Tuple[str, str], float]] = None,
+    trade_observed_reference: Optional[pd.DataFrame] = None,
+    trade_future_import_share_floor: Optional[Dict[Tuple[str, str, int], float]] = None,
+    trade_export_capacity_additions: Optional[List[Dict[str, Any]]] = None,
     trade_cap_region_volume: Optional[Dict[Tuple[str, str], float]] = None,
     trade_cap_region_map: Optional[Dict[Any, str]] = None,
     trade_cap_ratio: Any = None,
@@ -909,7 +825,8 @@ def solve_with_luc_iteration(
     limit_reforestation_to_released_ag_land: bool = True,
     prevent_land_conversion_cycles: bool = True,
     reforestation_physical_cap_enabled: bool = True,
-    reforestation_max_forest_increase_ratio: Optional[float] = 0.30,
+    reforestation_max_forest_increase_ratio: Optional[float] = 0.30,  # retired compatibility argument
+    land_accounting_options: Optional[Dict[str, Any]] = None,
     ruminant_intake_cap: Optional[Dict[Tuple[str, int], float]] = None,
     ruminant_commodities: Optional[List[str]] = None,
     max_growth_rate_per_period: Optional[float] = None,
@@ -963,8 +880,12 @@ def solve_with_luc_iteration(
     cost_strategy_metadata: Optional[Mapping[str, Mapping[str, Any]]] = None,
     post_solve_violation_tol: Optional[float] = 1e-6,
     post_solve_violation_top_n: int = 20,
+    response_options: Optional[ModelResponseOptions] = None,
+    solver_budget: Optional[SolveBudget] = None,
 ) -> Dict:
     logger = logging.getLogger(__name__)
+    if solver_budget is None:
+        solver_budget = SolveBudget(time_limit)
 
     luc_penalty: Dict[Tuple[str, int], Dict[str, float]] = {}
     history = []
@@ -976,6 +897,7 @@ def solve_with_luc_iteration(
             commodities=commodities,
             years=years,
             time_limit=time_limit,
+            solver_budget=solver_budget,
             dict_v3_path=dict_v3_path,
             output_dir=output_dir,
             gurobi_log_path=gurobi_log_path,
@@ -991,8 +913,14 @@ def solve_with_luc_iteration(
             price_wedge_by_region=price_wedge_by_region,
             market_clearing_mode=market_clearing_mode,
             armington_sigma_by_comm=armington_sigma_by_comm,
+            world_price_closure=world_price_closure,
+            trade_export_source_reference_mode=trade_export_source_reference_mode,
+            armington_source_sigma_by_comm=armington_source_sigma_by_comm,
             trade_base_net_import=trade_base_net_import,
             trade_base_volume=trade_base_volume,
+            trade_observed_reference=trade_observed_reference,
+            trade_future_import_share_floor=trade_future_import_share_floor,
+            trade_export_capacity_additions=trade_export_capacity_additions,
             trade_cap_region_volume=trade_cap_region_volume,
             trade_cap_region_map=trade_cap_region_map,
             trade_cap_ratio=trade_cap_ratio,
@@ -1048,6 +976,7 @@ def solve_with_luc_iteration(
             prevent_land_conversion_cycles=prevent_land_conversion_cycles,
             reforestation_physical_cap_enabled=reforestation_physical_cap_enabled,
             reforestation_max_forest_increase_ratio=reforestation_max_forest_increase_ratio,
+            land_accounting_options=land_accounting_options,
             ruminant_intake_cap=ruminant_intake_cap,
             ruminant_commodities=ruminant_commodities,
             max_growth_rate_per_period=max_growth_rate_per_period,
@@ -1095,6 +1024,8 @@ def solve_with_luc_iteration(
             feed_crop_link_credit=feed_crop_link_credit,
             post_solve_violation_tol=post_solve_violation_tol,
             post_solve_violation_top_n=post_solve_violation_top_n,
+        
+            response_options=response_options,
         )
 
         status = result.get('status')
@@ -1104,6 +1035,7 @@ def solve_with_luc_iteration(
             return result
 
         emis_crop, emis_pasture, d_crop_pos, d_grass_pos = _compute_luc_emissions_from_solution(
+            cotton_joint_accounts=result.get('cotton_joint_accounts'),
             qs=result.get('Qs', {}),
             idx=result.get('idx', {}),
             years=years,
@@ -1642,7 +1574,7 @@ def _load_m49_to_country(dict_v3_path: Optional[str]) -> Dict[str, str]:
     if dict_v3_path is None:
         try:
             from config_paths import get_src_base
-            dict_v3_path = str(Path(get_src_base()) / 'dict_v3.xlsx')
+            dict_v3_path = get_data_path('dict_v3_path')
         except Exception:
             return {}
     try:
@@ -1664,11 +1596,12 @@ def _load_nutrition_item_mapping(dict_v3_path: Optional[str], indicator: str) ->
     if dict_v3_path is None:
         try:
             from config_paths import get_src_base
-            dict_v3_path = str(Path(get_src_base()) / 'dict_v3.xlsx')
+            dict_v3_path = get_data_path('dict_v3_path')
         except Exception:
             return {}
     try:
-        df = pd.read_excel(dict_v3_path, sheet_name='Emis_item')
+        from item_dictionary import load_item_dictionary
+        df = load_item_dictionary(dict_v3_path).rows
     except Exception:
         return {}
     if 'Item_Emis' not in df.columns or 'Item_Nutrition_Map' not in df.columns:
@@ -1717,7 +1650,7 @@ def _load_nonfood_commodities(dict_v3_path: Optional[str]) -> set:
     if dict_v3_path is None:
         try:
             from config_paths import get_src_base
-            dict_v3_path = str(Path(get_src_base()) / 'dict_v3.xlsx')
+            dict_v3_path = get_data_path('dict_v3_path')
         except Exception:
             return set()
     try:
@@ -1734,7 +1667,7 @@ def _load_crop_commodities(dict_v3_path: Optional[str]) -> set:
     if dict_v3_path is None:
         try:
             from config_paths import get_src_base
-            dict_v3_path = str(Path(get_src_base()) / 'dict_v3.xlsx')
+            dict_v3_path = get_data_path('dict_v3_path')
         except Exception:
             return set()
     try:
@@ -1751,7 +1684,7 @@ def _load_item_demand_extra_and_map(dict_v3_path: Optional[str]) -> Tuple[set, D
     if dict_v3_path is None:
         try:
             from config_paths import get_src_base
-            dict_v3_path = str(Path(get_src_base()) / 'dict_v3.xlsx')
+            dict_v3_path = get_data_path('dict_v3_path')
         except Exception:
             return set(), {}
     if not dict_v3_path or not Path(dict_v3_path).exists():
@@ -1896,16 +1829,21 @@ def build_nutrition_demand_map(nutrition_xlsx: str,
                                country_by_m49: Optional[Dict[str, str]] = None,
                                nutrition_profile_sheet: Any = 0,
                                separate_nonfood_demand: bool = False,
+                               eat_observations: Optional[dict] = None,
                                ) -> Dict[Tuple[str, str, int], float]:
     logger = logging.getLogger(__name__)
     if not nutrition_xlsx or not Path(nutrition_xlsx).exists():
-        logger.warning(f"[NUT_DEMAND] 找不到营养数据文件: {nutrition_xlsx}")
+        logger.warning(f"[NUT_DEMAND] Nutrition data file not found: {nutrition_xlsx}")
         return {}
     item_map = _load_nutrition_item_mapping(dict_v3_path, indicator)
     if not item_map:
-        logger.warning("[NUT_DEMAND] Item_Nutrition_Map 映射为空，无法构建营养需求")
+        logger.warning("[NUT_DEMAND] Item_Nutrition_Map mapping is empty; cannot build nutrition demand")
         return {}
     df = read_tabular_cached(nutrition_xlsx, sheet_name=nutrition_profile_sheet)
+    if 'food_account_version' in df:
+        from item_dictionary import VERSION as FOOD_ACCOUNT_VERSION
+        if df.food_account_version.dropna().eq(FOOD_ACCOUNT_VERSION).all():
+            separate_nonfood_demand=True
     logger.info(
         "[NUT_DEMAND] nutrition profile source=%s sheet=%s",
         nutrition_xlsx,
@@ -1914,7 +1852,7 @@ def build_nutrition_demand_map(nutrition_xlsx: str,
     df.columns = [str(c).strip() for c in df.columns]
     required_cols = {'M49_Country_Code', 'Item', 'Element'}
     if not required_cols.issubset(df.columns):
-        logger.warning("[NUT_DEMAND] Nutrition_profile 缺少必要列")
+        logger.warning("[NUT_DEMAND] Nutrition_profile is missing required columns")
         return {}
     element_map = {
         'energy': 'Food supply (kcal/capita/day)',
@@ -1924,14 +1862,28 @@ def build_nutrition_demand_map(nutrition_xlsx: str,
     element_name = element_map.get(indicator, element_map['energy'])
     df = df[df['Element'].astype(str).str.strip().str.lower() == element_name.lower()].copy()
     if df.empty:
-        logger.warning(f"[NUT_DEMAND] Nutrition_profile 中找不到元素: {element_name}")
+        logger.warning(f"[NUT_DEMAND] Element not found in Nutrition_profile: {element_name}")
         return {}
     year_cols = [c for c in df.columns if isinstance(c, str) and c.startswith('Y') and c[1:].isdigit()]
     if not year_cols:
-        logger.warning("[NUT_DEMAND] Nutrition_profile 未包含年份列")
+        logger.warning("[NUT_DEMAND] Nutrition_profile contains no year columns")
         return {}
     df['m49_code'] = df['M49_Country_Code'].apply(_norm_m49_code)
     df = df.dropna(subset=['m49_code'])
+    if eat_observations is not None and 'eat_target_status' in df:
+        observed = df.assign(item_norm=df.Item.map(_normalize_nutrition_item_name))
+        if not set(observed.eat_target_status) <= {'reported','historical_fallback','outside_scope','unspecified'}:
+            raise ValueError('Invalid EAT target provenance in the nutrition profile')
+        observed['commodity'] = observed.item_norm.str.lower().map({k:v[0] for k,v in item_map.items()})
+        aggregation = is_region_aggregation_enabled() if use_regional_agg is None else use_regional_agg
+        observed['policy_region'] = (observed.m49_code.map(lambda c:get_region(c,m49=c,dict_v3_path=dict_v3_path))
+                                     if aggregation else observed.m49_code)
+        for (area, item), group in observed.groupby(['policy_region','commodity']):
+            statuses = set(group.eat_target_status)
+            status = statuses.pop() if len(statuses)==1 else 'partly_reported'
+            for y in years:
+                if y>hist_end_year:
+                    eat_observations[area,item,int(y)] = status
     long_df = df.melt(id_vars=['m49_code', 'Item'], value_vars=year_cols,
                       var_name='year', value_name='nutrient_pc_day')
     long_df['year'] = long_df['year'].astype(str).str.lstrip('Y').astype(int)
@@ -1941,17 +1893,17 @@ def build_nutrition_demand_map(nutrition_xlsx: str,
         hist_end_year=hist_end_year,
         use_baseyear_for_future=use_baseyear_for_future,
     )
-    long_df['nutrient_pc_day'] = pd.to_numeric(long_df['nutrient_pc_day'], errors='coerce')
+    long_df['nutrient_pc_day'] = pd.to_numeric(long_df['nutrient_pc_day'], errors='raise')
     long_df = long_df.dropna(subset=['nutrient_pc_day'])
     if long_df.empty:
-        logger.warning("[NUT_DEMAND] Nutrition_profile 转长表后为空")
+        logger.warning("[NUT_DEMAND] Nutrition_profile is empty after melting to long format")
         return {}
     long_df['item_norm'] = long_df['Item'].astype(str).apply(_normalize_nutrition_item_name)
     if use_baseyear_for_future:
         # Base-period value: latest year <= hist_end_year.
         hist_df = long_df[long_df['year'] <= hist_end_year].copy()
         if hist_df.empty:
-            logger.warning("[NUT_DEMAND] 基期营养数据为空")
+            logger.warning("[NUT_DEMAND] Base-year nutrition data is empty")
         base_vals = (
             hist_df.sort_values('year')
             .groupby(['m49_code', 'item_norm'], as_index=False)
@@ -1978,12 +1930,13 @@ def build_nutrition_demand_map(nutrition_xlsx: str,
         hist_keep = hist_keep[['m49_code', 'Item', 'year', 'nutrient_pc_day', 'item_norm']]
         long_df = pd.concat([hist_keep, future_df], ignore_index=True)
     else:
-        long_df = _extend_years_by_group(
-            long_df[['m49_code', 'item_norm', 'year', 'nutrient_pc_day']],
-            key_cols=['m49_code', 'item_norm'],
-            value_col='nutrient_pc_day',
-            years=years,
-        )
+        # An explicit year with an empty country/food cell supplies no target.
+        # Extend only years the workbook does not provide at all.
+        missing_years = set(years).difference(int(c[1:]) for c in year_cols)
+        if missing_years:
+            extra = _extend_years_by_group(long_df[['m49_code','item_norm','year','nutrient_pc_day']],
+                key_cols=['m49_code','item_norm'],value_col='nutrient_pc_day',years=sorted(missing_years))
+            long_df = pd.concat([long_df,extra],ignore_index=True)
         long_df['Item'] = long_df['item_norm']
         long_df = long_df.dropna(subset=['nutrient_pc_day'])
     missing_items = sorted({i for i in long_df['item_norm'].unique() if i.lower() not in item_map})
@@ -1994,15 +1947,15 @@ def build_nutrition_demand_map(nutrition_xlsx: str,
     )
     long_df = long_df.dropna(subset=['commodity', 'nutrient_per_ton'])
     if long_df.empty:
-        logger.warning("[NUT_DEMAND] 营养Item映射后为空")
+        logger.warning("[NUT_DEMAND] Nutrition data is empty after item mapping")
         return {}
     extra_items, demand_item_map = _load_item_demand_extra_and_map(dict_v3_path)
     food_ratio_lookup: Dict[Tuple[str, str], float] = {}
     loss_ratio_lookup: Dict[Tuple[str, str], float] = {}
-    if extra_items:
+    if extra_items and not separate_nonfood_demand:
         try:
             from config_paths import get_input_base
-            comp_path = str(Path(get_input_base()) / 'Production_Trade' / 'Demand_composition.xlsx')
+            comp_path = get_data_path('demand_composition')
         except Exception:
             comp_path = ''
         food_ratio_lookup = _load_demand_composition_food_feed_ratio(comp_path)
@@ -2010,8 +1963,8 @@ def build_nutrition_demand_map(nutrition_xlsx: str,
         multi_mapped = {k: v for k, v in demand_item_map.items() if k in extra_items and len(v) > 1}
         if multi_mapped:
             items = sorted(multi_mapped.keys())
-            logger.error("[NUT_DEMAND] Item_Demand_Extra 多项映射触发报错: %s", items)
-            logger.error("[NUT_DEMAND] Item_Demand_Extra 多项映射明细: %s", multi_mapped)
+            logger.error("[NUT_DEMAND] Multi-mapping error in Item_Demand_Extra: %s", items)
+            logger.error("[NUT_DEMAND] Item_Demand_Extra multi-mapping details: %s", multi_mapped)
             raise ValueError(
                 f"[NUT_DEMAND] Item_Demand_Extra has multiple Item_Demand_Map entries: {items}"
             )
@@ -2147,7 +2100,7 @@ def build_nutrition_demand_map(nutrition_xlsx: str,
                 qty_t = base_qty
         rows.append((m49_code, comm, int(r.year), qty_t))
     if not rows:
-        logger.warning("[NUT_DEMAND] 需求计算结果为空")
+        logger.warning("[NUT_DEMAND] Calculated demand result is empty")
         return {}
     if missing_ratio:
         logger.warning("[NUT_DEMAND] missing Food+Feed ratio for %d country-item pairs (Item_Demand_Extra)", missing_ratio)
@@ -2165,9 +2118,9 @@ def build_nutrition_demand_map(nutrition_xlsx: str,
     out = out_df.groupby(['region', 'commodity', 'year'])['demand_t'].sum().to_dict()
     n_regions = out_df['region'].nunique()
     n_comm = out_df['commodity'].nunique()
-    logger.info(f"[NUT_DEMAND] 已构建营养驱动需求: {len(out)} 条，覆盖区域/国家={n_regions}，商品={n_comm}")
+    logger.info(f"[NUT_DEMAND] Built nutrition-driven demand: {len(out)} entries, regions/countries={n_regions}, commodities={n_comm}")
     if missing_items:
-        logger.warning(f"[NUT_DEMAND] Nutrition_profile 未匹配到 Item_Nutrition_Map 的Item数量={len(missing_items)}，示例: {missing_items[:10]}")
+        logger.warning(f"[NUT_DEMAND] {len(missing_items)} items in Nutrition_profile did not match Item_Nutrition_Map; sample: {missing_items[:10]}")
     return {(k[0], k[1], k[2]): float(v) for k, v in out.items()}
 
 
@@ -2211,7 +2164,7 @@ def _write_nutrition_missing_report(missing_keys: List[Tuple[str, str, int]],
     if dict_path is None:
         try:
             from config_paths import get_src_base
-            dict_path = str(Path(get_src_base()) / 'dict_v3.xlsx')
+            dict_path = get_data_path('dict_v3_path')
         except Exception:
             dict_path = None
 
@@ -2451,11 +2404,7 @@ def _load_region_mapping_from_dict_v3(dict_v3_path: Optional[str] = None) -> Non
     
     # Determine the dict_v3 path.
     if dict_v3_path is None:
-        try:
-            from config_paths import get_src_base
-            dict_v3_path = str(Path(get_src_base()) / 'dict_v3.xlsx')
-        except ImportError:
-            dict_v3_path = str((Path(__file__).resolve().parents[2] / 'src' / 'dict_v3.xlsx').resolve())
+        dict_v3_path = get_data_path('dict_v3_path')
     
     logger = logging.getLogger(__name__)
     
@@ -2479,11 +2428,11 @@ def _load_region_mapping_from_dict_v3(dict_v3_path: Optional[str] = None) -> Non
             _REGION_BY_M49[m49] = region
         
         _REGIONS_LOADED = True
-        logger.info(f"[REGION] 已从 dict_v3 加载 {len(_REGION_BY_COUNTRY)} 个国家的市场区域映射")
-        logger.info(f"[REGION] 共 {len(set(_REGION_BY_COUNTRY.values()))} 个市场区域")
+        logger.info(f"[REGION] Loaded market region mapping for {len(_REGION_BY_COUNTRY)} countries from dict_v3")
+        logger.info(f"[REGION] Total {len(set(_REGION_BY_COUNTRY.values()))} market regions")
         
     except Exception as e:
-        logger.warning(f"[REGION] 无法加载 dict_v3 区域映射: {e}，使用默认区域")
+        logger.warning(f"[REGION] Failed to load dict_v3 region mapping: {e}; using default regions")
         _REGIONS_LOADED = True  # Prevent repeated attempts.
 
 
@@ -2585,31 +2534,27 @@ def load_historical_max_production(
     if use_regional_aggregation is None:
         use_regional_aggregation = _USE_REGIONAL_AGGREGATION
     if dict_v3_path is None:
-        try:
-            from config_paths import get_src_base
-            dict_v3_path = str(Path(get_src_base()) / 'dict_v3.xlsx')
-        except ImportError:
-            dict_v3_path = str((Path(__file__).resolve().parents[2] / 'src' / 'dict_v3.xlsx').resolve())
+        dict_v3_path = get_data_path('dict_v3_path')
     # Ensure regional mappings are loaded, as required in regional mode.
     if not _REGIONS_LOADED:
         _load_region_mapping_from_dict_v3(dict_v3_path)
     
     path = Path(csv_path)
     if not path.exists():
-        logger.warning(f"[HIST_MAX] 历史最大产量文件不存在: {csv_path}")
+        logger.warning(f"[HIST_MAX] Historical max production file does not exist: {csv_path}")
         return {}
     
     try:
         df = pd.read_csv(path, dtype={m49_column: str})
     except Exception as e:
-        logger.error(f"[HIST_MAX] 无法读取 CSV: {e}")
+        logger.error(f"[HIST_MAX] Failed to read CSV: {e}")
         return {}
     
     # Check required columns.
     required = [m49_column, item_column, production_column]
     missing = [c for c in required if c not in df.columns]
     if missing:
-        logger.error(f"[HIST_MAX] CSV 缺少必要列: {missing}")
+        logger.error(f"[HIST_MAX] CSV missing required columns: {missing}")
         return {}
     
     # Normalize M49 codes.
@@ -2662,10 +2607,10 @@ def load_historical_max_production(
         key = (str(row[group_col]), str(row[item_column]))
         result[key] = float(row[production_column])
     
-    scope_label = "区域" if use_regional_aggregation else "国家"
-    logger.info(f"[HIST_MAX] 已加载 {len(result)} 个 ({scope_label}, 商品) 历史最大产量")
-    logger.info(f"[HIST_MAX] 覆盖{scope_label}: {len(set(k[0] for k in result))} 个")
-    logger.info(f"[HIST_MAX] 覆盖商品: {len(set(k[1] for k in result))} 种")
+    scope_label = "region" if use_regional_aggregation else "country"
+    logger.info(f"[HIST_MAX] Loaded {len(result)} ({scope_label}, commodity) historical max production records")
+    logger.info(f"[HIST_MAX] Covered {scope_label}s: {len(set(k[0] for k in result))}")
+    logger.info(f"[HIST_MAX] Covered commodities: {len(set(k[1] for k in result))}")
     
     return result
 
@@ -2700,6 +2645,7 @@ def load_grassland_coefficients(
     Returns:
         Dictionary {(region_or_country, livestock_commodity): ha_per_ton}.
     """
+    raise ValueError('Deprecated ha/head fallback: use product-resolved total intake and observed output; 1 head is not 1 tonne')
     logger = logging.getLogger(__name__)
     
     # Load parameter data using the loading functions in S3_2.
@@ -2712,7 +2658,7 @@ def load_grassland_coefficients(
         
         if dm_per_head.empty or grass_ratio_df.empty or pasture_yield_df.empty:
             if verbose:
-                logger.warning("[GRASSLAND_COEF] 参数数据加载失败，返回空系数")
+                logger.warning("[GRASSLAND_COEF] Failed to load parameter data; returning empty coefficients")
             return {}
         
         # Calculate country-level coefficients.
@@ -2771,15 +2717,15 @@ def load_grassland_coefficients(
             result[key] = float(row['ha_per_head'])
         
         if verbose:
-            logger.info(f"[GRASSLAND_COEF] 已计算 {len(result)} 个 (区域, livestock) 草地系数")
-            logger.info(f"[GRASSLAND_COEF] 覆盖区域: {len(set(k[0] for k in result))} 个")
-            logger.info(f"[GRASSLAND_COEF] 覆盖livestock: {len(set(k[1] for k in result))} 种")
+            logger.info(f"[GRASSLAND_COEF] Computed {len(result)} (region, livestock) grassland coefficients")
+            logger.info(f"[GRASSLAND_COEF] Covered regions: {len(set(k[0] for k in result))}")
+            logger.info(f"[GRASSLAND_COEF] Covered livestock: {len(set(k[1] for k in result))}")
         
         # Print a few examples.
         sample_items = ['Cattle', 'Pigs', 'Poultry', 'Sheep', 'Goats']
         sample_regions = ['China', 'U.S.', 'India', 'Brazil']
         if verbose:
-            logger.info(f"[GRASSLAND_COEF] 系数示例（ha/head）:")
+            logger.info(f"[GRASSLAND_COEF] Sample coefficients (ha/head):")
             for region in sample_regions:
                 for item in sample_items:
                     coef = result.get((region, item))
@@ -2790,7 +2736,7 @@ def load_grassland_coefficients(
         
     except Exception as e:
         if verbose:
-            logger.error(f"[GRASSLAND_COEF] 计算grassland系数失败: {e}")
+            logger.error(f"[GRASSLAND_COEF] Failed to calculate grassland coefficients: {e}")
             import traceback
             traceback.print_exc()
         return {}
@@ -2806,6 +2752,35 @@ LIVESTOCK_COMMODITIES = {
     'Ducks', 'Geese', 'Turkeys', 'Horses', 'Asses', 'Mules',
     'Milk', 'Eggs', 'Meat'
 }
+
+def _processing_output_cap_t(node: Any, hist_end_year: int = 2020) -> Optional[float]:
+    """Only explicitly sourced processing activities get a finite future processing capacity."""
+    metadata = getattr(node, 'meta', {}) or {}
+    if int(node.year) <= int(hist_end_year) or 'processing_output_reference' not in metadata:
+        return None
+    if resident_production_excluded(metadata):
+        raise ValueError('Bounded processing output conflicts with excluded resident product scope')
+    from processing_output_reference import validated_processing_output_t
+    amounts = validated_processing_output_t({(node.country,node.commodity):metadata['processing_output_reference']})
+    return next(iter(amounts.values()))
+
+
+def _supply_reference_t(node: Any, hist_end_year: int = 2020) -> float:
+    capacity = _processing_output_cap_t(node, hist_end_year)
+    if capacity is not None:return capacity
+    if resident_production_excluded(getattr(node, 'meta', {}) or {}):return 0.0
+    return float(getattr(node, 'Q0', 0.0) or 0.0)
+
+
+def _check_processing_aggregation(frame: pd.DataFrame) -> None:
+    if frame.empty or 'processing_output_bounded' not in frame:
+        return
+    groups = frame.groupby(['region','commodity','year']).processing_output_bounded.agg(['any','all'])
+    mixed = groups[groups['any'] & ~groups['all']]
+    if not mixed.empty:
+        raise ValueError('Mixed bounded-processing and resident-response accounts require country-level solve; '
+                         'regional supply aggregation cannot preserve their individual capacity: '+str(list(mixed.index)[:10]))
+
 
 def aggregate_nodes_to_regions(
     nodes: List[Any], 
@@ -2901,7 +2876,7 @@ def aggregate_nodes_to_regions(
             'commodity': n.commodity,
             'year': n.year,
             # Basic quantities
-            'Q0': getattr(n, 'Q0', 0.0) or 0.0,
+            'Q0': _supply_reference_t(n, hist_end_year),
             'D0': getattr(n, 'D0', 0.0) or 0.0,
             'P0': p0_val,
             # Yield for land constraints
@@ -2909,10 +2884,17 @@ def aggregate_nodes_to_regions(
             'grassland_coef': grassland_coef,
                 'livestock_feed_account': bool(meta.get('livestock_feed_account', False)),
                 'feed_only_entry': bool(meta.get('feed_only_entry', False)),
+                'trade_only_entry': bool(meta.get('trade_only_entry', False)),
+                'feed_market_eligible': bool(meta.get('feed_market_eligible', False)),
+                'profile_demand_only_node': bool(meta.get('profile_demand_only_node', False)),
                 'livestock_background_only': bool(meta.get('livestock_background_only', False)),
                 'livestock_feed_unidentified': bool(meta.get('livestock_feed_unidentified', False)),
+                'resident_production_scope_excluded': resident_production_excluded(meta),
+                'processing_output_bounded': _processing_output_cap_t(n,hist_end_year) is not None,
+                'processing_output_cap_t': _processing_output_cap_t(n,hist_end_year) or 0.0,
                 'seed_coefficient': float(meta.get('seed_coefficient', 0.0)),
                 'seed_reference_t': float(meta.get('seed_reference_t', 0.0)),
+                'seed_fixed_reference_t': float(meta.get('seed_fixed_reference_t', 0.0)),
                 'seed_coefficient_unidentified': bool(meta.get('seed_coefficient_unidentified', False)),
             # Supply elasticities
             'eps_supply': getattr(n, 'eps_supply', 0.0) or 0.0,
@@ -2925,6 +2907,11 @@ def aggregate_nodes_to_regions(
             'eps_demand': getattr(n, 'eps_demand', 0.0) or 0.0,
             'eps_pop_demand': getattr(n, 'eps_pop_demand', 0.0) or 0.0,
             'eps_income_demand': getattr(n, 'eps_income_demand', 0.0) or 0.0,
+            'income_elasticity_verified': bool(meta.get('income_elasticity_verified', False)),
+            'income_elasticity_missing': bool(meta.get('income_elasticity_missing', False)),
+            'demand_price_missing': bool(meta.get('demand_price_missing', False)),
+            'demand_cross_categories_selected': bool(meta.get('demand_cross_categories_selected', False)),
+            'supply_cross_categories_selected': bool(meta.get('supply_cross_categories_selected', False)),
             # Cross-price elasticities: preserve original dictionaries and use Q0/D0 weights during aggregation.
             'epsS_row': dict(getattr(n, 'epsS_row', {}) or {}),  # Supply-side cross-price elasticities
             'epsD_row': dict(getattr(n, 'epsD_row', {}) or {}),  # Demand-side cross-price elasticities
@@ -2948,11 +2935,17 @@ def aggregate_nodes_to_regions(
         'yield0': lambda x: np.average(x, weights=df.loc[x.index, 'Q0'].clip(lower=1e-6)) if x.sum() > 0 else 0.0,
         # Grassland coefficients: Q0-weighted average, populated only for livestock commodities
         'grassland_coef': lambda x: np.average(x, weights=df.loc[x.index, 'Q0'].clip(lower=1e-6)) if x.sum() > 0 else 0.0,
-        'livestock_feed_account': 'max', 'feed_only_entry': 'max',
+        'livestock_feed_account': 'max', 'feed_only_entry': 'max', 'feed_market_eligible': 'max',
+        'profile_demand_only_node': 'max',
+        'trade_only_entry': 'max',
         'livestock_background_only': 'min',
         'livestock_feed_unidentified': 'min',
+        'resident_production_scope_excluded': 'min',
+        'processing_output_bounded': 'min',
+        'processing_output_cap_t': 'sum',
         'seed_coefficient': lambda x: np.average(x, weights=df.loc[x.index, 'Q0'].clip(lower=1e-6)),
         'seed_reference_t': 'sum',
+        'seed_fixed_reference_t': 'sum',
         'seed_coefficient_unidentified': 'max',
         # Supply elasticities weighted by Q0
         'eps_supply': lambda x: np.average(x, weights=df.loc[x.index, 'Q0'].clip(lower=1e-6)),
@@ -2965,6 +2958,9 @@ def aggregate_nodes_to_regions(
         'eps_demand': lambda x: np.average(x, weights=df.loc[x.index, 'D0'].clip(lower=1e-6)),
         'eps_pop_demand': lambda x: np.average(x, weights=df.loc[x.index, 'D0'].clip(lower=1e-6)),
         'eps_income_demand': lambda x: np.average(x, weights=df.loc[x.index, 'D0'].clip(lower=1e-6)),
+        'demand_price_missing': lambda x: bool((x & df.loc[x.index, 'D0'].gt(0)).any()),
+        'supply_cross_categories_selected': 'all',
+        'demand_cross_categories_selected': 'all',
         # Population and income totals
         'pop_base': 'sum',
         'pop_t': 'sum',
@@ -2972,6 +2968,7 @@ def aggregate_nodes_to_regions(
         'inc_t': lambda x: np.average(x, weights=df.loc[x.index, 'D0'].clip(lower=1e-6)),
     }
     
+    _check_processing_aggregation(df)
     regional_df = df.groupby(['region', 'commodity', 'year']).agg(agg_funcs).reset_index()
 
     # Force future-year P0 to base-year (regional) when available.
@@ -3843,7 +3840,7 @@ def _write_nutrition_feasibility_diagnosis(
 
             epsD_row_raw = {k: v for k, v in (data.get('epsD_row', {}) or {}).items() if k in commodities}
             epsD_row_scaled = _scale_cross_terms(epsD_row_raw, cross_terms_scale)
-            epsD_row_limited = _limit_cross_terms(epsD_row_scaled, cross_terms_top_n)
+            epsD_row_limited = _limit_cross_terms(epsD_row_scaled, None if data.get('demand_cross_categories_selected') else cross_terms_top_n)
             epsD_row, sum_cross_eps, _ = _normalize_cross_eps(epsD_row_limited, eps_d)
 
             a_d = D0_adjusted * (1.0 - eps_d)
@@ -4233,7 +4230,7 @@ def _write_forest_nonneg_feasibility_diagnosis(
 
                 epsS_row_raw = {k: v for k, v in (data.get('epsS_row', {}) or {}).items() if k in commodities}
                 epsS_row_scaled = _scale_cross_terms(epsS_row_raw, cross_terms_scale)
-                epsS_row = _limit_cross_terms(epsS_row_scaled, cross_terms_top_n)
+                epsS_row = _limit_cross_terms(epsS_row_scaled, None if data.get('supply_cross_categories_selected') else cross_terms_top_n)
                 sum_cross_eps = sum(float(v) for v in epsS_row.values())
 
                 yield_adj = eta_y * (Ymult - 1.0)
@@ -4403,6 +4400,8 @@ def _write_constraint_residuals(model: gp.Model,
     except Exception:
         return None
 
+    from response_diagnostics import original_constraint_scales
+    row_scales = original_constraint_scales(model)
     rows: List[Dict[str, Any]] = []
     for c in model.getConstrs():
         name = c.ConstrName
@@ -4431,7 +4430,9 @@ def _write_constraint_residuals(model: gp.Model,
             except Exception:
                 val = 0.0
             lhs += coef * val
-        rhs = float(c.RHS)
+        scale = row_scales.get(c.index, 1.)
+        lhs *= scale
+        rhs = float(c.RHS) * scale
         sense = c.Sense
         if sense == '=':
             violation = abs(lhs - rhs)
@@ -4451,7 +4452,7 @@ def _write_constraint_residuals(model: gp.Model,
             'sense': sense,
             'lhs': lhs,
             'rhs': rhs,
-            'slack': float(c.Slack),
+            'slack': float(c.Slack) * scale,
             'violation': violation,
         })
 
@@ -4590,7 +4591,7 @@ def _write_supply_equation_check(model: gp.Model,
         return None
     cache = getattr(model, '_nzf_cache', {}) or {}
     constr_supply = cache.get('constr_supply', {}) or {}
-    Pc = cache.get('Pc', {}) or {}
+    Pc = (cache.get('price_feedback', {}).get('producer') or cache.get('Pc', {}))
     Qs = cache.get('Qs', {}) or {}
     price_ref_by_comm = cache.get('price_ref_by_comm', {}) or {}
     eps_s_map = cache.get('eps_s', {}) or {}
@@ -4623,7 +4624,7 @@ def _write_supply_equation_check(model: gp.Model,
             v = row.getVar(k)
             coef = row.getCoeff(k)
             vname = v.VarName
-            if vname.startswith("Pc[") and vname.endswith("]"):
+            if vname.startswith(("Pc[", "Ps[")) and vname.endswith("]"):
                 inside = vname[vname.find('['):]
                 region, comm, yr = _parse_bracket_args(inside, expect_region=pc_by_region)
                 if comm is None:
@@ -5144,8 +5145,14 @@ def build_linear_regional_model(
     price_wedge_by_region: Optional[Dict[str, float]] = None,
     market_clearing_mode: str = 'country_trade',
     armington_sigma_by_comm: Optional[Dict[Any, float]] = None,
+    world_price_closure: str = 'arithmetic_mean',
+    trade_export_source_reference_mode: str = 'calibrated_only',
+    armington_source_sigma_by_comm: Optional[Dict[str, float]] = None,
     trade_base_net_import: Optional[Dict[Tuple[str, str], float]] = None,
     trade_base_volume: Optional[Dict[Tuple[str, str], float]] = None,
+    trade_observed_reference: Optional[pd.DataFrame] = None,
+    trade_future_import_share_floor: Optional[Dict[Tuple[str, str, int], float]] = None,
+    trade_export_capacity_additions: Optional[List[Dict[str, Any]]] = None,
     trade_cap_region_volume: Optional[Dict[Tuple[str, str], float]] = None,
     trade_cap_region_map: Optional[Dict[Any, str]] = None,
     trade_cap_ratio: Any = None,
@@ -5215,7 +5222,8 @@ def build_linear_regional_model(
     limit_reforestation_to_released_ag_land: bool = True,
     prevent_land_conversion_cycles: bool = True,
     reforestation_physical_cap_enabled: bool = True,
-    reforestation_max_forest_increase_ratio: Optional[float] = 0.30,
+    reforestation_max_forest_increase_ratio: Optional[float] = 0.30,  # retired compatibility argument
+    land_accounting_options: Optional[Dict[str, Any]] = None,
     # Growth constraints
     max_growth_rate_per_period: Optional[float] = None,
     max_decline_rate_per_period: Optional[float] = None,
@@ -5271,6 +5279,8 @@ def build_linear_regional_model(
     energy_crop_land_requirement_by_region_year: Optional[Dict[Tuple[str, int], float]] = None,
     enable_output_diagnostics: bool = False,
     enable_verbose_logging: bool = True,
+    response_options: Optional[ModelResponseOptions] = None,
+    historical_as_constants: Optional[bool] = None,
 ) -> gp.Model:
     """
     Build the full linear elasticity regional model.
@@ -5328,6 +5338,65 @@ def build_linear_regional_model(
         ruminant_intake_cap: Ruminant demand cap {(region, year): cap_in_t}.
         ruminant_commodities: Ruminant commodities; defaults to beef and sheep meat.
     """
+    from pasture_luc_accounts import validate_options, baseline_check, source_cap, VERSION as LAND_ACCOUNT_VERSION
+    from pasture_feed_contract import nonmarket_expressions
+    land_options = validate_options(land_accounting_options)
+    other_buffer_enabled = land_options['other_natural_land_buffer_enabled']
+    other_forest_enabled = other_buffer_enabled and land_options.get('afforestation_other_natural_enabled', False)
+    # Historical observations are calibration data, not decisions. Retain a
+    # switch for exact legacy comparison and standalone historical tooling.
+    historical_as_constants = bool(future_last_only) if historical_as_constants is None else bool(historical_as_constants)
+    for label,value in [('forest_nonneg_ratio',forest_nonneg_ratio),('cropland_nonforest_expand_ratio',cropland_nonforest_expand_ratio),('pasture_nonforest_expand_ratio',pasture_nonforest_expand_ratio)]:
+        if not np.isfinite(float(value)) or float(value) != 1.0:
+            raise ValueError(label+' must be 1 in the conserved C/G/F account; extra land has no source')
+    if land_delta_anchor_to_available_stock:
+        raise ValueError('Reference demand cannot be clipped to conceal a land/feed inconsistency')
+    if land_soft_constraints_enabled:
+        raise ValueError('Physical land constraints cannot be relaxed in the conserved account')
+    if land_demand_calibration_mode == 'base_stock_ratio':
+        raise ValueError('Pasture coefficients cannot be rescaled to force agreement with land stock')
+    land_demand_calibration_mode = 'base_stock_capacity'
+    if len([t for t in years if t > hist_end_year]) != 1:
+        raise ValueError('The conserved land account solves one future endpoint; use a separate scenario run for another endpoint')
+    if str(luc_opt_mode or 'none').lower() in {'iterative','iter','loop','iteration'} or luc_penalty_by_region_year:
+        raise ValueError('Legacy iterative net-area LUC pricing is incompatible with the conserved gross cohort account')
+    if any(float(v)!=0 for v in (land_carbon_price_by_year or {}).values()):
+        if not luc_direct_carbon_price or land_options.get('carbon_spec') is None:
+            raise ValueError('Nonzero land carbon price requires direct gross cohort pricing and its verified carbon_spec')
+    nonmarket_contract = dict(land_options.get('nonmarket_feed', {}))
+    luc_unit_coefficients = None
+    response_options = resolve_model_options(locals(), resolved=response_options)
+    response_options = replace(response_options, world_price_closure=world_price_closure,
+                               trade_export_source_reference_mode=trade_export_source_reference_mode)
+    demand_method = response_options.demand_method
+    # Validate loaded own-price inputs before aggregation or solver creation.
+    # Historical observations and bounded processing do not use this response.
+    productive_pairs = {(n.country, n.commodity) for n in nodes
+        if n.year == hist_end_year and n.commodity in commodities
+        and _supply_reference_t(n, hist_end_year) > 0.0}
+    missing_supply_inputs = [(n.country, n.commodity, n.year) for n in nodes
+        if n.year > hist_end_year and (n.country, n.commodity) in productive_pairs
+        and _processing_output_cap_t(n, hist_end_year) is None
+        and not resident_production_excluded(getattr(n, 'meta', {}) or {})
+        and ((getattr(n, 'meta', {}) or {}).get('supply_price_missing', False)
+             or not np.isfinite(float(getattr(n, 'eps_supply', float('nan')))))]
+    if missing_supply_inputs:
+        raise ResponseDataError('Missing supply own-price elasticity for '
+            + str(len(missing_supply_inputs)) + ' productive future accounts; '
+            + 'supply cannot be fixed at zero elasticity without an explicit source: '
+            + str(missing_supply_inputs[:10]))
+    if response_options.uses_native_solver:
+        from model_response import validate_native_reference_prices
+        validate_native_reference_prices(nodes, hist_end_year)
+    use_relative_price = response_options.use_relative_price
+    relative_price_bounds = response_options.relative_price_bounds
+    price_bounds_mode = response_options.price_bounds_mode
+    price_bounds_p0_mult = response_options.price_bounds_p0_mult
+    price_bounds = response_options.price_bounds
+    cross_terms_top_n = response_options.cross_terms_top_n
+    cross_terms_scale = response_options.cross_terms_scale
+    zero_price_shutdown_enabled = response_options.zero_price_shutdown_enabled
+
     logger = logging.getLogger(__name__)
     if supply_curtailment_enabled:
         logger.warning("[LINEAR] supply_curtailment_enabled is globally disabled; ignore requested True")
@@ -5445,17 +5514,24 @@ def build_linear_regional_model(
                 'region': str(n.country).strip(),
                 'commodity': n.commodity,
                 'year': n.year,
-                'Q0': getattr(n, 'Q0', 0.0) or 0.0,
+                'Q0': _supply_reference_t(n, hist_end_year),
                 'D0': getattr(n, 'D0', 0.0) or 0.0,
                 'P0': p0_val,
                 'yield0': yield0,
                 'grassland_coef': grassland_coef,
                 'livestock_feed_account': bool(meta.get('livestock_feed_account', False)),
                 'feed_only_entry': bool(meta.get('feed_only_entry', False)),
+                'trade_only_entry': bool(meta.get('trade_only_entry', False)),
+                'feed_market_eligible': bool(meta.get('feed_market_eligible', False)),
+                'profile_demand_only_node': bool(meta.get('profile_demand_only_node', False)),
                 'livestock_background_only': bool(meta.get('livestock_background_only', False)),
                 'livestock_feed_unidentified': bool(meta.get('livestock_feed_unidentified', False)),
+                'resident_production_scope_excluded': resident_production_excluded(meta),
+                'processing_output_bounded': _processing_output_cap_t(n,hist_end_year) is not None,
+                'processing_output_cap_t': _processing_output_cap_t(n,hist_end_year) or 0.0,
                 'seed_coefficient': float(meta.get('seed_coefficient', 0.0)),
                 'seed_reference_t': float(meta.get('seed_reference_t', 0.0)),
+                'seed_fixed_reference_t': float(meta.get('seed_fixed_reference_t', 0.0)),
                 'seed_coefficient_unidentified': bool(meta.get('seed_coefficient_unidentified', False)),
                 'eps_supply': getattr(n, 'eps_supply', 0.0) or 0.0,
                 'eps_supply_yield': getattr(n, 'eps_supply_yield', 0.0) or 0.0,
@@ -5465,6 +5541,11 @@ def build_linear_regional_model(
                 'eps_demand': getattr(n, 'eps_demand', 0.0) or 0.0,
                 'eps_pop_demand': getattr(n, 'eps_pop_demand', 0.0) or 0.0,
                 'eps_income_demand': getattr(n, 'eps_income_demand', 0.0) or 0.0,
+            'income_elasticity_verified': bool(meta.get('income_elasticity_verified', False)),
+            'income_elasticity_missing': bool(meta.get('income_elasticity_missing', False)),
+            'demand_price_missing': bool(meta.get('demand_price_missing', False)),
+            'demand_cross_categories_selected': bool(meta.get('demand_cross_categories_selected', False)),
+            'supply_cross_categories_selected': bool(meta.get('supply_cross_categories_selected', False)),
                 'epsS_row': dict(getattr(n, 'epsS_row', {}) or {}),
                 'epsD_row': dict(getattr(n, 'epsD_row', {}) or {}),
                 'pop_base': pop_base,
@@ -5486,7 +5567,7 @@ def build_linear_regional_model(
     regional_df = regional_df[regional_df['commodity'].isin(commodities)]
     filtered_count = original_count - len(regional_df)
     if filtered_count > 0:
-        logger.info(f"[LINEAR] 已过滤 {filtered_count} 行非商品数据")
+        logger.info(f"[LINEAR] Filtered out {filtered_count} non-commodity rows")
     
     # Further filter region-commodity pairs with very small Q0.
     # If both Q0 and D0 for a region-commodity pair are very small in hist_end_year,
@@ -5501,7 +5582,7 @@ def build_linear_regional_model(
     tiny_pairs = base_year_df[base_year_df['tiny_q0']][['region', 'commodity']].drop_duplicates()
     
     if len(tiny_pairs) > 0:
-        logger.info(f"[LINEAR] 发现 {len(tiny_pairs)} 个区域-商品组合在基期({hist_end_year})的Q0和D0都 < {MIN_Q0_THRESHOLD:.0e}")
+        logger.info(f"[LINEAR] Found {len(tiny_pairs)} region-commodity pairs with base-year ({hist_end_year}) Q0 and D0 < {MIN_Q0_THRESHOLD:.0e}")
         
         # Build the (region, commodity) exclusion set, preserving explicit future bioenergy demand.
         # S4 may add these nodes as Q0=D0=0 placeholders; filtering by base-period size
@@ -5510,7 +5591,8 @@ def build_linear_regional_model(
             (str(region).strip(), str(commodity).strip())
             for region, commodity in tiny_pairs.itertuples(index=False, name=None)
         }
-        bioenergy_active_keys = set()
+        bioenergy_active_keys = {(r,site.commodity,t) for (r,_,t),site in
+                                 land_options.get("bioenergy_first_processing",{}).get("sites",{}).items()}
         for key, value in (bioenergy_crop_demand_by_country_comm_year or {}).items():
             try:
                 region, commodity, year = key
@@ -5535,6 +5617,14 @@ def build_linear_regional_model(
         feed_required_keys.update((str(r),str(c),int(t)) for (r,c,t),v in (feed_background_crop or {}).items() if float(v)>0)
         bioenergy_active_keys.update(feed_required_keys)
         feed_required_pairs={(r,c) for r,c,t in feed_required_keys}
+        feed_required_pairs.update((str(r),str(c)) for r,c,t in (trade_future_import_share_floor or {})
+                                   if int(t)>int(hist_end_year))
+        # S4 marks the reviewed eligible feed universe, including zero-use
+        # options. Keep its genuine zero references through this second filter;
+        # otherwise recipe sparsity still changes the economic equation set.
+        eligible_feed=base_year_df.loc[base_year_df['feed_market_eligible'] | base_year_df['feed_only_entry'],['region','commodity']]
+        feed_required_pairs.update((str(r).strip(),str(c).strip())
+            for r,c in eligible_feed.itertuples(index=False,name=None))
         bioenergy_active_pairs = {
             (region, commodity)
             for region, commodity, _ in bioenergy_active_keys
@@ -5542,8 +5632,7 @@ def build_linear_regional_model(
         protected_pairs = tiny_set.intersection(bioenergy_active_pairs)
         if protected_pairs:
             logger.info(
-                "[BIOENERGY] 将仅保留 %d 个基期零规模区域-商品组合中的 "
-                "%d 个显式未来需求节点",
+                "[BIOENERGY] Out of %d zero-base region-commodity pairs, retaining only %d explicit future demand nodes",
                 len(protected_pairs),
                 sum(
                     1
@@ -5562,6 +5651,11 @@ def build_linear_regional_model(
                 [
                     (region, commodity) in tiny_set
                     and (region, commodity) not in feed_required_pairs
+                    # A future BIO demand node still needs its actual zero
+                    # production reference. Without the base row, its stale
+                    # demand-based future Q0 becomes the supply/land anchor.
+                    and not (year == hist_end_year and
+                             (region, commodity) in bioenergy_active_pairs)
                     and (
                         not np.isfinite(year)
                         or (region, commodity, int(year)) not in bioenergy_active_keys
@@ -5573,13 +5667,13 @@ def build_linear_regional_model(
             )
 
             filtered_rows = int(filter_mask.sum())
-            logger.info(f"[LINEAR] 将过滤 {filtered_rows} 行数据（跨所有年份）")
+            logger.info(f"[LINEAR] Filtering out {filtered_rows} rows (across all years)")
 
             # Record commodities actually removed.
             filtered_comms = sorted({commodity for _, commodity in tiny_set})
-            logger.info(f"[LINEAR] 涉及商品: {', '.join(filtered_comms[:10])}")
+            logger.info(f"[LINEAR] Affected commodities: {', '.join(filtered_comms[:10])}")
             if len(filtered_comms) > 10:
-                logger.info(f"[LINEAR] ... 以及其他 {len(filtered_comms)-10} 个")
+                logger.info(f"[LINEAR] ... and {len(filtered_comms)-10} others")
 
             # Apply the filter.
             regional_df = regional_df[~filter_mask]
@@ -5609,11 +5703,11 @@ def build_linear_regional_model(
     macc_df = _read_macc(macc_path)
     has_macc = not macc_df.empty
     
-    logger.info(f"[LINEAR] 区域数: {len(regions)}, 商品数: {len(actual_commodities)}, 年份数: {len(years)}")
+    logger.info(f"[LINEAR] Regions: {len(regions)}, Commodities: {len(actual_commodities)}, Years: {len(years)}")
     if enable_verbose_logging:
-        logger.info(f"[LINEAR] 参与模拟的区域: {regions}")
-        logger.info(f"[LINEAR] 参与模拟的商品 ({len(actual_commodities)}个): {', '.join(sorted(actual_commodities))}")
-    logger.info(f"[LINEAR] MACC 数据: {'已加载' if has_macc else '无'}")
+        logger.info(f"[LINEAR] Active regions: {regions}")
+        logger.info(f"[LINEAR] Active commodities ({len(actual_commodities)}): {', '.join(sorted(actual_commodities))}")
+    logger.info(f"[LINEAR] MACC data: {'loaded' if has_macc else 'none'}")
 
     market_clearing_mode = str(market_clearing_mode or 'country_trade').strip().lower()
     if market_clearing_mode in {'regional', 'region', 'armington', 'regional_armington'}:
@@ -5624,6 +5718,10 @@ def build_linear_regional_model(
         logger.warning("[LINEAR] unknown market_clearing_mode=%s; fallback to country_trade", market_clearing_mode)
         market_clearing_mode = 'country_trade'
     use_regional_price = market_clearing_mode == 'regional_armington'
+    if world_price_closure not in {'arithmetic_mean', 'source_ces_pool'}:
+        raise ValueError(f'Unknown world_price_closure: {world_price_closure!r}')
+    if trade_export_source_reference_mode not in {'calibrated_only', 'observed_domestic_entry', 'observed_historical_domestic_entry'}:
+        raise ValueError(f'Unknown trade_export_source_reference_mode: {trade_export_source_reference_mode!r}')
     if use_regional_price:
         logger.info("[LINEAR] market_clearing_mode=regional_armington (regional prices + Armington trade)")
 
@@ -5675,6 +5773,7 @@ def build_linear_regional_model(
     strict_nutrition = (method == 'nutrition')
     nutrition_supply_driven = (method == 'nutrition')
     nutrition_demand_map: Dict[Tuple[str, str, int], float] = {}
+    eat_observations = {}
     nutrition_residual_demand_map: Dict[Tuple[str, str, int], float] = {}
     bioenergy_crop_demand_map: Dict[Tuple[str, str, int], float] = {}
     energy_crop_land_requirement_map: Dict[Tuple[str, int], float] = {}
@@ -5739,11 +5838,11 @@ def build_linear_regional_model(
         )
     if method in {'nutrition', 'nutrition_band', 'nutrition_anchor'}:
         if not population_by_country_year:
-            raise ValueError("营养驱动需求需要 population_by_country_year")
+            raise ValueError("Nutrition-driven demand requires population_by_country_year")
         if not nutrition_profile_xlsx:
             try:
                 from config_paths import get_input_base
-                nutrition_profile_xlsx = str(Path(get_input_base()) / 'Driver' / 'Nutrition' / 'Nutrition_profile_rescaled.xlsx')
+                nutrition_profile_xlsx = get_data_path('nutrition_profile_rescaled_xlsx')
             except Exception:
                 nutrition_profile_xlsx = None
         nutrition_demand_map = build_nutrition_demand_map(
@@ -5761,10 +5860,11 @@ def build_linear_regional_model(
             losses_ratio_by_country_comm_year=losses_ratio_by,
             country_by_m49=country_by_m49 if country_by_m49 else None,
             separate_nonfood_demand=bool(nutrition_residual_demand_map) or feed_link_mode == 'dynamic_constraints',
+            eat_observations=eat_observations,
         )
         nonfood_commodities = _load_nonfood_commodities(dict_v3_path)
         if not nutrition_demand_map:
-            msg = f"[LINEAR] 营养驱动需求为空，demand_method={method}"
+            msg = f"[LINEAR] Nutrition-driven demand is empty; demand_method={method}"
             if strict_nutrition:
                 raise ValueError(msg)
             logger.warning(msg)
@@ -5774,6 +5874,38 @@ def build_linear_regional_model(
                 "supply elasticity equations are disabled"
             )
 
+    # F contains target population and diet only. H=F*h is shared by both
+    # response forms and the food-reference part of trade growth bounds.
+    response_food_reference = dict(nutrition_demand_map)
+    fixed_eat = {key:response_food_reference[key] for key, status in eat_observations.items()
+                 if status=='reported' and response_options.eat_lancet_mode==1 and key in response_food_reference}
+    response_food_income = {}
+    response_food_base_prices = dict(nutrition_demand_map)
+    income_evidence = load_income_parameter_evidence(response_options.income_parameter_evidence_path)
+    response_input_records = {(row['region'],row['commodity'],int(row['year'])):row
+                              for row in regional_df.to_dict('records')}
+    for response_key, food_reference in nutrition_demand_map.items():
+        if (response_key[2] <= hist_end_year or response_key[1] in nonfood_commodities
+                or response_key not in response_input_records):
+            continue
+        h = 1.0
+        if response_options.income_responsive and food_reference > 0 and response_key not in fixed_eat:
+            record = response_input_records[response_key]
+            if record.get('income_elasticity_missing', False):
+                raise ValueError(f'Missing country-commodity income elasticity for {response_key}; qualification cannot replace a missing coefficient')
+            r_key, j_key, t_key = response_key
+            if any(k not in (population_by_country_year or {}) or k not in (income_mult_by_country_year or {})
+                   for k in [(r_key,hist_end_year),(r_key,t_key)]):
+                raise ValueError(f'Missing verified population/income pair for {response_key}')
+            h = food_income_multiplier(response_options,
+                income_ratio=float(record['inc_t'])/float(record['inc_base']),
+                population_ratio=float(record['pop_t'])/float(record['pop_base']),
+                elasticity=record['eps_income_demand'],
+                verified=bool(record.get('income_elasticity_verified') or income_evidence.get((r_key,j_key),{}).get('verified')),
+                account=response_key)
+        response_food_income[response_key] = h
+        response_food_base_prices[response_key] = float(food_reference)*h
+
     loss_ratio_by_item: Dict[Tuple[str, str], float] = {}
     demand_item_map: Dict[str, List[str]] = {}
     normalize_comp_item = None
@@ -5781,12 +5913,12 @@ def build_linear_regional_model(
     if method == 'elasticity' and (waste_reduction_by or losses_ratio_by):
         try:
             from config_paths import get_input_base
-            comp_path = str(Path(get_input_base()) / 'Production_Trade' / 'Demand_composition.xlsx')
+            comp_path = get_data_path('demand_composition')
             loss_ratio_by_item = _load_demand_composition_losses_ratio(comp_path)
             _, demand_item_map = _load_item_demand_extra_and_map(dict_v3_path)
             normalize_comp_item = _normalize_comp_item_name
         except Exception as exc:
-            logger.warning("[LINEAR] 读取Losses比例失败: %s", exc)
+            logger.warning("[LINEAR] Failed to read Losses ratio: %s", exc)
             loss_ratio_by_item = {}
             demand_item_map = {}
     
@@ -5794,8 +5926,8 @@ def build_linear_regional_model(
     future_df = regional_df[regional_df['year'] > hist_end_year]
     if len(future_df) > 0:
         future_pairs = future_df.groupby(['region', 'commodity']).size().reset_index(name='count')
-        logger.info(f"[LINEAR] 未来年份参与模拟: {len(future_pairs)} 个区域-商品组合")
-        logger.info(f"[LINEAR] 覆盖 {future_df['year'].nunique()} 个未来年份: {sorted(future_df['year'].unique().tolist())}")
+        logger.info(f"[LINEAR] Active future region-commodity pairs: {len(future_pairs)}")
+        logger.info(f"[LINEAR] Covering {future_df['year'].nunique()} future years: {sorted(future_df['year'].unique().tolist())}")
     
     # Create the model.
     m = gp.Model("nzf_linear_regional_full")
@@ -5867,10 +5999,13 @@ def build_linear_regional_model(
     
     # Indices
     idx = {}
-    for _, row in regional_df.iterrows():
+    for row in regional_df.to_dict('records'):
         key = (row['region'], row['commodity'], row['year'])
-        idx[key] = row.to_dict()
+        idx[key] = row
+    from cotton_oilcrop_land import bind_oilcrop_land
+    cotton_joint = bind_oilcrop_land(land_options.get('cotton_farms', []), idx, hist_end_year)
     idx_keys = list(idx.keys())
+    decision_keys = [key for key in idx_keys if not historical_as_constants or int(key[2]) > hist_end_year]
     future_keys = [key for key in idx_keys if int(key[2]) > int(hist_end_year)]
     future_key_set = {
         (str(region).strip(), str(commodity).strip(), int(year))
@@ -6082,12 +6217,12 @@ def build_linear_regional_model(
     
     if method in {'nutrition', 'nutrition_band', 'nutrition_anchor'}:
         if not nutrition_rhs:
-            msg = "[LINEAR] 需求采用营养驱动时必须提供 nutrition_rhs"
+            msg = "[LINEAR] nutrition_rhs is required when using nutrition-driven demand"
             if strict_nutrition:
                 raise ValueError(msg)
             logger.warning(msg)
         if not nutrient_per_unit_by_comm:
-            msg = "[LINEAR] 需求采用营养驱动时必须提供 nutrient_per_unit_by_comm"
+            msg = "[LINEAR] nutrient_per_unit_by_comm is required when using nutrition-driven demand"
             if strict_nutrition:
                 raise ValueError(msg)
             logger.warning(msg)
@@ -6117,8 +6252,8 @@ def build_linear_regional_model(
                     nonfood_commodities=nonfood_commodities,
                 )
                 if report_path:
-                    logger.warning(f"[LINEAR] 营养缺失清单已输出: {report_path}")
-                msg = f"[LINEAR] 营养需求缺失 {len(missing_keys)} 条，示例: {sample}"
+                    logger.warning(f"[LINEAR] Missing-nutrition report written to: {report_path}")
+                msg = f"[LINEAR] Missing {len(missing_keys)} nutrition demand entries; sample: {sample}"
                 if strict_nutrition:
                     raise ValueError(msg)
                 logger.warning(msg)
@@ -6130,7 +6265,7 @@ def build_linear_regional_model(
             rhs_rt = {(r, t) for (r, t) in nutrition_rhs.keys() if t > hist_end_year}
             missing_rhs = sorted(demand_rt - rhs_rt)
             if missing_rhs:
-                msg = f"[LINEAR] nutrition_rhs 缺失 {len(missing_rhs)} 个(地区,年份)，示例: {missing_rhs[:10]}"
+                msg = f"[LINEAR] Missing {len(missing_rhs)} (region, year) entries in nutrition_rhs; sample: {missing_rhs[:10]}"
                 if strict_nutrition:
                     raise ValueError(msg)
                 logger.warning(msg)
@@ -6164,7 +6299,7 @@ def build_linear_regional_model(
                         r, t, nutri_gap, rhs_val, -total
                     )
                 sample = mismatches[:10]
-                msg = f"[LINEAR] 营养需求总量低于 nutrition_rhs {len(mismatches)} 条，示例: {sample}"
+                msg = f"[LINEAR] Total nutrition demand is below nutrition_rhs for {len(mismatches)} entries; sample: {sample}"
                 if strict_nutrition:
                     raise ValueError(msg)
                 logger.warning(msg)
@@ -6179,16 +6314,29 @@ def build_linear_regional_model(
     if use_regional_price:
         for (r, j, t) in idx.keys():
             pmin_j, pmax_j = _price_bounds_for_comm(j)
-            Pc[(r, j, t)] = m.addVar(lb=pmin_j, ub=pmax_j, name=f"Pc[{r},{j},{t}]")
+            if historical_as_constants and t <= hist_end_year:
+                ref = price_ref_by_comm.get(j, 1.0) if use_relative_price else 1.0
+                Pc[(r, j, t)] = float(idx[(r,j,t)]["P0"]) / ref
+            else:
+                Pc[(r, j, t)] = m.addVar(lb=pmin_j, ub=pmax_j, name=f"Pc[{r},{j},{t}]")
         for j in commodities:
             for t in years:
                 pmin_j, pmax_j = _price_bounds_for_comm(j)
-                Pw[(j, t)] = m.addVar(lb=pmin_j, ub=pmax_j, name=f"Pw[{j},{t}]")
+                if historical_as_constants and t <= hist_end_year:
+                    values = [float(Pc[(r,j,t)]) for r in region_keys_by_comm_year.get((j,t), [])]
+                    Pw[(j,t)] = sum(values) / len(values) if values else 1.0
+                else:
+                    Pw[(j, t)] = m.addVar(lb=pmin_j, ub=pmax_j, name=f"Pw[{j},{t}]")
     else:
         for j in commodities:
             for t in years:
                 pmin_j, pmax_j = _price_bounds_for_comm(j)
-                Pc[(j, t)] = m.addVar(lb=pmin_j, ub=pmax_j, name=f"Pc[{j},{t}]")
+                if historical_as_constants and t <= hist_end_year:
+                    values = [float(idx[(r,j,t)]["P0"]) for r in region_keys_by_comm_year.get((j,t), [])]
+                    ref = price_ref_by_comm.get(j, 1.0) if use_relative_price else 1.0
+                    Pc[(j,t)] = (sum(values) / len(values) if values else ref) / ref
+                else:
+                    Pc[(j, t)] = m.addVar(lb=pmin_j, ub=pmax_j, name=f"Pc[{j},{t}]")
 
     def _pc_key(region: Any, commodity: Any, year: Any) -> Tuple[Any, Any, Any]:
         return (region, commodity, year) if use_regional_price else (commodity, year)
@@ -6217,10 +6365,32 @@ def build_linear_regional_model(
             D0_ub = max(D0_val * 1.1, D0_val * 10, 1e-3)
         else:
             pmin_j, _ = _price_bounds_for_comm(j)
-            Q0_lb = 0.0 if zero_price_shutdown_enabled and pmin_j <= 0.0 else 1e-9
+            # Nutrition allocation has no positive/log supply equation. Zero
+            # demand must admit exactly zero production and endogenous seed.
+            Q0_lb = 0.0 if nutrition_supply_driven or (zero_price_shutdown_enabled and pmin_j <= 0.0) else 1e-9
             D0_lb = 0.0
             Q0_ub = 1e12
             D0_ub = 1e12
+        structural_zero = any(idx[key].get(flag) for flag in (
+            'livestock_background_only','livestock_feed_unidentified','seed_coefficient_unidentified',
+            'resident_production_scope_excluded'))
+        # Both response forms preserve exact zero reference production. A
+        # positive numerical floor contradicts an import-only CES account.
+        if structural_zero or float(idx.get((r,j,hist_end_year),idx[key])['Q0']) == 0.0:
+            Q0_lb = 0.0
+        if t > hist_end_year and idx[key].get('resident_production_scope_excluded'):
+            Q0_lb = Q0_ub = 0.0
+        if t > hist_end_year and idx[key].get('processing_output_bounded'):
+            Q0_lb, Q0_ub = 0.0, float(idx[key]['processing_output_cap_t'])
+        if t <= hist_end_year and float(idx[key]['Q0']) == 0.0:
+            Q0_lb = 0.0
+        if t <= hist_end_year and float(idx[key]['D0']) == 0.0:
+            D0_lb = 0.0
+        if t > hist_end_year and 'other_reference_t' in idx[key]:
+            fixed_t = idx[key]['fixed_supply_t']
+            Q0_lb = fixed_t
+            if idx[key]['other_reference_t'] == 0.:
+                Q0_ub = fixed_t
         Q0_lb_scaled = float(Q0_lb) * inv_qty_scale
         Q0_ub_scaled = float(Q0_ub) * inv_qty_scale
         D0_lb_scaled = float(D0_lb) * inv_qty_scale
@@ -6231,11 +6401,20 @@ def build_linear_regional_model(
         qd_ub[key] = float(D0_ub_scaled)
         Qs_bounds[key] = (float(Q0_lb_scaled), float(Q0_ub_scaled))
         Qd_bounds[key] = (float(D0_lb_scaled), float(D0_ub_scaled))
-    if idx_keys:
-        qs_vars = m.addVars(idx_keys, lb=qs_lb, ub=qs_ub, name="Qs")
-        qd_vars = m.addVars(idx_keys, lb=qd_lb, ub=qd_ub, name="Qd")
-        Qs = {key: qs_vars[key] for key in idx_keys}
-        Qd = {key: qd_vars[key] for key in idx_keys}
+    if decision_keys:
+        qs_vars = m.addVars(decision_keys, lb=qs_lb, ub=qs_ub, name="Qs")
+        qd_vars = m.addVars(decision_keys, lb=qd_lb, ub=qd_ub, name="Qd")
+        Qs = {key: qs_vars[key] for key in decision_keys}
+        Qd = {key: qd_vars[key] for key in decision_keys}
+    if historical_as_constants:
+        for key in idx_keys:
+            if key[2] <= hist_end_year:
+                Qs[key] = float(idx[key]["Q0"]) * inv_qty_scale
+                # Keep an unknown historical observation unknown in reports.
+                Qd[key] = max(float(idx[key]["D0"]), 1e-6) * inv_qty_scale
+
+    # Proof registry: only existing exact-zero bounds/equalities qualify.
+    fixed_zero_supply = {key for key in future_keys if qs_lb[key] == qs_ub[key] == 0.0}
 
     if supply_curtailment_enabled and future_keys:
         curtail_vars = m.addVars(future_keys, lb=0.0, name="supply_curtail")
@@ -6247,8 +6426,32 @@ def build_linear_regional_model(
     if zero_price_shutdown_enabled:
         logger.info("[LINEAR] zero-price shutdown enabled: Pc lower bound 0 rebases future supply curves to Pc=0=>Qs=0")
 
+    processing_feed_state = {}
+    processing_feed = nonmarket_contract.get('processing_feed')
+    if processing_feed:
+        if feed_link_mode != 'dynamic_constraints' or response_options.economic_price_feedback != 'none':
+            raise ValueError('Processing-feed priority requires dynamic feed with resource-price feedback off')
+        if feed_credit_map:
+            raise ValueError('Processing-feed priority cannot duplicate a separate bioenergy coproduct credit')
+        from processing_feed_supply import add_concentrate_allocation
+        processing_feed_state = add_concentrate_allocation(m, processing_feed['recipe'], Qs,
+            year=processing_feed['recipe'].target_year, multipliers=processing_feed['multipliers'],
+            qty_scale=qty_scale, allocation_scope=processing_feed.get('allocation_scope','concentrate'))
+        nonmarket_contract['coproduct_feed_expressions'] = processing_feed_state['coproduct']
+        if processing_feed_state['allocation_scope']=='all_biological':
+            if grassland_method!='dynamic':
+                raise ValueError('Joint biological feed allocation requires dynamic pasture land accounting')
+            nonmarket_contract['allocated_nonmarket_feed_expressions'] = processing_feed_state['nonmarket']
+            nonmarket_contract['allocated_forage_dm_expressions'] = processing_feed_state['forage_dm']
     feed_demand_expr_by_key = {}
     feed_credit_scaled_by_key = {}
+    first_processing = {}
+    ces_use = Qd
+    if land_options.get("bioenergy_first_processing"):
+        from bioenergy_regional_processing import add_first_generation
+        first_processing = add_first_generation(m, land_options["bioenergy_first_processing"], Qd, qty_scale)
+        ces_use = {**Qd, **first_processing["total_use"]}
+        bioenergy_crop_demand_map = {k:v for k,v in bioenergy_crop_demand_map.items() if k not in first_processing["market_use"]}
     product_feed_index = defaultdict(list)
     if feed_link_mode == 'dynamic_constraints':
         for key, coefficient in feed_coeff_map.items():
@@ -6265,9 +6468,14 @@ def build_linear_regional_model(
             raise ValueError(f'Positive feed accounts have no market-demand variable: {sorted(missing)[:20]}')
 
     def _build_dynamic_feed_expr(region, commodity, year):
-        if feed_link_mode != 'dynamic_constraints':
-            return None
         key = (str(region), str(commodity), int(year))
+        if feed_link_mode != 'dynamic_constraints':
+            # Separate fixed/iterative feed stays outside human food too.
+            fixed=float((feed_background_crop or {}).get(key,0.))
+            if feed_link_mode=='iterative':fixed+=_lookup_feed_override(*key)
+            return gp.LinExpr(fixed*inv_qty_scale) if fixed>0 else None
+        if key in processing_feed_state.get('primary', {}):
+            return processing_feed_state['primary'][key] + float(processing_feed.get('fixed_crop',{}).get(key,0.))*inv_qty_scale
         if key not in product_feed_index and key not in (feed_background_crop or {}):
             return None
         if key not in feed_demand_expr_by_key:
@@ -6280,6 +6488,14 @@ def build_linear_regional_model(
         key = (str(region), str(commodity), int(year))
         if key in feed_credit_scaled_by_key:
             return feed_credit_scaled_by_key[key]
+        dynamic = first_processing.get("credit_potentials", {}).get(key)
+        if dynamic is not None:
+            available, cap = dynamic
+            if gross is None or cap <= 0:
+                return 0.
+            credit = bounded_feed_credit(m, gross, cap, name=f'{region},{commodity},{year}', processing_supply=available)
+            feed_credit_scaled_by_key[key] = credit
+            return credit
         potential = _lookup_feed_credit(*key) * inv_qty_scale
         if potential <= 0 or gross is None:
             return 0.0
@@ -6288,9 +6504,11 @@ def build_linear_regional_model(
         return credit
 
     world_price_constr: Dict[Tuple[str, int], gp.Constr] = {}
-    if use_regional_price:
+    if use_regional_price and world_price_closure == 'arithmetic_mean':
         for j in commodities:
             for t in years:
+                if historical_as_constants and t <= hist_end_year:
+                    continue
                 region_keys = region_keys_by_comm_year.get((j, t), [])
                 if not region_keys:
                     continue
@@ -6305,6 +6523,11 @@ def build_linear_regional_model(
     net_import: Dict[Tuple[str, str, int], gp.Var] = {}
     trade_ub_default = 1e12 * inv_qty_scale
     trade_cap_exempt_pairs = trade_cap_exempt_pairs or set()
+    from trade_export_capacity import normalize_export_capacity_additions
+    export_capacity_additions = normalize_export_capacity_additions(
+        trade_export_capacity_additions, hist_end_year)
+    applied_export_capacity_keys = set()
+    trade_export_capacity_audit = []
     if trade_cap_exempt_pairs:
         logger.info("[LINEAR] trade_cap_exempt_pairs=%d (skip cap for these)", len(trade_cap_exempt_pairs))
     if trade_cap_enabled and not use_region_trade_cap:
@@ -6328,7 +6551,18 @@ def build_linear_regional_model(
             trade_ub = max(0.0, ratio_for_pair * base_vol) * inv_qty_scale
         else:
             trade_ub = trade_ub_default
-        net_lb[key] = -trade_ub
+        export_extra = 0.0
+        if (key in export_capacity_additions and ratio_for_pair is not None
+                and trade_cap_enabled and not use_region_trade_cap
+                and (r, j) not in trade_cap_exempt_pairs):
+            export_extra = export_capacity_additions[key]
+            applied_export_capacity_keys.add(key)
+            trade_export_capacity_audit.append(dict(
+                cap_group=r, commodity=j, year=t,
+                original_export_cap_t=trade_ub * qty_scale,
+                additional_export_t=export_extra,
+                applied_export_cap_t=trade_ub * qty_scale + export_extra))
+        net_lb[key] = -trade_ub - export_extra * inv_qty_scale
         net_ub[key] = trade_ub
     if future_keys:
         net_import_vars = m.addVars(future_keys, lb=net_lb, ub=net_ub, name="net_import")
@@ -6353,6 +6587,7 @@ def build_linear_regional_model(
         )
 
     trade_cap_region_constr: Dict[Tuple[str, str, int, str], gp.Constr] = {}
+    trade_diet_headroom_audit = []
     if trade_cap_enabled and use_region_trade_cap:
         created = 0
         growth_headroom_constraints = 0
@@ -6371,11 +6606,23 @@ def build_linear_regional_model(
             if not group_keys:
                 continue
             cap_raw = max(0.0, ratio_for_pair * base_vol)
+            food_contraction_headroom = 0.0
             if method in {'nutrition', 'nutrition_band', 'nutrition_anchor'}:
                 future_demand = 0.0
                 base_demand = 0.0
+                base_food = 0.0
+                future_food = 0.0
+                food_reference_complete = True
                 for r_key, j_key, t_key in group_keys:
-                    demand_val = nutrition_demand_map.get((r_key, j_key, t_key))
+                    historical_key = (r_key, j_key, hist_end_year)
+                    future_key = (r_key, j_key, t_key)
+                    if (historical_key not in response_food_reference
+                            or future_key not in response_food_base_prices):
+                        food_reference_complete = False
+                    else:
+                        base_food += float(response_food_reference[historical_key])
+                        future_food += float(response_food_base_prices[future_key])
+                    demand_val = response_food_base_prices.get((r_key, j_key, t_key))
                     if demand_val is None:
                         demand_val = idx.get((r_key, j_key, t_key), {}).get('D0', 0.0)
                     try:
@@ -6399,6 +6646,19 @@ def build_linear_regional_model(
                     cap_raw += growth_headroom
                     growth_headroom_constraints += 1
                     growth_headroom_total += growth_headroom
+                if food_reference_complete and ratio_for_pair > 0.0:
+                    # A changed diet can release existing domestic food for
+                    # export, just as demand growth can require more imports.
+                    # Only the measured food-reference contraction qualifies;
+                    # feed, seed and hypothetical production add no allowance.
+                    food_contraction_headroom = max(0.0, base_food - future_food)
+                trade_diet_headroom_audit.append(dict(
+                    cap_group=region_key, commodity=j, year=t,
+                    food_reference_complete=food_reference_complete,
+                    historical_food_t=base_food, future_food_at_base_prices_t=future_food,
+                    export_headroom_t=food_contraction_headroom,
+                    original_export_cap_t=cap_raw,
+                    applied_export_cap_t=cap_raw+food_contraction_headroom))
             cap = cap_raw * inv_qty_scale
             expr = gp.quicksum(net_import[key] for key in group_keys)
             pos_lhs = expr
@@ -6420,12 +6680,24 @@ def build_linear_regional_model(
                 pos_lhs <= cap,
                 name=f"trade_cap_region_pos[{region_key},{j},{t}]",
             )
+            export_key = (region_key, j, t)
+            export_extra = export_capacity_additions.get(export_key, 0.0)
+            if export_key in export_capacity_additions:
+                applied_export_capacity_keys.add(export_key)
+                trade_export_capacity_audit.append(dict(
+                    cap_group=region_key, commodity=j, year=t,
+                    original_export_cap_t=cap_raw + food_contraction_headroom,
+                    additional_export_t=export_extra,
+                    applied_export_cap_t=cap_raw + food_contraction_headroom + export_extra))
             trade_cap_region_constr[(region_key, j, t, 'neg')] = m.addConstr(
-                expr >= -cap,
+                expr >= -(cap_raw + food_contraction_headroom + export_extra) * inv_qty_scale,
                 name=f"trade_cap_region_neg[{region_key},{j},{t}]",
             )
             created += 2
         logger.info("[LINEAR] regional trade cap constraints: %d", created)
+        if output_dir and trade_diet_headroom_audit:
+            pd.DataFrame(trade_diet_headroom_audit).to_csv(
+                Path(output_dir) / 'trade_diet_headroom.csv', index=False)
         if growth_headroom_constraints:
             logger.info(
                 "[LINEAR] grouped trade cap demand-growth headroom: constraints=%d total=%.6g",
@@ -6438,6 +6710,35 @@ def build_linear_regional_model(
                 feed_headroom_constraints,
                 feed_headroom_terms,
             )
+
+    unapplied_export_capacity = set(export_capacity_additions) - applied_export_capacity_keys
+    if unapplied_export_capacity:
+        raise ValueError(
+            'Export capacity additions do not match active capped future markets: '
+            f'{sorted(unapplied_export_capacity)!r}')
+    if output_dir and trade_export_capacity_audit:
+        pd.DataFrame(trade_export_capacity_audit).to_csv(
+            Path(output_dir) / 'trade_export_capacity_additions.csv', index=False)
+
+    price_feedback = {}
+    if response_options.economic_price_feedback != 'none':
+        if not use_regional_price:
+            raise ValueError('Resource/trade price feedback requires regional market prices')
+        from market_resource_prices import initialize_market_prices
+        producer_floors = None
+        if response_options.producer_net_price_floor_ratio is not None:
+            producer_floors = {j: response_options.producer_net_price_floor_ratio *
+                              (1. if use_relative_price else price_ref_by_comm[j])
+                              for _, j, t in Pc if t > hist_end_year}
+        price_feedback = initialize_market_prices(m, Pc, Pw, base_year=hist_end_year,
+            producer_floor_by_commodity=producer_floors, scope=response_options.economic_price_feedback,
+            mixed_joint_supply={(r,'Oilpalm',t) for (r,t),farm in cotton_joint.items()
+                                if t > hist_end_year and farm['fixed_supply_t'] > 0. and farm['other_reference_t'] > 0.},
+            gross_quote_headroom=(response_options.land_carbon_gross_quote_headroom
+                if response_options.economic_price_feedback == 'resource_trade_network'
+                and land_options['land_cost_coupling'] == 'joint'
+                and (land_options.get('carbon_spec') or {}).get('metric') == 'discounted_annual'
+                and any((land_carbon_price_by_year or {}).values()) else 1.))
 
     # B01: physical gross origins, CES quantity and CES purchaser price.
     # These dictionaries remain empty for the retired trade-deviation penalty.
@@ -6452,13 +6753,41 @@ def build_linear_regional_model(
             entry_regions=pd.read_excel(dict_v3_path,sheet_name='region',
                 usecols=['M49_Country_Code','Region_market_agg']).dropna().drop_duplicates()
             entry_region_map=dict(zip(entry_regions.M49_Country_Code.astype(str),entry_regions.Region_market_agg.astype(str)))
+        surplus_candidates = set()
+        if response_options.primary_product_surplus == 'feed_joint_output':
+            parents = {(row['region'], row['parent_commodity']) for row in nonmarket_contract.get('supply', [])
+                       if row['kind'] == 'crop_residue' and float(row.get('kg_dm_per_t', 0.)) > 0.}
+            portfolio = nonmarket_contract.get('sci_portfolio', {})
+            source_regions = portfolio.get('regions', {})
+            regional_targets = portfolio.get('targets', {})
+            variable_energy = portfolio.get('variable_world_ej', {})
+            # Residues from any participating origin can serve demand across SCI regions.
+            energy_parents = {
+                (country, crop, year)
+                for (country, year, crop), limit in nonmarket_contract.get('joint_residue_limits', {}).items()
+                if (source_regions.get(country), year) in regional_targets and variable_energy.get(year, 0.) > 0.
+                and limit.reference_parent_t > 0. and limit.gross_reference_kg > 0.
+                and limit.removal_fraction > limit.competing_fraction
+            }
+            surplus_candidates = {key for key in Qs if key[2] > hist_end_year
+                                  and (key[:2] in parents or key in energy_parents)
+                                  and response_food_reference.get(key) == 0.}
         ces_state = attach_ces_sources(
-            m, external_balance=True, idx=idx, qs=Qs, qd=Qd, net=net_import, pd_vars=Pc, pm_vars=Pw,
+            m, external_balance=True, idx=idx, qs=Qs, qd=ces_use, net=net_import, pd_vars=Pc, pm_vars=Pw,
             trade_net=trade_base_net_import, trade_volume=trade_base_volume,
             sigma_map=armington_sigma_by_comm, base_year=hist_end_year,
             quantity_scale=qty_scale, price_reference=price_ref_by_comm,
             relative_price=use_relative_price, bioenergy=bioenergy_crop_demand_map,
             output_dir=output_dir, entry_region_map=entry_region_map,
+            observed_trade_reference=trade_observed_reference,
+            future_import_share_floor=trade_future_import_share_floor,
+            native_nonlinear=response_options.uses_native_solver,
+            world_price_closure=world_price_closure,
+            export_source_reference_mode=trade_export_source_reference_mode,
+            source_sigma_by_comm=armington_source_sigma_by_comm,
+            export_price_vars=price_feedback.get('export'),
+            national_import_price_vars=price_feedback.get('imported'),
+            zero_domestic_price_keys=surplus_candidates,
         )
         for key, source in ces_state['records'].items():
             if key in nutrition_import_pos:
@@ -6472,13 +6801,25 @@ def build_linear_regional_model(
         source = ces_state.get('records', {}).get((region, commodity, year))
         return source['price'] if source is not None else _pc_var(region, commodity, year)
 
+    def _producer_price_var(region, commodity, year):
+        return price_feedback['producer'].get((region,commodity,year)) if price_feedback else _pc_var(region,commodity,year)
+
+    m.update()  # Materialize price-variable bounds before native log-domain checks.
+    response_equations = NativeResponseEquations(m, options=response_options, idx=idx,
+        ces=ces_state, price_lookup=_producer_price_var, wedge_lookup=_price_wedge,
+        price_reference=price_ref_by_comm, relative_price=use_relative_price,
+        quantity_scale=qty_scale, base_year=hist_end_year, output_dir=output_dir)
+
     # slack
     excess: Dict[Tuple[str, int], gp.Var] = {}
     shortage: Dict[Tuple[str, int], gp.Var] = {}
     for j in commodities:
         for t in years:
-            excess[j, t] = m.addVar(lb=0, name=f"excess[{j},{t}]")
-            shortage[j, t] = m.addVar(lb=0, name=f"shortage[{j},{t}]")
+            if historical_as_constants and t <= hist_end_year:
+                excess[j,t] = shortage[j,t] = 0.0
+            else:
+                excess[j, t] = m.addVar(lb=0, name=f"excess[{j},{t}]")
+                shortage[j, t] = m.addVar(lb=0, name=f"shortage[{j},{t}]")
     
     
     # Emissions variables
@@ -6506,8 +6847,13 @@ def build_linear_regional_model(
     
     for key in Qs.keys():
         r, j, t = key
-        Eij[key] = m.addVar(lb=0.0, name=f"E[{r},{j},{t}]")
-        Cij[key] = m.addVar(lb=0.0, name=f"C[{r},{j},{t}]")
+        if historical_as_constants and t <= hist_end_year:
+            # These historical optimization blocks had no emission/cost
+            # equation. Actual historical emissions come from FAO modules.
+            Eij[key] = Cij[key] = 0.0
+        else:
+            Eij[key] = m.addVar(lb=0.0, name=f"E[{r},{j},{t}]")
+            Cij[key] = m.addVar(lb=0.0, name=f"C[{r},{j},{t}]")
 
     # Precompute land demand expressions for cropland/grassland
     cropland_expr_by_region_year: Dict[Tuple[str, int], gp.LinExpr] = {}
@@ -6516,6 +6862,7 @@ def build_linear_regional_model(
     cropland_actual_expr_by_region_year: Dict[Tuple[str, int], gp.LinExpr] = {}
     grassland_actual_expr_by_region_year: Dict[Tuple[str, int], gp.LinExpr] = {}
     forest_actual_expr_by_region_year: Dict[Tuple[str, int], gp.LinExpr] = {}
+    other_land_actual_expr_by_region_year: Dict[Tuple[str, int], gp.LinExpr] = {}
     cropland_luc_expr_by_region_year: Dict[Tuple[str, int], gp.LinExpr] = {}
     grassland_luc_expr_by_region_year: Dict[Tuple[str, int], gp.LinExpr] = {}
     land_expr_missing_yield_skipped = 0
@@ -6523,14 +6870,21 @@ def build_linear_regional_model(
     missing_yield_export_block_constr: Dict[Tuple[str, str, int], gp.Constr] = {}
     missing_yield_export_block_samples: List[Tuple[str, str, int, float, Any]] = []
     for (r, j, t), var in Qs.items():
+        # Pre-baseline observations do not enter future land constraints.
+        if t < hist_end_year:
+            continue
         if j == "Fish, Seafood":
             continue
         node_data = idx.get((r, j, t)) if idx else None
         q0_for_land = 0.0
         yield_raw = None
         if node_data is not None:
+            # Future Q0 can be a demand-based entry proxy. The supply equation
+            # is calibrated to hist_end_year, so use that physical reference
+            # when deciding whether missing yield must prohibit production.
+            land_reference = idx.get((r, j, hist_end_year), node_data) if t > hist_end_year else node_data
             try:
-                q0_for_land = float(node_data.get('Q0', 0.0) or 0.0)
+                q0_for_land = float(land_reference.get('Q0', 0.0) or 0.0)
             except Exception:
                 q0_for_land = 0.0
             yield_raw = node_data.get('yield0')
@@ -6538,6 +6892,15 @@ def build_linear_regional_model(
             yield_check = float(yield_raw)
         except Exception:
             yield_check = 0.0
+        if 'other_ha_per_t' in node_data:
+            # The oilcrop gross quantity includes seed already grown on the cotton field.
+            residual_area = (qty_scale * var - node_data['fixed_supply_t']) * node_data['other_ha_per_t'] * inv_land_scale
+            cropland_expr_by_region_year.setdefault((r,t),gp.LinExpr(0.))
+            cropland_expr_by_region_year[r,t] += residual_area
+            if not crop_land_commodities or j in crop_land_commodities:
+                luc_cropland_expr_by_region_year.setdefault((r,t),gp.LinExpr(0.))
+                luc_cropland_expr_by_region_year[r,t] += residual_area
+            continue
         if (not node_data.get('livestock_feed_account', False)) and (not np.isfinite(yield_check) or yield_check <= 0.0) and q0_for_land <= 1e-3:
             land_expr_missing_yield_skipped += 1
             if len(land_expr_missing_yield_skipped_pairs) < 20:
@@ -6590,17 +6953,36 @@ def build_linear_regional_model(
                 # grassland_coef is ha/ton; Qs is scaled by 1/qty_scale and
                 # land expressions are scaled by 1/land_scale.
                 grassland_expr += coef_grass * qty_scale * inv_land_scale * var
+    for key, farm in cotton_joint.items():
+        fixed_area = farm['cotton_area_ha'] + farm['unmarketed_other_area_ha']
+        cropland_expr_by_region_year.setdefault(key,gp.LinExpr(0.))
+        cropland_expr_by_region_year[key] += fixed_area * inv_land_scale
+        if not crop_land_commodities or 'Cotton' in crop_land_commodities or 'Oilpalm' in crop_land_commodities:
+            luc_cropland_expr_by_region_year.setdefault(key,gp.LinExpr(0.))
+            luc_cropland_expr_by_region_year[key] += fixed_area * inv_land_scale
     # B04 background herds have no output denominator. Their physical pasture
     # remains in the same finite land budget, separately from product Qs.
     for (r,t), area in (feed_background_pasture or {}).items():
         if (r,t) not in grassland_expr_by_region_year:
             grassland_expr_by_region_year[(r,t)] = gp.LinExpr(0.)
         grassland_expr_by_region_year[(r,t)] += float(area) * inv_land_scale
+    if processing_feed_state.get('allocation_scope')=='all_biological':
+        target_year=processing_feed['recipe'].target_year
+        pasture_yields=processing_feed['pasture_yield_kg_per_ha']
+        for country in processing_feed['recipe'].materials.M49_Country_Code.unique():
+            key=(country,target_year)
+            need=processing_feed_state['pasture_dm'].get(key)
+            # Replace the whole future pasture account, including background
+            # herds. Historical calibration and physical yields remain intact.
+            grassland_expr_by_region_year[key]=(need/pasture_yields[country]/land_scale
+                                                if need is not None else gp.LinExpr(0.))
     for key,var in Qs.items():
         if key[2] > hist_end_year and idx[key].get('livestock_background_only',False):
             m.addConstr(var==0.,name=f'background_herd_no_product[{key[0]},{key[1]},{key[2]}]')
+            fixed_zero_supply.add(key)
         if key[2] > hist_end_year and idx[key].get('livestock_feed_unidentified',False):
             m.addConstr(var==0.,name=f'missing_feed_reference_no_product[{key[0]},{key[1]},{key[2]}]')
+            fixed_zero_supply.add(key)
 
     if land_expr_missing_yield_skipped:
         logger.info(
@@ -6626,6 +7008,8 @@ def build_linear_regional_model(
                 continue
             if j == "Fish, Seafood":
                 continue
+            if 'other_ha_per_t' in node_data:
+                continue  # Count the two disjoint observed crop areas below.
             q0_val = float(node_data.get('Q0', 0.0) or 0.0)
             if q0_val <= 0:
                 continue
@@ -6644,6 +7028,12 @@ def build_linear_regional_model(
             if coef_grass > 0:
                 base_grassland_demand[r] += coef_grass * q0_val
 
+    for (r,t),farm in cotton_joint.items():
+        if t==hist_end_year:
+            area = farm['cotton_area_ha'] + farm['other_reference_ha']
+            base_cropland_demand[r] += area
+            if not crop_land_commodities or 'Cotton' in crop_land_commodities or 'Oilpalm' in crop_land_commodities:
+                base_luc_cropland_demand[r] += area
     for (r,t),area in (feed_background_pasture or {}).items():
         if int(t)==hist_end_year:
             base_grassland_demand[r] += float(area)
@@ -6664,14 +7054,14 @@ def build_linear_regional_model(
         for r, val in base_grassland_by_region.items():
             base_grassland_area[r] = float(val or 0.0)
     if land_area_limits and (not base_cropland_by_region or not base_grassland_by_region):
-        raise ValueError("LUH2基期cropland/grassland缺失：土地/森林约束必须使用LUH2基期面积，禁止回退Q0")
+        raise ValueError("Missing LUH2 base-year cropland/grassland: land/forest constraints require LUH2 base area; Q0 fallback is disabled")
     if land_area_limits and base_cropland_by_region and base_grassland_by_region:
         missing_base = [
             r for r in regions
             if (r not in base_cropland_by_region) or (r not in base_grassland_by_region)
         ]
         if missing_base:
-            raise ValueError(f"LUH2基期cropland/grassland覆盖不足，缺失区域: {sorted(missing_base)}")
+            raise ValueError(f"Insufficient LUH2 base-year cropland/grassland coverage; missing regions: {sorted(missing_base)}")
     if forest_area_by_region_year:
         for r in regions:
             val = forest_area_by_region_year.get((r, hist_end_year))
@@ -6760,9 +7150,15 @@ def build_linear_regional_model(
             grass_stock = max(0.0, float(base_grassland_area.get(r, 0.0) or 0.0))
 
             crop_scale = 1.0
-            if crop_raw > eps_demand and crop_stock > 0.0:
-                crop_scale = crop_stock / crop_raw
-                base_cropland_demand[r] = crop_stock
+            reserved_crop = (float(nonmarket_contract.get('forage_base_ha', {}).get(r, 0.))
+                             + float(nonmarket_contract.get('other_primary_cropland_base_ha', {}).get(r, 0.))
+                             + float(energy_crop_land_requirement_map.get((r,hist_end_year), 0.)))
+            residual_crop_stock = crop_stock - reserved_crop
+            if residual_crop_stock < 0 or (crop_raw > eps_demand and residual_crop_stock <= 0):
+                raise ValueError(f'No positive cropland remains for represented crops in {r}; reconcile forage, other-primary-crop and energy land reservations')
+            if crop_raw > eps_demand:
+                crop_scale = residual_crop_stock / crop_raw
+                base_cropland_demand[r] = residual_crop_stock
                 base_luc_cropland_demand[r] = max(
                     0.0,
                     float(base_luc_cropland_demand_raw.get(r, 0.0) or 0.0) * crop_scale,
@@ -6797,6 +7193,19 @@ def build_linear_regional_model(
     else:
         land_demand_mode = 'none'
         logger.info("[LINEAR] land demand calibration mode=none")
+    if output_dir and nonmarket_contract.get('other_pulses_land_policy'):
+        # Other pulses remain in the ordinary production-area calibration.
+        # This provenance column is never an additional land requirement.
+        pd.DataFrame([dict(country=r,land_calibration_mode=land_demand_mode,
+            other_pulses_land_policy=nonmarket_contract['other_pulses_land_policy'],
+            other_pulses_reference_area_ha=float(nonmarket_contract.get('other_pulses_reference_area_ha',{}).get(r,0.)),
+            other_pulses_separate_reservation_ha=0.,
+            cropland_reference_ha=float(base_cropland_area.get(r,0.)),
+            ordinary_crop_calibrated_reference_ha=float(base_cropland_demand.get(r,0.)),
+            ordinary_crop_area_factor=float(land_demand_crop_scale_by_region.get(r,1.)),
+            cultivated_forage_reference_ha=float(nonmarket_contract.get('forage_base_ha',{}).get(r,0.)),
+            dedicated_energy_reference_ha=float(energy_crop_land_requirement_map.get((r,hist_end_year),0.)))
+            for r in regions]).to_csv(Path(output_dir)/'crop_production_land_scope.csv',index=False)
     try:
         forest_nonneg_ratio = float(forest_nonneg_ratio)
     except Exception:
@@ -6823,37 +7232,13 @@ def build_linear_regional_model(
     )
     cropland_nonforest_extra_ratio = max(0.0, float(cropland_nonforest_expand_ratio) - 1.0)
     pasture_nonforest_extra_ratio = max(0.0, float(pasture_nonforest_expand_ratio) - 1.0)
-    if not land_area_limits and (not base_cropland_by_region or not base_grassland_by_region):
-        if idx:
-            for (r, j, t), node_data in idx.items():
-                if t != hist_end_year:
-                    continue
-                q0_val = float(node_data.get('Q0', 0.0) or 0.0)
-                if q0_val <= 0:
-                    continue
-                yield_j = _cropland_yield0(
-                    node_data,
-                    region=r,
-                    commodity=j,
-                    year=t,
-                    context="base_landcover_fallback",
-                )
-                base_cropland_area[r] += q0_val / yield_j
-
-                coef_grass = float(node_data.get('grassland_coef', 0.0) or 0.0)
-                if coef_grass > 0:
-                    base_grassland_area[r] += coef_grass * q0_val
-
-        if grassland_method == 'static' and grass_area_by_region_year:
-            for (r, t), val in grass_area_by_region_year.items():
-                if int(t) == hist_end_year:
-                    base_grassland_area[r] = float(val or 0.0)
-
-    base_forest_extra_area = defaultdict(float)
-    forest_extra_ratio = max(0.0, float(forest_nonneg_ratio) - 1.0)
-    if base_forest_area and forest_extra_ratio > 0.0:
-        for r in list(base_forest_area.keys()):
-            base_forest_extra_area[r] = float(base_forest_area[r]) * forest_extra_ratio
+    if not base_cropland_by_region or not base_grassland_by_region or not base_forest_by_region:
+        raise ValueError('Observed mutually exclusive C/G/F baseline required; Q0 is not a land-stock observation')
+    baseline_land_use = baseline_check(base_cropland_area, base_grassland_area, base_forest_area,
+        {r: float(base_cropland_demand.get(r,0.)) + float(nonmarket_contract.get('forage_base_ha',{}).get(r,0.)) + float(nonmarket_contract.get('other_primary_cropland_base_ha',{}).get(r,0.)) + float(energy_crop_land_requirement_map.get((r,hist_end_year),0.)) for r in regions},
+        base_grassland_demand, output_dir=output_dir,
+        atol=land_options['atol_ha'],rtol=land_options['rtol'])
+    base_forest_extra_area = defaultdict(float)  # empty compatibility metadata; never a resource
 
     def _scale_land_defaultdict(mapping: Mapping[Any, Any]) -> defaultdict:
         out = defaultdict(float)
@@ -6899,48 +7284,15 @@ def build_linear_regional_model(
             land_scale,
         )
 
-    if bool(land_delta_anchor_to_available_stock):
-        logger.info(
-            "[LINEAR] skip base land stock reconcile because land_delta_anchor_to_available_stock=True; "
-            "land delta anchors will be clipped to available base stock"
-        )
-    elif base_cropland_area or base_grassland_area or base_forest_extra_area:
-        # First use only the forest_nonneg_ratio extra reserve for base land
-        # calibration. Actual forest stock is kept for forest accounting unless
-        # the extra reserve is insufficient.
-        base_cropland_area, base_grassland_area, base_forest_extra_area = _reconcile_base_land_stock(
-            base_cropland_area,
-            base_grassland_area,
-            base_forest_extra_area,
-            base_cropland_demand,
-            base_grassland_demand,
-            logger=logger,
-            context=(
-                f"hist_end_year={hist_end_year}, extra_forest_reserve, "
-                f"future_last_only={bool(future_last_only)}, "
-                f"forest_nonneg_ratio={forest_nonneg_ratio:g}"
-            ),
-            log_unmet=False,
-        )
+    energy_crop_land_trade_state=None
+    if land_options.get('bioenergy_land_trade'):
+        from bioenergy_land_trade import add_land_trade_network
+        if not land_options['bioenergy_land_trade'].get('domestic_only') and any(t>hist_end_year and v>0 for (r,t),v in energy_crop_land_requirement_map.items()):
+            raise ValueError('Dedicated biomass cannot occupy both fixed-consumption and traded-production land')
+        energy_crop_land_trade_state=add_land_trade_network(m,land_options['bioenergy_land_trade'],
+            land_scale=land_scale,quantity_scale=qty_scale)
 
-    if (not bool(land_delta_anchor_to_available_stock)) and (base_cropland_area or base_grassland_area or base_forest_area):
-        # Then fall back to real forest stock. This preserves the old reconcile
-        # behavior while allowing the ratio-expanded reserve to absorb most
-        # base stock mismatches before real forest is moved.
-        base_cropland_area, base_grassland_area, base_forest_area = _reconcile_base_land_stock(
-            base_cropland_area,
-            base_grassland_area,
-            base_forest_area,
-            base_cropland_demand,
-            base_grassland_demand,
-            logger=logger,
-            context=(
-                f"hist_end_year={hist_end_year}, actual_forest_stock, "
-                f"future_last_only={bool(future_last_only)}, "
-                f"forest_nonneg_ratio={forest_nonneg_ratio:g}"
-            ),
-        )
-
+    # Reference stocks remain unchanged; demand cannot reclassify observed forest.
     base_cropland_delta_anchor = dict(base_cropland_demand)
     base_grassland_delta_anchor = dict(base_grassland_demand)
     land_anchor_clip_cropland_by_region: Dict[str, float] = defaultdict(float)
@@ -7000,6 +7352,7 @@ def build_linear_regional_model(
     forest_to_grassland: Dict[Tuple[str, int], gp.Var] = {}
     nonforest_to_cropland: Dict[Tuple[str, int], gp.Var] = {}
     nonforest_to_grassland: Dict[Tuple[str, int], gp.Var] = {}
+    nonforest_to_forest: Dict[Tuple[str, int], gp.Var] = {}
     nonforest_cropland_extra_cap_by_region: Dict[str, float] = {}
     nonforest_grassland_extra_cap_by_region: Dict[str, float] = {}
     if forest_conversion_stock_uses_scaled and base_forest_area_scaled:
@@ -7012,6 +7365,7 @@ def build_linear_regional_model(
                 for r in set(base_forest_area_scaled) | set(base_forest_area)),
         )
 
+    base_other_land_area = {}
     for r in regions:
         base_crop_ub = max(0.0, float(base_cropland_area.get(r, 0.0) or 0.0))
         base_grass_ub = max(0.0, float(base_grassland_area.get(r, 0.0) or 0.0))
@@ -7021,6 +7375,13 @@ def build_linear_regional_model(
             base_forest_ub = max(0.0, float(base_forest_area.get(r, 0.0) or 0.0))
         crop_extra_ub = max(0.0, base_crop_ub * cropland_nonforest_extra_ratio)
         grass_extra_ub = max(0.0, base_grass_ub * pasture_nonforest_extra_ratio)
+        if other_buffer_enabled:
+            national = land_options['national_land_area_ha'][r]/land_scale
+            other = national-base_crop_ub-base_grass_ub-base_forest_ub
+            if other < 0:
+                raise ValueError(f'Baseline C/G/F exceeds national land area in {r}: {-other*land_scale} ha')
+            base_other_land_area[r] = other
+            crop_extra_ub = grass_extra_ub = other
         nonforest_cropland_extra_cap_by_region[r] = crop_extra_ub
         nonforest_grassland_extra_cap_by_region[r] = grass_extra_ub
         for t in years:
@@ -7028,19 +7389,22 @@ def build_linear_regional_model(
                 continue
             grassland_to_cropland[(r, t)] = m.addVar(lb=0.0, ub=base_grass_ub, name=f"grass_to_crop[{r},{t}]")
             grassland_to_forest[(r, t)] = m.addVar(lb=0.0, ub=base_grass_ub, name=f"grass_to_forest[{r},{t}]")
-            grassland_to_othernat[(r, t)] = m.addVar(lb=0.0, ub=base_grass_ub, name=f"grass_to_othernat[{r},{t}]")
             cropland_to_grassland[(r, t)] = m.addVar(lb=0.0, ub=base_crop_ub, name=f"crop_to_grass[{r},{t}]")
             cropland_to_forest[(r, t)] = m.addVar(lb=0.0, ub=base_crop_ub, name=f"crop_to_forest[{r},{t}]")
-            cropland_to_othernat[(r, t)] = m.addVar(lb=0.0, ub=base_crop_ub, name=f"crop_to_othernat[{r},{t}]")
             forest_to_cropland[(r, t)] = m.addVar(lb=0.0, ub=base_forest_ub, name=f"forest_to_crop[{r},{t}]")
             forest_to_grassland[(r, t)] = m.addVar(lb=0.0, ub=base_forest_ub, name=f"forest_to_grass[{r},{t}]")
-            if crop_extra_ub > 0.0:
+            if other_buffer_enabled:
+                cropland_to_othernat[r,t] = m.addVar(lb=0.,ub=base_crop_ub,name=f'crop_to_othernat[{r},{t}]')
+                grassland_to_othernat[r,t] = m.addVar(lb=0.,ub=base_grass_ub,name=f'grass_to_othernat[{r},{t}]')
+            if other_forest_enabled:
+                nonforest_to_forest[r,t] = m.addVar(lb=0., ub=base_other_land_area[r], name=f'other_to_forest[{r},{t}]')
+            if crop_extra_ub > 0.0 or other_buffer_enabled:
                 nonforest_to_cropland[(r, t)] = m.addVar(
                     lb=0.0,
                     ub=crop_extra_ub,
                     name=f"other_to_crop[{r},{t}]",
                 )
-            if grass_extra_ub > 0.0:
+            if grass_extra_ub > 0.0 or other_buffer_enabled:
                 nonforest_to_grassland[(r, t)] = m.addVar(
                     lb=0.0,
                     ub=grass_extra_ub,
@@ -7088,6 +7452,45 @@ def build_linear_regional_model(
     pc_nonneg_lb_src: Dict[Tuple[Any, ...], Tuple[str, str, int, float]] = {}
     pc_nonneg_ub_src: Dict[Tuple[Any, ...], Tuple[str, str, int, float]] = {}
     pc_nonneg_impossible: List[Tuple[Any, ...]] = []
+
+    # A reported zero diet can close a previously productive market. Check the
+    # actual export pool and every nonfood use before releasing the supply floor.
+    from production_scope import closed_diet_sales
+    closed_diet_supply = {}
+    coproduct_parents = {(s['region'],s['parent_commodity']) for s in nonmarket_contract.get('supply',[])
+                         if s['parent_commodity']!='__exogenous__' and s['kg_dm_per_t']>0.}
+    for key,status in eat_observations.items():
+        if key not in ces_state.get('records',{}) or status!='reported' or response_food_reference.get(key)!=0.:
+            continue
+        r,j,t = key
+        if t<=hist_end_year:
+            continue
+        source = ces_state['records'][key].get('source_pool')
+        feed = _build_dynamic_feed_expr(r,j,t)
+        feed_possible = False
+        if feed is not None:
+            feed = gp.LinExpr(feed)
+            feed_possible = (feed.getConstant()!=0.
+                or any(feed.getCoeff(i)!=0. and feed.getVar(i).UB>0. for i in range(feed.size())))
+        data = idx[key]
+        if closed_diet_sales(status,response_food_reference[key],country=r,
+                export_sources=source['account'].regions if source else None,
+                residual_t=nutrition_residual_demand_map.get(key,0.),seed_rate=data.get('seed_coefficient',0.),
+                fixed_seed_t=data.get('seed_fixed_reference_t',0.),feed=feed_possible,
+                processing=key in first_processing.get('market_use',{}),
+                energy_t=bioenergy_crop_demand_map.get(key,0.),harvest_coproduct=key[:2] in coproduct_parents
+                or key in surplus_candidates):
+            historical = float(idx.get((r,j,hist_end_year),data)['Q0'])
+            if historical > 0. and not data.get('fixed_supply_t',0.):
+                closed_diet_supply[key] = historical
+                Qs[key].LB = Qs[key].UB = 0.
+                Qs_bounds[key] = (0.,0.)
+                fixed_zero_supply.add(key)
+    if closed_diet_supply and output_dir:
+        pd.DataFrame([dict(country=r,commodity=j,year=t,historical_production_t=q0,
+            future_food_reference_t=0.,other_domestic_outlets=False,admitted_export_origin=False)
+            for (r,j,t),q0 in sorted(closed_diet_supply.items())]).to_csv(
+                Path(output_dir)/'closed_diet_sales.csv',index=False)
     
     
     # 1. Supply equation: linearized log-log elasticity
@@ -7119,11 +7522,13 @@ def build_linear_regional_model(
     n_zero_price_shutdown_cross_dropped = 0
     TINY_Q0_THRESHOLD = 1e-3  # kt/year, original units
     tiny_q0_scaled = TINY_Q0_THRESHOLD * inv_qty_scale
+    market_feed_source_commodities = {crop for _,crop,_,_ in feed_coeff_map}
+    market_feed_livestock_commodities = {animal for _,_,animal,_ in feed_coeff_map}
     
     for key in Qs.keys():
         r, j, t = key
         data = idx[key]
-        Q0_actual = max(1e-6, data['Q0'])
+        Q0_actual = float(data['Q0']) if t <= hist_end_year else max(1e-6, data['Q0'])
         P0 = max(1e-6, data['P0'])
         Q0 = Q0_actual * inv_qty_scale
         
@@ -7139,13 +7544,86 @@ def build_linear_regional_model(
             P0_cache[key] = P0
             Ymult0_cache[key] = 1.0
             Tmult0_cache[key] = 1.0
-            constr_supply[key] = m.addConstr(
-                Qs[key] == Q0,
-                name=f"supply_hist[{r},{j},{t}]",
-            )
+            if not historical_as_constants:
+                constr_supply[key] = m.addConstr(
+                    Qs[key] == Q0,
+                    name=f"supply_hist[{r},{j},{t}]",
+                )
             n_hist_skipped += 1
             continue
         
+        if data.get('processing_output_bounded'):
+            capacity_t = float(data['processing_output_cap_t'])
+            response_equations.add_bounded_activity(key=key,output=Qs[key],reference=capacity_t,
+                supply=True,reference_details=dict(reference_source='sourced_2020_processing_throughput',
+                    nonprice_definition='bounded_processing_without_live_animal_trade'))
+            alpha_s_cache[key] = Q0_cache[key] = capacity_t*inv_qty_scale
+            eps_s_cache[key] = eta_y_cache[key] = eta_temp_cache[key] = 0.0
+            P0_cache[key] = P0; Ymult0_cache[key] = Tmult0_cache[key] = 1.0
+            n_future_supply += 1
+            continue
+
+        # Explicit product-free background herds are structural zero supply.
+        # A quantity floor must not contradict background_herd_no_product.
+        supply_structural_zero = any(data.get(flag) for flag in (
+            'livestock_background_only','livestock_feed_unidentified','seed_coefficient_unidentified',
+            'resident_production_scope_excluded')) or key in closed_diet_supply
+        # A multiplicative price response cannot create production from zero.
+        # Keep that exact case out of the tiny-positive-reference floor.
+        if not nutrition_supply_driven and float(idx.get((r,j,hist_end_year),data)['Q0']) == 0.0:
+            supply_structural_zero = True
+        fixed_supply_t = data.get('fixed_supply_t', 0.)
+        if data.get('other_reference_t') == 0.:
+            supply_structural_zero = True
+        if supply_structural_zero and not response_options.nonlinear:
+            constr_supply[key] = m.addConstr(Qs[key] == fixed_supply_t*inv_qty_scale, name=f'supply_structural_zero[{r},{j},{t}]')
+            if fixed_supply_t == 0.:
+                fixed_zero_supply.add(key)
+            alpha_s_cache[key] = eps_s_cache[key] = eta_y_cache[key] = eta_temp_cache[key] = 0.0
+            Q0_cache[key] = closed_diet_supply.get(key, idx.get((r,j,hist_end_year),data)['Q0'] if fixed_supply_t else 0.) * inv_qty_scale
+            P0_cache[key] = P0
+            Ymult0_cache[key] = float(data.get('Ymult',1.0)); Tmult0_cache[key] = float(data.get('Tmult',1.0))
+            continue
+        if response_options.nonlinear:
+            baseline = idx.get((r,j,hist_end_year),data)
+            base_quantity = 0.0 if supply_structural_zero else float(data.get('other_reference_t',baseline['Q0']))
+            shift = nonprice_supply_shift(data.get('eps_supply_yield',0.0),data.get('eps_supply_temp',0.0),
+                                           data.get('Ymult',1.0),data.get('Tmult',1.0))
+            raw = {k:v for k,v in (data.get('epsS_row',{}) or {}).items() if k in comm_set}
+            effective = _limit_cross_terms(_scale_cross_terms(raw,cross_terms_scale),None if data.get('supply_cross_categories_selected') else cross_terms_top_n)
+            replaced_feed_cross = {}
+            if (response_options.market_feed_price_feedback == 'physical_price_change'
+                    and j in market_feed_livestock_commodities):
+                replaced_feed_cross = {other:value for other,value in effective.items()
+                    if other in market_feed_source_commodities and other!=j and value!=0.}
+                effective = {other:value for other,value in effective.items() if other not in replaced_feed_cross}
+            for other,value in raw.items():
+                response_equations.elasticities.append(dict(country=r,commodity=j,year=t,side='supply',
+                    price_commodity=other,raw_value=value,scale=cross_terms_scale,
+                    effective_value=effective.get(other,0.0) if other!=j else 0.0,
+                    previous_feed_cross_value=replaced_feed_cross.get(other),
+                    reason=('replaced_by_physical_market_feed_cost' if other in replaced_feed_cross
+                            else 'self_cross_removed' if other==j else 'shared_scale_top_n')))
+            constr_supply[key] = response_equations.add(key=key,output=Qs[key],reference=base_quantity,fixed_supply_t=fixed_supply_t,
+                own=data.get('eps_supply',0.0),cross=effective,supply=True,shift=shift,
+                tax=float((tax_unit_adder or {}).get(key,0.0)),
+                reference_details=dict(reference_source=('reported_zero_sales_no_export' if key in closed_diet_supply
+                    else 'non_cotton_oilcrops_FBS' if 'other_reference_t' in data else 'model_historical_Q0'),
+                    yield_multiplier=data.get('Ymult',1.0),temperature_multiplier=data.get('Tmult',1.0),
+                    nonprice_definition='legacy_additive_shift_not_temperature_power'))
+            if key in closed_diet_supply:
+                response_equations.reference_accounts['supply',*key].update(
+                    historical_production_t=closed_diet_supply[key],price_response_reference_t=0.)
+            if base_quantity == 0.0 and fixed_supply_t == 0.0:
+                fixed_zero_supply.add(key)
+            alpha_s_cache[key] = base_quantity*shift*inv_qty_scale
+            eps_s_cache[key] = float(data.get('eps_supply',0.0))
+            Q0_cache[key] = closed_diet_supply.get(key,float(baseline['Q0']) if 'other_reference_t' in data else base_quantity) * inv_qty_scale
+            eta_y_cache[key]=float(data.get('eps_supply_yield',0.0)); eta_temp_cache[key]=float(data.get('eps_supply_temp',0.0))
+            P0_cache[key]=float(baseline['P0']);Ymult0_cache[key]=float(data.get('Ymult',1.0));Tmult0_cache[key]=float(data.get('Tmult',1.0))
+            n_future_supply += 1
+            continue
+
         # Future years: apply the elasticity equation.
         
         # Future years use Q0 from hist_end_year as the baseline.
@@ -7160,10 +7638,10 @@ def build_linear_regional_model(
             P0_base = max(1e-6, data['P0'])
         
         # Use base-period Q0 and P0.
-        Q0 = Q0_base_actual * inv_qty_scale
+        Q0 = data.get('other_reference_t', Q0_base_actual) * inv_qty_scale
         P0 = P0_base
 
-        if Q0 <= tiny_q0_scaled:
+        if Q0 <= tiny_q0_scaled and 'other_reference_t' not in data:
             # Allow tiny base supply to expand; use a small floor to avoid degenerate coefficients.
             Q0 = tiny_q0_scaled
             n_tiny_supply_floor += 1
@@ -7198,7 +7676,7 @@ def build_linear_regional_model(
         # Cross-price elasticities
         epsS_row_raw = {k: v for k, v in (data.get('epsS_row', {}) or {}).items() if k in comm_set}
         epsS_row_scaled = _scale_cross_terms(epsS_row_raw, cross_terms_scale)
-        epsS_row = _limit_cross_terms(epsS_row_scaled, cross_terms_top_n)
+        epsS_row = _limit_cross_terms(epsS_row_scaled, None if data.get('supply_cross_categories_selected') else cross_terms_top_n)
         pmin_j, pmax_j = _price_bounds_for_comm(j)
         zero_price_shutdown_mode = bool(zero_price_shutdown_enabled and pmin_j <= 0.0 and pmax_j > 0.0)
         if zero_price_shutdown_mode and epsS_row:
@@ -7259,7 +7737,7 @@ def build_linear_regional_model(
         for other_comm, cross_eps in epsS_row.items():
             if other_comm == j:  # Skip the commodity itself.
                 continue
-            pc_other = _pc_var(r, other_comm, t)
+            pc_other = _producer_price_var(r, other_comm, t)
             if pc_other is not None:
                 other_base_key = (r, other_comm, hist_end_year)
                 P0_other = idx.get(other_base_key, {}).get('P0')
@@ -7318,8 +7796,11 @@ def build_linear_regional_model(
         
         a_s = a_s - cross_const_offset_s
         a_s_eff = a_s + b_s * price_wedge_self + cross_wedge_shift
-        a_s_eff = max(0.0, a_s_eff)
-        pc_self = _pc_var(r, j, t)
+        # Preserve the reference-anchored affine response in both price modes.
+        # Turning scarcity feedback off must not clip a negative intercept:
+        # clipping raises reference-price output when elasticities exceed the
+        # nonprice shift. Qs bounds already enforce nonnegative production.
+        pc_self = _producer_price_var(r, j, t)
         if pc_self is None:
             raise ValueError(f"[LINEAR] missing Pc for supply key {r},{j},{t}")
         curtail = supply_curtailment.get(key)
@@ -7328,11 +7809,20 @@ def build_linear_regional_model(
             b_s += a_s_eff / pc_ref_shutdown
             a_s_eff = 0.0
             n_zero_price_shutdown_rebased += 1
+        low_price_adjustment = 0.
+        if response_options.first_order_supply_low_price_response == 'monotone_zero_extension':
+            factor = float(price_ref_by_comm[j]) if use_relative_price else 1.
+            low_price_adjustment = response_equations.add_first_order_low_price(
+                key=key, raw=a_s_eff + b_s * pc_self + cross_terms_s,
+                price=pc_self, reference_scaled=Q0, ratio_factor=factor/P0,
+                ratio_offset=(factor*price_wedge_self-tau)/P0,
+                own_elasticity=b_s*P0/(factor*Q0))
+        a_s_eff += fixed_supply_t*inv_qty_scale
         if curtail is None:
-            cs = m.addConstr(Qs[key] == a_s_eff + b_s * pc_self + cross_terms_s, name=f"supply[{r},{j},{t}]")
+            cs = m.addConstr(Qs[key] + low_price_adjustment == a_s_eff + b_s * pc_self + cross_terms_s, name=f"supply[{r},{j},{t}]")
         else:
             cs = m.addConstr(
-                Qs[key] + curtail == a_s_eff + b_s * pc_self + cross_terms_s,
+                Qs[key] + curtail + low_price_adjustment == a_s_eff + b_s * pc_self + cross_terms_s,
                 name=f"supply[{r},{j},{t}]",
             )
         constr_supply[key] = cs
@@ -7394,6 +7884,7 @@ def build_linear_regional_model(
     # Price effects are linearized additively.
     
     
+    demand_update_candidates = {}
     n_hist_demand_skipped = 0
     n_future_demand = 0
     zero_nutrition_demand_keys: set = set()
@@ -7415,10 +7906,11 @@ def build_linear_regional_model(
             D0_cache[key] = D0
             pop_base_cache[key] = 1.0
             inc_base_cache[key] = 1.0
-            constr_demand[key] = m.addConstr(
-                Qd[key] == D0,
-                name=f"demand_hist[{r},{j},{t}]",
-            )
+            if not historical_as_constants:
+                constr_demand[key] = m.addConstr(
+                    Qd[key] == D0,
+                    name=f"demand_hist[{r},{j},{t}]",
+                )
             n_hist_demand_skipped += 1
             continue
         
@@ -7427,10 +7919,10 @@ def build_linear_regional_model(
         if method in {'nutrition', 'nutrition_band', 'nutrition_anchor'} and j not in nonfood_commodities:
             nut_key = (r, j, t)
             profile_demand = nutrition_demand_map.get(nut_key)
-            if profile_demand is None and data.get('feed_only_entry',False):
-                profile_demand = 0.0  # Explicit feed-only market entry, no imputed human food.
+            if profile_demand is None and (data.get('feed_only_entry',False) or data.get('trade_only_entry',False)):
+                profile_demand = 0.0  # Explicit zero-reference market entry, no imputed human food.
             if profile_demand is None and strict_nutrition:
-                raise ValueError(f"[LINEAR] 营养需求缺失: {nut_key}")
+                raise ValueError(f"[LINEAR] Missing nutrition demand: {nut_key}")
         residual_scaled_for_profile = 0.0
         if method in {'nutrition_band', 'nutrition_anchor'}:
             residual_scaled_for_profile = (
@@ -7445,7 +7937,7 @@ def build_linear_regional_model(
                 or feed_expr_exact is not None
             )
             if exact_demand_needed and j not in nonfood_commodities and profile_demand is None:
-                raise ValueError(f"[LINEAR] 营养需求缺失: {(r, j, t)}")
+                raise ValueError(f"[LINEAR] Missing nutrition demand: {(r, j, t)}")
             if exact_demand_needed:
                 profile_scaled = 0.0
                 if j not in nonfood_commodities and profile_demand is not None:
@@ -7492,7 +7984,7 @@ def build_linear_regional_model(
             except Exception:
                 profile_val = None
             if profile_val is not None and np.isfinite(profile_val) and profile_val >= 0:
-                D0_base_actual = max(1e-6, profile_val)
+                D0_base_actual = profile_val
                 nutrition_anchor_uses_profile = True
 
         D0 = D0_base_actual * inv_qty_scale
@@ -7552,14 +8044,14 @@ def build_linear_regional_model(
             # Do not multiply it again by population or income effects, otherwise
             # the elastic demand curve can sit outside the nutrition band.
             pop_effect = 1.0
-            inc_effect = 1.0
+            inc_effect = response_food_income.get(key, 1.0)
             eps_pop_effective = 0.0
-            eps_inc_effective = 0.0
+            eps_inc_effective = eps_inc if response_options.income_responsive else 0.0
         
         # Cross-price elasticities
         epsD_row_raw = {k: v for k, v in (data.get('epsD_row', {}) or {}).items() if k in comm_set}
         epsD_row_scaled = _scale_cross_terms(epsD_row_raw, cross_terms_scale)
-        epsD_row_limited = _limit_cross_terms(epsD_row_scaled, cross_terms_top_n)
+        epsD_row_limited = _limit_cross_terms(epsD_row_scaled, None if data.get('demand_cross_categories_selected') else cross_terms_top_n)
         epsD_row, sum_cross_eps, _ = _normalize_cross_eps(epsD_row_limited, eps_d)
         
         # Adjusted D0 baseline with multiplicative population and income effects
@@ -7574,10 +8066,13 @@ def build_linear_regional_model(
         feed_expr = None
         feed_expr_used = False
         if feed_link_mode == 'iterative':
-            feed_const_scaled = _lookup_feed_override(r, j, t) * inv_qty_scale
+            feed_const_scaled = (_lookup_feed_override(r, j, t)+float(
+                (feed_background_crop or {}).get(key,0.))) * inv_qty_scale
         elif feed_link_mode == 'dynamic_constraints':
             feed_expr = _build_dynamic_feed_expr(r, j, t)
             feed_expr_used = feed_expr is not None
+        elif nutrition_anchor_uses_profile:
+            feed_const_scaled=float((feed_background_crop or {}).get(key,0.))*inv_qty_scale
         feed_credit_scaled = _actual_feed_credit(r,j,t,feed_expr if feed_expr_used else feed_const_scaled)
 
         # Phase 2: feed intensity change feed_reduction_by
@@ -7621,6 +8116,52 @@ def build_linear_regional_model(
                         if feed_expr_used and feed_expr is not None:
                             feed_expr = feed_expr * mult
 
+        if key not in fixed_eat and D0_nonfeed_adjusted > 0 and (data.get('demand_price_missing', False)
+                or not np.isfinite(float(eps_d))):
+            raise ResponseDataError(f'Missing demand own-price elasticity for {key}; '
+                'positive price-responsive demand cannot use an implicit zero')
+        feed_demand_expr_by_key[key] = feed_expr if feed_expr_used and feed_expr is not None else feed_const_scaled
+        response_equations.reference_accounts[('demand',*key)] = dict(country=r,commodity=j,year=t,
+            response_kind='food' if nutrition_anchor_uses_profile else 'nonfeed_nonseed_uses',
+            food_reference=response_food_reference.get(key),food_income_multiplier=response_food_income.get(key,1.0),
+            food_reference_at_base_prices=response_food_base_prices.get(key),
+            price_response_reference=D0_nonfeed_adjusted*qty_scale,
+            raw_gdp_ratio=inc_ratio,population_ratio=pop_ratio,
+            income_elasticity=eps_inc,income_response_enabled=response_options.income_responsive,
+            response_form=response_options.main_model_response_form)
+        if key in fixed_eat:
+            food_t = fixed_eat[key]
+            terms = response_equations.reference_accounts['demand',*key]
+            terms.update(price_response_reference=food_t, income_response_enabled=False,
+                food_income_multiplier=1., response_kind='demand', reference_quantity=food_t, own_elasticity=0.)
+            constr_demand[key] = m.addConstr(Qd[key] == food_t*inv_qty_scale + feed_demand_expr_by_key[key]
+                + residual_scaled_for_profile - feed_credit_scaled, name=f'demand[{r},{j},{t}]')
+            alpha_d_cache[key]=food_t*inv_qty_scale+feed_const_scaled+residual_scaled_for_profile
+            eps_d_cache[key]=eps_inc_cache[key]=eps_pop_cache[key]=0.
+            D0_cache[key]=D0
+            pop_base_cache[key]=inc_base_cache[key]=1.
+            continue
+        if response_options.nonlinear:
+            for other,value in epsD_row_raw.items():
+                response_equations.elasticities.append(dict(country=r,commodity=j,year=t,side='demand',
+                    price_commodity=other,raw_value=value,scale=cross_terms_scale,
+                    effective_value=epsD_row.get(other,0.0) if other!=j else 0.0,
+                    reason='self_cross_removed' if other==j else 'shared_scale_top_n_normalization'))
+            demand_price = m.addVar(lb=0.0,name=f'D_price[{r},{j},{t}]')
+            response_equations.add(key=key,output=demand_price,reference=D0_nonfeed_adjusted*qty_scale,
+                own=eps_d,cross=epsD_row,supply=False,
+                reference_details=response_equations.reference_accounts[('demand',*key)])
+            additional_feed = feed_expr if feed_expr_used and feed_expr is not None else feed_const_scaled
+            if feed_expr_used and feed_expr is not None:feed_demand_expr_by_key[key]=feed_expr
+            # Keep the total-use account LINEAR so B03 appends alpha_seed*Qs once.
+            constr_demand[key] = m.addConstr(Qd[key] == demand_price+additional_feed+residual_scaled_for_profile-feed_credit_scaled,
+                                              name=f'demand[{r},{j},{t}]')
+            alpha_d_cache[key]=D0_nonfeed_adjusted+feed_const_scaled+residual_scaled_for_profile
+            eps_d_cache[key]=eps_d;eps_pop_cache[key]=eps_pop_effective;eps_inc_cache[key]=eps_inc_effective
+            D0_cache[key]=D0;pop_base_cache[key]=1.0 if nutrition_anchor_uses_profile else pop_base
+            inc_base_cache[key]=1.0 if nutrition_anchor_uses_profile else inc_base
+            continue
+
         a_d = D0_nonfeed_adjusted * (1.0 - eps_d)
         b_d_abs = D0_nonfeed_adjusted * eps_d / P0
         b_d = b_d_abs
@@ -7632,6 +8173,8 @@ def build_linear_regional_model(
         
         # Filter tiny coefficients to avoid numerical instability.
         COEFF_THRESHOLD = 1e-6 * inv_qty_scale
+        demand_update_candidates[key] = {'raw_coefficients': [float(b_d)],
+            'population': float(pop_t), 'income': float(inc_t)}
         if abs(b_d) < COEFF_THRESHOLD:
             b_d = 0.0
             b_d_abs = 0.0
@@ -7679,6 +8222,7 @@ def build_linear_regional_model(
                     other_comm=other_comm,
                     tag='demand',
                 )
+                demand_update_candidates[key]['raw_coefficients'].append(float(b_cross))
                 if abs(b_cross) < COEFF_THRESHOLD:
                     continue
                 cross_terms_d += b_cross * pc_other
@@ -7697,6 +8241,7 @@ def build_linear_regional_model(
         a_d = a_d - cross_const_offset_d
         a_d_eff = a_d + b_d * price_wedge_self + cross_wedge_shift
         a_d_total = a_d_eff + feed_const_scaled + residual_scaled_for_profile
+        demand_update_candidates[key]['price_rhs'] = float(a_d_eff)
         pmin_j, pmax_j = _price_bounds_for_comm(j)
         # Conservative Pc bounds to keep demand nonnegative (ignore feed_expr).
         pc_bound_key = _pc_key(r, j, t)
@@ -7780,10 +8325,12 @@ def build_linear_regional_model(
         row = idx[key]
         if bool(row.get('seed_coefficient_unidentified', False)):
             m.addConstr(Qs[key] == 0.0, name=f'seed_missing_coefficient_no_new_production[{r},{j},{t}]')
+            fixed_zero_supply.add(key)
         alpha = float(row.get('seed_coefficient', 0.0))
-        if alpha <= 0:
+        fixed=float(row.get('seed_fixed_reference_t',0.))*inv_qty_scale
+        if alpha <= 0 and fixed<=0:
             continue
-        seed_demand_expr_by_key[key] = alpha * Qs[key]
+        seed_demand_expr_by_key[key] = alpha * Qs[key]+fixed
         linked = []
         for prefix in ('demand_nutrition', 'demand_nutrition_lb', 'demand_nutrition_ub', 'demand'):
             con = m.getConstrByName(f'{prefix}[{r},{j},{t}]')
@@ -7793,6 +8340,7 @@ def build_linear_regional_model(
             linked.append(constr_demand[key])
         for con in linked:
             m.chgCoeff(con, Qs[key], m.getCoeff(con, Qs[key]) - alpha)
+            if fixed>0:con.RHS+=fixed
     m.update()
 
     zero_demand_shutdown_constr: Dict[Tuple[str, str, int], gp.Constr] = {}
@@ -7925,8 +8473,8 @@ def build_linear_regional_model(
 
     # Log historical/future constraint counts.
     logger.info(
-        f"[LINEAR] 供给约束: 历史跳过={n_hist_skipped}, 未来弹性={n_future_supply - n_nutrition_supply_driven}, "
-        f"nutrition需求驱动={n_nutrition_supply_driven}, "
+        f"[LINEAR] Supply constraints: hist_skipped={n_hist_skipped}, future_elastic={n_future_supply - n_nutrition_supply_driven}, "
+        f"nutrition_demand_driven={n_nutrition_supply_driven}, "
         f"tiny_floor={n_tiny_supply_floor} (Q0<={TINY_Q0_THRESHOLD:.0e} kt)"
     )
     if n_zero_price_shutdown_rebased:
@@ -7936,7 +8484,7 @@ def build_linear_regional_model(
             n_zero_price_shutdown_rebased,
             n_zero_price_shutdown_cross_dropped,
         )
-    logger.info(f"[LINEAR] 需求约束: 历史跳过={n_hist_demand_skipped}, 未来弹性={n_future_demand}")
+    logger.info(f"[LINEAR] Demand constraints: hist_skipped={n_hist_demand_skipped}, future_elastic={n_future_demand}")
     if enable_output_diagnostics:
         eps_d_log_path = _write_eps_d_distribution(eps_d_cache, output_dir, hist_end_year)
         if eps_d_log_path:
@@ -7958,7 +8506,7 @@ def build_linear_regional_model(
     
     rumi_intake_constr: Dict[Tuple[str, str, int], gp.Constr] = {}
     if ruminant_intake_cap and method not in {'nutrition', 'nutrition_band', 'nutrition_anchor'}:
-        logger.info(f"[LINEAR] 开始添加ruminant_intake_cap约束，共{len(ruminant_intake_cap)}条country-level caps")
+        logger.info(f"[LINEAR] Adding ruminant_intake_cap constraints ({len(ruminant_intake_cap)} country-level caps)")
         
         # Step 1: build the country-to-region mapping from nodes.
         country_to_region = {}
@@ -7975,7 +8523,7 @@ def build_linear_regional_model(
             
             # Map countries to regions.
             if country_key not in country_to_region:
-                logger.warning(f"[LINEAR] 未找到country {country_key}的region映射，跳过")
+                logger.warning(f"[LINEAR] Region mapping not found for country {country_key}; skipping")
                 continue
             
             r_key = country_to_region[country_key]
@@ -7985,7 +8533,7 @@ def build_linear_regional_model(
                 regional_caps[regional_key] = 0.0
             regional_caps[regional_key] += cap_val
         
-        logger.info(f"[LINEAR] 聚合后得到{len(regional_caps)}个regional-level caps")
+        logger.info(f"[LINEAR] Aggregated to {len(regional_caps)} regional-level caps")
         
         # Step 3: add constraints.
         constraint_count = 0
@@ -8001,7 +8549,7 @@ def build_linear_regional_model(
                 rumi_intake_constr[(r_key, j_key, t_key)] = con
                 constraint_count += 1
         
-        logger.info(f"[LINEAR]  已添加{constraint_count}个ruminant_intake_cap约束到模型")
+        logger.info(f"[LINEAR] Added {constraint_count} ruminant_intake_cap constraints to model")
     
     if ruminant_intake_cap and method in {'nutrition', 'nutrition_band', 'nutrition_anchor'}:
         logger.info("[LINEAR] demand_method=%s -> skip ruminant_intake_cap constraints (profile-only)", method)
@@ -8015,7 +8563,7 @@ def build_linear_regional_model(
         mi_var = net_import.get(key)
         if qs_var is None or qd_var is None or mi_var is None:
             continue
-        bioenergy_scaled = float(bioenergy_crop_demand_map.get(key, 0.0) or 0.0) * inv_qty_scale
+        bioenergy_scaled = first_processing.get("market_use", {}).get(key, bioenergy_crop_demand_map.get(key, 0.) * inv_qty_scale)
         regional_balance_constr[key] = m.addConstr(
             qs_var + mi_var == qd_var + bioenergy_scaled,
             name=f"balance[{r},{j},{t}]"
@@ -8106,12 +8654,12 @@ def build_linear_regional_model(
                             demand_sum_j = gp.quicksum(qd_vars)
                             total_energy_demand += kcal_per_ton * qty_scale * demand_sum_j
                             demand_terms += len(qd_vars)
-                        bioenergy_t = sum(
-                            float(bioenergy_crop_demand_map.get((r, j, t), 0.0) or 0.0)
-                            for r in regions
-                        )
-                        if bioenergy_t > 0.0:
-                            total_energy_demand += kcal_per_ton * bioenergy_t
+                        for r in regions:
+                            key = r,j,t
+                            if key in first_processing.get('market_use', {}):
+                                total_energy_demand += kcal_per_ton * qty_scale * first_processing['market_use'][key]
+                            elif key in bioenergy_crop_demand_map:
+                                total_energy_demand += kcal_per_ton * bioenergy_crop_demand_map[key]
                 slack_demand_terms[t] = demand_terms
                 if demand_terms <= 0:
                     logger.warning(
@@ -8151,19 +8699,26 @@ def build_linear_regional_model(
                     slack_limit_constr[t] = (cn_shortage, cn_excess)
             
             logger.info(
-                "[LINEAR] 短缺/过剩能量约束: %d 个未来年份 "
-                "(shortage=%s, excess=%s; 历史年份不限制)",
+                "[LINEAR] Shortage/excess energy constraints: %d future years "
+                "(shortage=%s, excess=%s; historical years unconstrained)",
                 len(slack_limit_constr),
                 "disabled" if shortage_slack_rate is None else f"≤{shortage_slack_rate:.1%}",
                 "disabled" if excess_slack_rate is None else f"≤{excess_slack_rate:.1%}",
             )
         else:
-            logger.warning(f"[LINEAR] 未提供营养系数，跳过能量约束")
+            logger.warning(f"[LINEAR] Nutrient factors not provided; skipping energy constraint")
     
     
     # 4. Emissions constraints: E = sum(e0_proc * Qs) - sum(abatement).
     
     
+    # Substitute the proved zero before constructing emission/cost expressions.
+    # This removes inactive huge intensities without changing an active account.
+    for key in fixed_zero_supply:
+        Qs[key].LB = Qs[key].UB = 0.0
+        Qs_bounds[key] = (0.0, 0.0)
+    emission_quantity = {key: gp.LinExpr(0.0) if key in fixed_zero_supply else value
+                         for key, value in Qs.items()}
     total_abatement_cost = gp.LinExpr(0.0)
     total_E_land = gp.LinExpr(0.0)
     total_E_other = gp.LinExpr(0.0)
@@ -8306,7 +8861,7 @@ def build_linear_regional_model(
     else:
         unit_cost_owner_mode, selected_unit_cost_keys = "process", V2_PROCESS_COST_KEYS
     if cost_method_key in {'off', 'none', 'skip', 'disabled'}:
-        logger.info("[LINEAR] 成本模块已关闭：skip MACC / unit_cost abatement")
+        logger.info("[LINEAR] Cost module disabled: skipping MACC / unit_cost abatement")
 
         for key in Qs.keys():
             r, j, t = key
@@ -8315,15 +8870,15 @@ def build_linear_regional_model(
             e0_map = e0_by_region.get(key, {})
             sum_e0 = sum(float(v) for v in e0_map.values())
 
-            emis_expr = sum_e0 * qty_scale * Qs[key]
+            emis_expr = sum_e0 * qty_scale * emission_quantity[key]
             ce = m.addConstr(Eij[key] == emis_expr, name=f"E_def[{r},{j},{t}]")
             constr_Edef[key] = ce
             m.addConstr(Cij[key] == 0.0, name=f"C_def[{r},{j},{t}]")
 
             e_land = sum(float(v) for p, v in e0_map.items() if _is_lulucf_process(p))
             e_other = sum_e0 - e_land
-            total_E_land += e_land * qty_scale * Qs[key]
-            total_E_other += e_other * qty_scale * Qs[key]
+            total_E_land += e_land * qty_scale * emission_quantity[key]
+            total_E_other += e_other * qty_scale * emission_quantity[key]
 
     elif cost_method_key == 'unit_cost':
         
@@ -8331,13 +8886,13 @@ def build_linear_regional_model(
         # Cost = sum(unit_cost * abatement).
         # Abatement = E_baseline - E_current, relative to the BASE scenario.
         
-        logger.info("[LINEAR] 使用单位成本方法计算减排成本")
+        logger.info("[LINEAR] Computing abatement costs with unit-cost method")
         emission_kt_to_tco2e = KT_CO2E_TO_T_CO2E
         
         # Build the BASELINE emissions lookup.
         baseline_emissions = baseline_emissions_map
         if not baseline_emissions:
-            logger.warning("[LINEAR] 未提供BASELINE情景结果，无法计算减排量和成本")
+            logger.warning("[LINEAR] BASELINE scenario results not provided; cannot compute abatement and costs")
         
         # Index reference processes once so a process that is fully removed by
         # a scenario is still priced. Iterating only the current e0 map would
@@ -8368,7 +8923,7 @@ def build_linear_regional_model(
             sum_e0 = sum(float(v) for v in e0_map.values())
             
             # Total emissions in the current scenario
-            emis_expr = sum_e0 * qty_scale * Qs[key]
+            emis_expr = sum_e0 * qty_scale * emission_quantity[key]
             
             # Calculate abatement and costs by process.
             cost_expr = gp.LinExpr(0.0)
@@ -8384,7 +8939,7 @@ def build_linear_regional_model(
                 
                 # Current process emissions. e0_by_proc uses ktCO2e/t for compatibility with
                 # emissions outputs; unit-cost abatement is priced in tCO2e.
-                e_current = e0p * qty_scale * Qs[key]
+                e_current = e0p * qty_scale * emission_quantity[key]
                 
                 # Get the process-to-cost-process mapping from dict_v3.
                 process_cost_name = None
@@ -8469,8 +9024,8 @@ def build_linear_regional_model(
             e_land = sum(float(v) for p, v in e0_map.items() if _is_lulucf_process(p))
             e_other = sum_e0 - e_land
             
-            total_E_land += e_land * qty_scale * Qs[key]
-            total_E_other += e_other * qty_scale * Qs[key]
+            total_E_land += e_land * qty_scale * emission_quantity[key]
+            total_E_other += e_other * qty_scale * emission_quantity[key]
 
         if unit_cost_owner_mode == 'process' and len(selected_unit_cost_keys) == 1:
             # A country/process singleton remains a valid priced run when its
@@ -8552,7 +9107,8 @@ def build_linear_regional_model(
                     current_expr = gp.LinExpr(0.0)
                     current_total_by_region_year[region_year] = current_expr
                 current_expr += (
-                    emission_kt_to_tco2e * current_intensity * qty_scale * qs_var
+                    emission_kt_to_tco2e * current_intensity * qty_scale
+                    * emission_quantity[(base_region, commodity, year_i)]
                 )
 
             for (region, year_i), baseline_total in sorted(baseline_total_by_region_year.items()):
@@ -8617,7 +9173,7 @@ def build_linear_regional_model(
         
         # Method 1: original MACC abatement cost calculation
         
-        logger.info("[LINEAR] 使用MACC方法计算减排成本")
+        logger.info("[LINEAR] Computing abatement costs with MACC method")
         
         if has_macc and not baseline_emissions_map:
             raise ValueError(
@@ -8636,7 +9192,7 @@ def build_linear_regional_model(
             sum_e0 = sum(float(v) for v in e0_map.values())
             
             # Baseline emissions expression
-            emis_expr = sum_e0 * qty_scale * Qs[key]
+            emis_expr = sum_e0 * qty_scale * emission_quantity[key]
             
             # MACC abatement variables, when MACC data exist
             abat_vars_this_node: List[gp.Var] = []
@@ -8717,7 +9273,7 @@ def build_linear_regional_model(
                         prev_frac = frac
                     
                     if proc_cost_vars:
-                        emis_proc_expr = e0p * qty_scale * Qs[key]
+                        emis_proc_expr = e0p * qty_scale * emission_quantity[key]
                         if proc_abat_vars:
                             emis_proc_expr -= gp.quicksum(proc_abat_vars)
                         abat_req = m.addVar(lb=0.0, name=f"abat_req[{r},{j},{t},{proc}]")
@@ -8760,10 +9316,10 @@ def build_linear_regional_model(
                 if (rr, jj, tt) == (r, j, t) and _is_lulucf_process(p)
             ) if abatement_vars else 0.0
             
-            total_E_land += e_land * qty_scale * Qs[key]
+            total_E_land += e_land * qty_scale * emission_quantity[key]
             if isinstance(abat_land, gp.LinExpr) and abat_land.size() > 0:
                 total_E_land -= abat_land
-            total_E_other += e_other * qty_scale * Qs[key]
+            total_E_other += e_other * qty_scale * emission_quantity[key]
     
         if has_macc:
             logger.info("[LINEAR] MACC baseline emissions used=%d", baseline_used_total)
@@ -8772,7 +9328,30 @@ def build_linear_regional_model(
     # 5. Optional nutrition constraints
     
     
+    # Qd is total physical use: human food + feed + seed + other uses,
+    # net of the bounded coproduct feed credit. Only the food remainder
+    # contributes to human nutrient intake. Keep an explicit variable so
+    # sample updates to nutrition RHS never erase nonfood constant offsets.
+    human_food_quantity = {}
+    human_food_balance_constr = {}
+    if method in {'nutrition', 'nutrition_band', 'nutrition_anchor'}:
+        for key in future_keys:
+            r, j, t = key
+            if j in nonfood_commodities:
+                continue
+            food = m.addVar(lb=0.0, name=f'HumanFood[{r},{j},{t}]')
+            if key in fixed_eat:
+                food.LB = food.UB = fixed_eat[key]*inv_qty_scale
+            other = float(nutrition_residual_demand_map.get(key, 0.0) or 0.0) * inv_qty_scale
+            expression = (Qd[key] - feed_demand_expr_by_key.get(key, 0.0)
+                          - seed_demand_expr_by_key.get(key, 0.0) - other
+                          + feed_credit_scaled_by_key.get(key, 0.0))
+            human_food_quantity[key] = food
+            human_food_balance_constr[key] = m.addConstr(
+                food == expression, name=f'human_food_balance[{r},{j},{t}]')
+
     nutri_constr: Dict[Tuple[str, int], gp.Constr] = {}
+    nutrition_row_scale: Dict[Tuple[str, int], float] = {}
     if method == 'nutrition' and nutrition_demand_map:
         logger.info("[LINEAR] demand_method=nutrition uses exact item demands; skip variable nutrition constraints so feed/residual demand is not counted as intake")
     elif nutrition_rhs and nutrient_per_unit_by_comm:
@@ -8798,24 +9377,78 @@ def build_linear_regional_model(
                     if (r, j, t) in Qd:
                         v = float(nutrient_per_unit_by_comm.get(j, 0.0) or 0.0)
                         if v > 0:
-                            expr += v * qty_scale * Qd[r, j, t]
+                            quantity = human_food_quantity.get((r, j, t), Qd[r, j, t])
+                            expr += v * qty_scale * quantity
                 
                 if expr.size() > 0:
-                    cn = m.addConstr(expr >= rhs_float, name=f"nutri[{r},{t}]")
+                    # Equivalent nutrient units: normalize the largest row coefficient.
+                    # Physical kcal/grams remain in the input and reporting ledgers.
+                    scale = max(1., max(abs(expr.getCoeff(i)) for i in range(expr.size())))
+                    cn = m.addConstr(expr / scale >= rhs_float / scale, name=f"nutri[{r},{t}]")
                     nutri_constr[(r, t)] = cn
+                    nutrition_row_scale[(r, t)] = scale
         
         # Display nutrition constraint RHS values for the first five samples.
         if nutri_constr:
-            logger.info(f"[LINEAR] 营养约束: {len(nutri_constr)} 个")
+            logger.info(f"[LINEAR] Nutrition constraints: {len(nutri_constr)}")
             sample_count = 0
             for (r, t), rhs_val in sorted(nutrition_rhs.items())[:5]:
                 if (r, t) in nutri_constr:
-                    logger.info(f"  - 样本: {r[:20]}, {t}年: RHS={rhs_val:.2e} kcal")
+                    logger.info(f"  - Sample: {r[:20]}, year {t}: RHS={rhs_val:.2e} kcal")
                     sample_count += 1
                     if sample_count >= 5:
                         break
     
     
+    first_order_food_floor = {}
+    if not response_options.nonlinear and response_options.first_order_food_response == 'nonnegative':
+        from nutrition_shortfall import attach_first_order_food_floor
+        first_order_food_floor = attach_first_order_food_floor(
+            m, food=human_food_quantity, balances=human_food_balance_constr,
+            demand=constr_demand, qd=Qd, quantity_scale=qty_scale)
+
+    nutrition_topup = {}
+    if response_options.nutrition_shortfall_mode == 'proportional_topup':
+        from nutrition_shortfall import attach_nutrition_topup
+        remaining_rhs = dict(nutrition_rhs or {})
+        covered = set()
+        for (r,j,t), target in fixed_eat.items():
+            if (r,j,t) in human_food_quantity and (r,t) in remaining_rhs:
+                remaining_rhs[r,t] -= target*(nutrient_per_unit_by_comm or {}).get(j,0.)
+                if remaining_rhs[r,t]<=0.:
+                    covered.add((r,t))
+        flexible_food = {key:v for key,v in human_food_quantity.items() if key not in fixed_eat
+                         and (key[0],key[2]) not in covered}
+        nutrition_topup = attach_nutrition_topup(m, food=flexible_food,
+            balances=human_food_balance_constr, demand=constr_demand, qd=Qd,
+            nutrient_rhs=remaining_rhs, nutrients=nutrient_per_unit_by_comm or {},
+            quantity_scale=qty_scale)
+
+    if processing_feed:
+        from processing_feed_supply import add_processing_supply
+        processing_drivers = {}
+        for row in processing_feed['supply'].routes.itertuples(index=False):
+            key = (row.country, row.parent_commodity, processing_feed['recipe'].target_year)
+            if key not in Qd or key not in ces_state.get('records', {}):
+                raise ValueError('Processing requires an explicit market/export source account: '+str(key))
+            processing_drivers[key] = (Qd[key] - feed_demand_expr_by_key.get(key, 0.)
+                - seed_demand_expr_by_key.get(key, 0.) + ces_state['records'][key]['exports'])
+        state = add_processing_supply(m, processing_feed['supply'], processing_drivers,
+            years=[processing_feed['recipe'].target_year], qty_scale=qty_scale)
+        processing_feed_state.update(state)
+        nonmarket_contract['processing_coproduct_availability'] = state['availability']
+    forage_land_expr, nonmarket_feed_expr, nonmarket_feed_constraints = nonmarket_expressions(
+        m, Qs, nonmarket_contract, qty_scale=qty_scale,land_scale=land_scale,base_year=hist_end_year)
+    # Same-quality grazing origin is a land-allocation choice: every kg
+    # replaced outside F/O adds pasture area at its unchanged future yield.
+    for key,area in nonmarket_contract.get('grazing_pasture_area_addition',{}).items():
+        grassland_expr_by_region_year[key]=grassland_expr_by_region_year.get(key,gp.LinExpr(0.))+area
+    if output_dir and nonmarket_contract.get('constant_resource_audit'):
+        pd.DataFrame(nonmarket_contract['constant_resource_audit']).to_csv(
+            Path(output_dir)/'constant_nonmarket_resource_audit.csv',index=False)
+    from feed_origin_land import constrain_retained_cover
+    feed_origin_land_constraints = {}
+
     # 6. Optional land constraints
     
     # Actual future land occupation must not exceed the base-period physical total.
@@ -8862,9 +9495,9 @@ def build_linear_regional_model(
         land_slack_penalty_val = None
     if land_slack_penalty_val is not None and land_slack_penalty_val <= 0:
         land_slack_penalty_val = None
-    limit_ag_restoration_to_release = bool(limit_reforestation_to_released_ag_land)
+    limit_ag_restoration_to_release = False  # eligibility + physical source budgets replace raw-demand caps
     prevent_conversion_cycles = bool(prevent_land_conversion_cycles)
-    reforest_cap_active = bool(reforestation_physical_cap_enabled)
+    reforest_cap_active = True  # source-specific cap, including explicitly disabled afforestation
     try:
         reforest_max_ratio = float(reforestation_max_forest_increase_ratio)
     except Exception:
@@ -8884,6 +9517,18 @@ def build_linear_regional_model(
             "conversion flows are driven by cropland_actual/grassland_actual demand coverage "
             "and forest targets, not by a separate demand-delta equality."
         )
+    forest_gain_years = set()
+    extra_target_area = land_options.get('forest_target_additional_ha', {})
+    if extra_target_area and land_options['afforestation_cap_basis'] != 'disabled':
+        targets, reference = defaultdict(float), defaultdict(float)
+        for (country, year), target in (forest_area_by_region_year or {}).items():
+            if country in regions and year > hist_end_year:
+                targets[year] += target
+                reference[year] += base_forest_area[country]
+        forest_gain_years = {year for year in targets if targets[year] > reference[year]
+            + land_options['atol_ha']/land_scale + land_options['rtol']*abs(reference[year])}
+    productive_base = baseline_land_use.set_index(['country','land_class']).demand_ha.to_dict()
+    forest_target_sources = {}
     for r in regions:
         base_crop = float(base_cropland_area.get(r, 0.0) or 0.0)
         base_grass = float(base_grassland_area.get(r, 0.0) or 0.0)
@@ -8896,7 +9541,9 @@ def build_linear_regional_model(
         )
         crop_nonforest_extra_cap = float(nonforest_cropland_extra_cap_by_region.get(r, 0.0) or 0.0)
         grass_nonforest_extra_cap = float(nonforest_grassland_extra_cap_by_region.get(r, 0.0) or 0.0)
-        nonforest_extra_cap = crop_nonforest_extra_cap + grass_nonforest_extra_cap
+        base_other = base_other_land_area.get(r,0.)
+        # Both agricultural directions share ONE residual stock, never two copies.
+        nonforest_extra_cap = base_other if other_buffer_enabled else crop_nonforest_extra_cap + grass_nonforest_extra_cap
         calibrated_actual_base_total_ha = base_crop + base_grass + base_forest
         base_total_ha = base_crop + base_grass + base_forest + nonforest_extra_cap
         base_crop_demand = float(base_cropland_delta_anchor.get(r, 0.0) or 0.0)
@@ -8955,12 +9602,16 @@ def build_linear_regional_model(
             else:
                 cropland_demand_eff = cropland_demand
                 grassland_demand_eff = grassland_demand
+            cropland_demand_eff = cropland_demand_eff + forage_land_expr.get((r,t), 0.0)
+            cropland_demand_eff += float(nonmarket_contract.get('other_primary_cropland_base_ha',{}).get(r,0.))/land_scale
             energy_crop_land_req = float(energy_crop_land_requirement_map.get((r, int(t)), 0.0) or 0.0)
             if energy_crop_land_req > 0.0:
                 # Dedicated energy crops are non-food biomass land demand. They
                 # are added after food-crop intensification so land-carbon-price
                 # yield responses do not silently shrink exogenous biomass area.
                 cropland_demand_eff = cropland_demand_eff + energy_crop_land_req
+            energy_crop_trade_area=(energy_crop_land_trade_state['cropland'].get((r,t),0.) if energy_crop_land_trade_state else 0.)
+            cropland_demand_eff += energy_crop_trade_area
             cropland_demand_effective_expr_by_region_year[(r, t)] = cropland_demand_eff
             grassland_demand_effective_expr_by_region_year[(r, t)] = grassland_demand_eff
             crop_release_base = max(
@@ -8990,6 +9641,7 @@ def build_linear_regional_model(
             if energy_crop_land_req > 0.0:
                 cropland_release_demand_eff = cropland_release_demand_eff + energy_crop_land_req
 
+            cropland_release_demand_eff += energy_crop_trade_area
             crop_exp_anchor = max(base_crop_demand, base_crop)
             grass_exp_anchor = max(base_grass_demand, base_grass)
             crop_delta = None
@@ -9035,18 +9687,39 @@ def build_linear_regional_model(
 
             grass_to_crop = grassland_to_cropland.get((r, t))
             grass_to_forest = grassland_to_forest.get((r, t))
-            grass_to_othernat = grassland_to_othernat.get((r, t))
+            grass_to_othernat = grassland_to_othernat.get((r, t), 0.0)
             crop_to_grass = cropland_to_grassland.get((r, t))
             crop_to_forest = cropland_to_forest.get((r, t))
-            crop_to_othernat = cropland_to_othernat.get((r, t))
+            crop_to_othernat = cropland_to_othernat.get((r, t), 0.0)
             forest_to_crop = forest_to_cropland.get((r, t))
             forest_to_grass = forest_to_grassland.get((r, t))
             other_to_crop = nonforest_to_cropland.get((r, t), 0.0)
             other_to_grass = nonforest_to_grassland.get((r, t), 0.0)
+            other_to_forest = nonforest_to_forest.get((r, t), 0.0)
             bg_forest_to_crop = float(background_forest_to_cropland.get((r, int(t)), 0.0) or 0.0)
             bg_forest_to_grass = float(background_forest_to_grassland.get((r, int(t)), 0.0) or 0.0)
             bg_crop_to_forest = float(background_cropland_to_forest.get((r, int(t)), 0.0) or 0.0)
             bg_grass_to_forest = float(background_grassland_to_forest.get((r, int(t)), 0.0) or 0.0)
+            plantation_from_existing = 0.
+            if energy_crop_land_trade_state:
+                source_uses = energy_crop_land_trade_state['source_uses']
+                for source, gross in [('C',crop_to_forest),('G',grass_to_forest),('O',other_to_forest)]:
+                    pieces = source_uses.get((r,source,t))
+                    if pieces:
+                        # The plantation is a subset of this gross forest gain. Its
+                        # complete hectares already enter the forest target via gross.
+                        m.addConstr(gp.quicksum(pieces)<=gross,
+                                    name=f'bioenergy_plantation_from_{source}[{r},{t}]')
+                existing_pieces = source_uses.get((r,'F',t))
+                if existing_pieces:
+                    plantation_from_existing = gp.quicksum(existing_pieces)
+            # Gross outflow uses reference parcels, not inflow to the same class.
+            m.addConstr(crop_to_grass+crop_to_forest+crop_to_othernat+bg_crop_to_forest <= base_crop, name=f'land_source_C[{r},{t}]')
+            m.addConstr(grass_to_crop+grass_to_forest+grass_to_othernat+bg_grass_to_forest <= base_grass, name=f'land_source_G[{r},{t}]')
+            m.addConstr(forest_to_crop+forest_to_grass+bg_forest_to_crop+bg_forest_to_grass+plantation_from_existing <= base_forest, name=f'land_source_F[{r},{t}]')
+
+            if other_buffer_enabled:
+                m.addConstr(other_to_crop+other_to_grass+other_to_forest <= base_other, name=f'land_source_O[{r},{t}]')
 
             luc_crop_demand = luc_cropland_expr_by_region_year.get((r, t), gp.LinExpr(0.0))
             luc_crop_base = float(base_luc_cropland_demand.get(r, 0.0) or 0.0)
@@ -9058,6 +9731,8 @@ def build_linear_regional_model(
                 - grass_exp_anchor
                 - other_to_crop
                 - other_to_grass
+                + crop_to_othernat
+                + grass_to_othernat
                 + bg_forest_to_crop
                 + bg_forest_to_grass
                 - bg_crop_to_forest
@@ -9130,6 +9805,7 @@ def build_linear_regional_model(
                 base_forest
                 + crop_to_forest
                 + grass_to_forest
+                + other_to_forest
                 + bg_crop_to_forest
                 + bg_grass_to_forest
                 - forest_to_crop
@@ -9138,12 +9814,31 @@ def build_linear_regional_model(
                 - bg_forest_to_grass
             )
 
+            other_land_actual = base_other + crop_to_othernat + grass_to_othernat - other_to_crop - other_to_grass - other_to_forest
+            if other_buffer_enabled:
+                m.addConstr(other_land_actual >= 0, name=f'other_land_actual_nonneg[{r},{t}]')
+                # At every endpoint O = national land - contemporaneous C - G - F.
+                national_land = land_options['national_land_area_ha'][r]/land_scale
+                m.addConstr(cropland_actual+grassland_actual+forest_actual <= national_land,
+                            name=f'national_land_cap[{r},{t}]')
+                other_land_actual_expr_by_region_year[r,t] = other_land_actual
+
+            # Feed from existing woody/other cover cannot survive clearing by
+            # counting newly planted forest as replacement source cover.
+            if nonmarket_contract.get('origin_cover_links'):
+                existing_forest_remaining = base_forest - forest_to_crop - forest_to_grass - bg_forest_to_crop - bg_forest_to_grass - plantation_from_existing
+                other_remaining = (float(nonmarket_contract.get('other_land_reference_ha',{}).get(r,0.))/land_scale
+                                   - other_to_crop - other_to_grass - other_to_forest)
+                feed_origin_land_constraints.update(constrain_retained_cover(
+                    m,nonmarket_contract,nonmarket_feed_expr,r,t,
+                    forest_remaining=existing_forest_remaining,other_remaining=other_remaining,land_scale=land_scale))
+
             if limit_ag_restoration_to_release or prevent_conversion_cycles or reforest_cap_active:
                 crop_inflow = grass_to_crop + forest_to_crop + other_to_crop
                 crop_outflow = crop_to_grass + crop_to_forest + crop_to_othernat
                 grass_inflow = crop_to_grass + forest_to_grass + other_to_grass
                 grass_outflow = grass_to_crop + grass_to_forest + grass_to_othernat
-                forest_inflow = crop_to_forest + grass_to_forest
+                forest_inflow_from_ag = crop_to_forest + grass_to_forest
                 forest_outflow = forest_to_crop + forest_to_grass
 
                 if limit_ag_restoration_to_release:
@@ -9169,7 +9864,7 @@ def build_linear_regional_model(
                     # gross forest in/out loops while gross-conversion penalties
                     # minimize remaining churn.
                     m.addConstr(
-                        forest_inflow <= crop_outflow + grass_outflow,
+                        forest_inflow_from_ag <= crop_outflow + grass_outflow,
                         name=f"forest_inflow_backed_by_ag_release[{r},{t}]",
                     )
                     m.addConstr(
@@ -9179,12 +9874,35 @@ def build_linear_regional_model(
                     land_conversion_guard_counts['continuous_cycle_guard_constraints'] += 2
 
                 if reforest_cap_active:
-                    reforest_cap_ha = max(0.0, base_forest * reforest_max_ratio)
-                    m.addConstr(
-                        forest_inflow <= reforest_cap_ha,
-                        name=f"reforestation_physical_cap[{r},{t}]",
-                    )
-                    land_conversion_guard_counts['reforestation_physical_cap_constraints'] += 1
+                    restoration_sources = [('C',crop_to_forest,bg_crop_to_forest,base_crop),
+                                           ('G',grass_to_forest,bg_grass_to_forest,base_grass)]
+                    if other_forest_enabled:
+                        restoration_sources.append(('O',other_to_forest,0.,base_other))
+                    for src,var,bg,stock in restoration_sources:
+                        cap_ha = source_cap(land_options,r,src,stock*land_scale)
+                        targeted = t in forest_gain_years and (r,t) in forest_area_by_region_year
+                        extra = extra_target_area.get((r,src),0.)/land_scale if targeted else 0.
+                        m.addConstr(var+bg <= cap_ha/land_scale+extra,name=f'afforestation_source_cap_{src}[{r},{t}]')
+                        if extra > 0. and src in ('C','G'):
+                            # Extra forest must be backed by both a decline in actual agricultural
+                            # use and a decline in this country's original land-class stock.
+                            # The ordinary mapped cap remains available to a growing country.
+                            prefix = 'crop' if src == 'C' else 'grass'
+                            used = cropland_demand_eff if src == 'C' else grassland_demand_eff
+                            end = cropland_actual if src == 'C' else grassland_actual
+                            anchor = productive_base[r,src]/land_scale
+                            supplement = m.addVar(lb=0.,ub=extra,name=f'{prefix}_to_forest_extra[{r},{t}]')
+                            growth = m.addVar(lb=0.,ub=base_total_ha,name=f'{prefix}_to_forest_growth_allowance[{r},{t}]')
+                            m.addConstr(var+bg <= cap_ha/land_scale+supplement,name=f'forest_target_tranche_{src}[{r},{t}]')
+                            m.addConstr(supplement+used <= anchor+growth,name=f'forest_target_use_release_{src}[{r},{t}]')
+                            m.addConstr(supplement+end <= stock+growth,name=f'forest_target_stock_release_{src}[{r},{t}]')
+                            m.addSOS(gp.GRB.SOS_TYPE1,[supplement,growth])
+                            forest_target_sources[r,t,src] = (supplement,growth,var,bg,cap_ha,extra*land_scale,
+                                                              anchor,used,stock,end)
+                        elif targeted:
+                            forest_target_sources[r,t,src] = (None,None,var,bg,cap_ha,extra*land_scale,
+                                                              None,None,stock,None)
+                    land_conversion_guard_counts['source_specific_afforestation_constraints'] += len(restoration_sources)
 
             m.addConstr(cropland_actual >= 0, name=f"cropland_actual_nonneg[{r},{t}]")
             m.addConstr(grassland_actual >= 0, name=f"grassland_actual_nonneg[{r},{t}]")
@@ -9224,13 +9942,17 @@ def build_linear_regional_model(
             land_expr += cropland_actual
             land_expr += grassland_actual
             land_expr += forest_actual
+            if other_buffer_enabled:
+                land_expr += other_land_actual
 
             if base_total_ha > 0 or land_expr.size() > 0:
-                m.addConstr(land_expr <= base_total_ha, name=f"forest_nonneg[{r},{t}]")
+                m.addConstr(land_expr == base_total_ha, name=f"land_total_conservation[{r},{t}]")
 
             if land_expr.size() > 0 or grassland_method == 'static':
                 if limit_ha is not None:
                     available_for_land = limit_ha
+                    if base_total_ha > available_for_land + (land_options['atol_ha']/land_scale + land_options['rtol']*max(base_total_ha,available_for_land)):
+                        raise ValueError(f'External land cap conflicts with the conserved baseline in {r}: {available_for_land*land_scale} < {base_total_ha*land_scale} ha')
                     if (
                         bool(future_last_only)
                         and (forest_nonneg_ratio > 1.0 or nonforest_extra_cap > 0.0)
@@ -9261,7 +9983,10 @@ def build_linear_regional_model(
                             node_data = idx.get((r, j, t))
                             if node_data is None:
                                 continue
-                            q0_val = float(node_data.get('Q0', 0.0) or 0.0)
+                            land_reference = idx.get((r, j, hist_end_year), node_data)
+                            q0_val = float(land_reference.get('Q0', 0.0) or 0.0)
+                            if q0_val <= 0.0:
+                                continue
                             yield_used = _cropland_yield0(
                                 node_data,
                                 region=r,
@@ -9318,17 +10043,17 @@ def build_linear_regional_model(
                         land_constr[(r, t)] = cl
                     else:
                         if len(land_constr_diagnostics) <= 20:
-                            print(f"     土地约束未创建: {r} {t}年, available={available_for_land:,.0f} ha <= 0")
+                            print(f"     Land constraint not created: {r} year {t}, available={available_for_land:,.0f} ha <= 0")
                             print(f"       (limit={limit_ha:,.0f}, forest={base_forest:,.0f})")
     
     # [DIAGNOSTIC] Report commodity yields used.
     if idx:
-        print(f"\n[Cropland产率诊断]")
+        print(f"\n[Cropland yield diagnostics]")
         sample_commodities = ['Wheat', 'Maize', 'Rice', 'Soybeans', 'Cattle', 'Pigs', 'Poultry']
         sample_regions_for_yield = ['China', 'U.S.', 'India', 'Brazil']
         sample_year_for_yield = 2020
         
-        print(f"  区域-商品产率示例（{sample_year_for_yield}年）：")
+        print(f"  Region-commodity yield sample (year {sample_year_for_yield}):")
         for r in sample_regions_for_yield:
             for j in sample_commodities:
                 node_data = idx.get((r, j, sample_year_for_yield))
@@ -9447,15 +10172,15 @@ def build_linear_regional_model(
         constraints_added = sum(1 for d in land_constr_diagnostics if d['constraint_added'])
         constraints_skipped = total_attempts - constraints_added
         
-        print(f"\n[土地约束创建汇总]")
-        print(f"  尝试创建: {total_attempts} 个 (区域, 年份) 组合")
-        print(f"  成功创建: {constraints_added} 个约束")
-        print(f"  跳过: {constraints_skipped} 个 (available_cropland <= 0)")
+        print(f"\n[Land constraint creation summary]")
+        print(f"  Attempted: {total_attempts} (region, year) pairs")
+        print(f"  Created: {constraints_added} constraints")
+        print(f"  Skipped: {constraints_skipped} (available_cropland <= 0)")
         
         # Print example constraints.
         sample_regions = ['China', 'U.S.', 'India', 'Brazil', 'EUR-Continental']
         sample_years = [2020, 2080]
-        print(f"\n[约束示例]")
+        print(f"\n[Constraint sample]")
         for diag in land_constr_diagnostics:
             if diag['region'] in sample_regions and diag['year'] in sample_years:
                 r, t = diag['region'], diag['year']
@@ -9475,6 +10200,9 @@ def build_linear_regional_model(
     luc_d_crop_neg: Dict[Tuple[str, int], gp.Var] = {}
     luc_d_grass_neg: Dict[Tuple[str, int], gp.Var] = {}
     luc_direct_emis_by_year: Dict[int, gp.LinExpr] = {}
+    discounted_land = (land_options.get('carbon_spec') or {}).get('metric') == 'discounted_annual'
+    gross_carbon_cost = gp.LinExpr(0.)
+    forest_management_cost = gp.LinExpr(0.)
 
     luc_mode = str(luc_opt_mode or 'none').strip().lower()
     shift_area_mode = str(luc_shift_area_mode or 'abs').strip().lower()
@@ -9484,7 +10212,7 @@ def build_linear_regional_model(
     direct_carbon_price = bool(luc_direct_carbon_price)
     use_gross_forest_luc_objective = bool(
         direct_carbon_price
-        and land_carbon_price_by_year
+        and (land_carbon_price_by_year or discounted_land)
         and (forest_to_cropland or forest_to_grassland)
     )
     need_luc_delta_pos = (
@@ -9530,7 +10258,7 @@ def build_linear_regional_model(
         for r in regions:
             for t in future_years:
                 prev_t = prev_year_map.get(t)
-                if prev_t is None or prev_t < hist_end_year:
+                if prev_t is None or prev_t <= hist_end_year:
                     crop_prev = base_cropland_area.get(r, 0.0)
                     grass_prev = base_grassland_area.get(r, 0.0)
                 else:
@@ -9668,137 +10396,67 @@ def build_linear_regional_model(
                         prev_pool_soil_pasture = pool_soil_pasture
 
         if use_gross_forest_luc_objective:
-            crop_ef_by_region, pasture_ef_by_region, ef_meta = _build_report_luc_gross_ef_by_region(
-                luc_params,
-                [str(r) for r in regions],
-                dict_v3_path,
-                luc_shift_area_mode=shift_area_mode,
-                logger=logger,
-            )
-            grass_to_crop_ef_by_region, grass_to_crop_meta = _build_report_luc_grass_to_crop_ef_by_region(
-                luc_params,
-                [str(r) for r in regions],
-                dict_v3_path,
-                logger=logger,
-            )
-            crop_to_othernat_ef_by_region, grass_to_othernat_ef_by_region, othernat_meta = (
-                _build_report_luc_to_othernat_ef_by_region(
-                    luc_params,
-                    [str(r) for r in regions],
-                    dict_v3_path,
-                    logger=logger,
-                )
-            )
-            crop_terms = 0
-            pasture_terms = 0
-            crop_to_forest_terms = 0
-            grass_to_forest_terms = 0
-            grass_to_crop_terms = 0
-            crop_to_othernat_terms = 0
-            grass_to_othernat_terms = 0
-            for (r, t), var in forest_to_cropland.items():
-                coef = float(crop_ef_by_region.get(str(r), 0.0) or 0.0)
-                if coef <= 0:
-                    continue
-                luc_direct_emis_by_year[t] = luc_direct_emis_by_year.get(t, gp.LinExpr(0.0)) + coef * land_scale * var
-                crop_terms += 1
-            for (r, t), var in forest_to_grassland.items():
-                coef = float(pasture_ef_by_region.get(str(r), 0.0) or 0.0)
-                if coef <= 0:
-                    continue
-                luc_direct_emis_by_year[t] = luc_direct_emis_by_year.get(t, gp.LinExpr(0.0)) + coef * land_scale * var
-                pasture_terms += 1
-            # Reforestation is the symmetric negative-emission counterpart of
-            # deforestation. A positive land carbon price therefore rewards
-            # abandoned cropland/grassland that is converted back to forest.
-            for (r, t), var in cropland_to_forest.items():
-                coef = float(crop_ef_by_region.get(str(r), 0.0) or 0.0)
-                if coef <= 0:
-                    continue
-                luc_direct_emis_by_year[t] = luc_direct_emis_by_year.get(t, gp.LinExpr(0.0)) - coef * land_scale * var
-                crop_to_forest_terms += 1
-            for (r, t), var in grassland_to_forest.items():
-                coef = float(pasture_ef_by_region.get(str(r), 0.0) or 0.0)
-                if coef <= 0:
-                    continue
-                luc_direct_emis_by_year[t] = luc_direct_emis_by_year.get(t, gp.LinExpr(0.0)) - coef * land_scale * var
-                grass_to_forest_terms += 1
-            for (r, t), var in grassland_to_cropland.items():
-                coef = float(grass_to_crop_ef_by_region.get(str(r), 0.0) or 0.0)
-                if abs(coef) <= 1e-12:
-                    continue
-                luc_direct_emis_by_year[t] = luc_direct_emis_by_year.get(t, gp.LinExpr(0.0)) + coef * land_scale * var
-                grass_to_crop_terms += 1
-            for (r, t), var in cropland_to_othernat.items():
-                coef = float(crop_to_othernat_ef_by_region.get(str(r), 0.0) or 0.0)
-                if abs(coef) <= 1e-12:
-                    continue
-                luc_direct_emis_by_year[t] = luc_direct_emis_by_year.get(t, gp.LinExpr(0.0)) + coef * land_scale * var
-                crop_to_othernat_terms += 1
-            for (r, t), var in grassland_to_othernat.items():
-                coef = float(grass_to_othernat_ef_by_region.get(str(r), 0.0) or 0.0)
-                if abs(coef) <= 1e-12:
-                    continue
-                luc_direct_emis_by_year[t] = luc_direct_emis_by_year.get(t, gp.LinExpr(0.0)) + coef * land_scale * var
-                grass_to_othernat_terms += 1
-
-            crop_vals = [float(v or 0.0) for v in crop_ef_by_region.values()]
-            pasture_vals = [float(v or 0.0) for v in pasture_ef_by_region.values()]
-            grass_to_crop_vals = [float(v or 0.0) for v in grass_to_crop_ef_by_region.values()]
-            crop_to_othernat_vals = [float(v or 0.0) for v in crop_to_othernat_ef_by_region.values()]
-            grass_to_othernat_vals = [float(v or 0.0) for v in grass_to_othernat_ef_by_region.values()]
-            if (
-                crop_terms or pasture_terms or crop_to_forest_terms or grass_to_forest_terms
-                or grass_to_crop_terms or crop_to_othernat_terms or grass_to_othernat_terms
-            ):
-                logger.info(
-                    "[LINEAR][LUC] report-aligned gross LUC objective active: "
-                    "forest_to_crop_terms=%d forest_to_grass_terms=%d "
-                    "crop_to_forest_terms=%d grass_to_forest_terms=%d grass_to_crop_terms=%d "
-                    "crop_to_othernat_terms=%d grass_to_othernat_terms=%d "
-                    "forest_ef_country_specific_regions=%d forest_ef_fallback_regions=%d "
-                    "grass_to_crop_country_specific_regions=%d grass_to_crop_fallback_regions=%d "
-                    "othernat_country_specific_regions=%d othernat_fallback_regions=%d "
-                    "shift_included=%s "
-                    "crop_ef_tCO2_ha[min/mean/max]=%.6g/%.6g/%.6g "
-                    "pasture_ef_tCO2_ha[min/mean/max]=%.6g/%.6g/%.6g "
-                    "grass_to_crop_ef_tCO2_ha[min/mean/max]=%.6g/%.6g/%.6g "
-                    "crop_to_othernat_ef_tCO2_ha[min/mean/max]=%.6g/%.6g/%.6g "
-                    "grass_to_othernat_ef_tCO2_ha[min/mean/max]=%.6g/%.6g/%.6g",
-                    crop_terms,
-                    pasture_terms,
-                    crop_to_forest_terms,
-                    grass_to_forest_terms,
-                    grass_to_crop_terms,
-                    crop_to_othernat_terms,
-                    grass_to_othernat_terms,
-                    int(ef_meta.get('country_specific_regions', 0) or 0),
-                    int(ef_meta.get('fallback_regions', 0) or 0),
-                    int(grass_to_crop_meta.get('country_specific_regions', 0) or 0),
-                    int(grass_to_crop_meta.get('fallback_regions', 0) or 0),
-                    int(othernat_meta.get('country_specific_regions', 0) or 0),
-                    int(othernat_meta.get('fallback_regions', 0) or 0),
-                    bool(ef_meta.get('include_shift', False)),
-                    min(crop_vals) if crop_vals else 0.0,
-                    (sum(crop_vals) / len(crop_vals)) if crop_vals else 0.0,
-                    max(crop_vals) if crop_vals else 0.0,
-                    min(pasture_vals) if pasture_vals else 0.0,
-                    (sum(pasture_vals) / len(pasture_vals)) if pasture_vals else 0.0,
-                    max(pasture_vals) if pasture_vals else 0.0,
-                    min(grass_to_crop_vals) if grass_to_crop_vals else 0.0,
-                    (sum(grass_to_crop_vals) / len(grass_to_crop_vals)) if grass_to_crop_vals else 0.0,
-                    max(grass_to_crop_vals) if grass_to_crop_vals else 0.0,
-                    min(crop_to_othernat_vals) if crop_to_othernat_vals else 0.0,
-                    (sum(crop_to_othernat_vals) / len(crop_to_othernat_vals)) if crop_to_othernat_vals else 0.0,
-                    max(crop_to_othernat_vals) if crop_to_othernat_vals else 0.0,
-                    min(grass_to_othernat_vals) if grass_to_othernat_vals else 0.0,
-                    (sum(grass_to_othernat_vals) / len(grass_to_othernat_vals)) if grass_to_othernat_vals else 0.0,
-                    max(grass_to_othernat_vals) if grass_to_othernat_vals else 0.0,
-                )
+            from luc_cost_coefficients import build_coefficients
+            spec=land_options.get('carbon_spec')
+            if spec is None:
+                if any(float(v)!=0 for v in (land_carbon_price_by_year or {}).values()):
+                    raise ValueError('Nonzero land carbon price requires synchronized cohort coefficients')
             else:
-                logger.warning(
-                    "[LINEAR][LUC] gross LUC objective requested but no positive EF terms were added."
-                )
+                luc_unit_coefficients=build_coefficients(spec, land_carbon_price_by_year)
+                if discounted_land:
+                    schedule = luc_unit_coefficients['schedule']
+                    forest_annual_cost = (spec['establishment_cost'] * schedule.annuity_factor.iloc[0]
+                                          + spec['recurring_cost'])
+                    from pasture_luc_accounts import gross_flows
+                    forest_directions = {name for name, (_, target) in
+                        gross_flows(other_buffer_enabled, other_forest_enabled).items() if target == 'F'}
+                directions={'forest_to_cropland':forest_to_cropland,'forest_to_grassland':forest_to_grassland,
+                            'cropland_to_forest':cropland_to_forest,'grassland_to_forest':grassland_to_forest,
+                            'grassland_to_cropland':grassland_to_cropland,'cropland_to_grassland':cropland_to_grassland}
+                if other_buffer_enabled:
+                    directions.update(nonforest_to_cropland=nonforest_to_cropland,nonforest_to_grassland=nonforest_to_grassland,
+                        cropland_to_othernat=cropland_to_othernat,grassland_to_othernat=grassland_to_othernat)
+                if other_forest_enabled:
+                    directions['nonforest_to_forest'] = nonforest_to_forest
+                for direction,variables in directions.items():
+                    for (r,t),var in variables.items():
+                        if discounted_land:
+                            gross_carbon_cost += luc_unit_coefficients['rent'][str(r),direction]*land_scale*var
+                            if direction in forest_directions:
+                                forest_management_cost += forest_annual_cost*land_scale*var
+                        coef=luc_unit_coefficients['total'][str(r),direction]
+                        luc_direct_emis_by_year[t]=luc_direct_emis_by_year.get(t,gp.LinExpr(0.))+coef*land_scale*var
+
+                if (discounted_land and energy_crop_land_trade_state
+                        and energy_crop_land_trade_state['contract'].get('annual_cost_usd2017_ha')):
+                    # New energy plantations have their own capital/labour proxy.
+                    # The standard forest establishment and management proxy covers other new forest.
+                    for (country,crop,source,year),area in energy_crop_land_trade_state['forest_sources'].items():
+                        if source!='F' and (country,crop,year) in energy_crop_land_trade_state['contract']['annual_cost_usd2017_ha']:
+                            forest_management_cost -= forest_annual_cost*land_scale*area
+
+                if energy_crop_land_trade_state and any((land_carbon_price_by_year or {}).values()):
+                    from energy_plantations import rotation_adjustments, rotation_rental
+                    forest_vars = energy_crop_land_trade_state['forest_sources']
+                    sites = energy_crop_land_trade_state['contract']['forest_sites']
+                    by_source = defaultdict(dict)
+                    for (country,feedstock,source,year),var in forest_vars.items():
+                        by_source[country,feedstock,source][year]=var
+                    for (country,_,source),by_year in by_source.items():
+                        years = sorted(by_year)
+                        basis = pd.DataFrame({'country':country,'source_class':source,'year':years,
+                                              'area_ha':0.,'production_tdm':0.})
+                        for i,var in enumerate(by_year[y] for y in years):
+                            basis.loc[i,['area_ha','production_tdm']] = [1.,sites[country][source][1]]
+                            if discounted_land:
+                                rent = rotation_rental(basis, spec, schedule).iloc[0]
+                                gross_carbon_cost += rent*land_scale*var
+                            correction = rotation_adjustments(basis,spec).set_index('year')
+                            for year in years[i:]:
+                                if (land_carbon_price_by_year or {}).get(year,0.):
+                                    coef=correction.at[year,'luc_adjustment_ktco2']*1000
+                                    luc_direct_emis_by_year[year]+=coef*land_scale*var
+                            basis.loc[i,['area_ha','production_tdm']] = 0.
 
         elif direct_carbon_price and land_carbon_price_by_year and luc_d_crop_pos and luc_d_grass_pos:
             cfg = _extract_luc_params(luc_params)
@@ -9909,7 +10567,7 @@ def build_linear_regional_model(
                     n_hist_constrs += 1
         
         if n_hist_constrs > 0:
-            logger.info(f"[LINEAR] 历史最大产量约束: {n_hist_constrs} 个 (growth_rate={anchor_growth_rate:.2%})")
+            logger.info(f"[LINEAR] Historical max production constraints: {n_hist_constrs} (growth_rate={anchor_growth_rate:.2%})")
             if relax_small_prod and (exempt_threshold is not None or floor_threshold is not None):
                 rule_bits = []
                 if exempt_threshold is not None:
@@ -9954,7 +10612,7 @@ def build_linear_regional_model(
                     break
                 if hist_max > 0:
                     max_allowed = hist_max * ((1.0 + anchor_growth_rate) ** years_ahead)
-                    logger.info(f"  - 样本: {r[:20]}, {j[:30]}: 历史最大={hist_max:.0f}, {future_year_sample}年上限={max_allowed:.0f} (×{max_allowed/hist_max:.1f})")
+                    logger.info(f"  - Sample: {r[:20]}, {j[:30]}: hist_max={hist_max:.0f}, year {future_year_sample} cap={max_allowed:.0f} (x{max_allowed/hist_max:.1f})")
                     sample_count += 1
         if missing_hist_max_pairs:
             logger.warning(
@@ -10017,6 +10675,7 @@ def build_linear_regional_model(
         single_stage_obj += SUPPLY_CURTAIL_PENALTY * supply_curtail_stage_obj
 
     cost_stage_obj = gp.LinExpr(0.0)
+    land_cost_obj = gp.LinExpr(0.0)
 
     if nutrition_trade_penalty > 0 and nutrition_trade_stage_obj.size() > 0:
         cost_stage_obj += nutrition_trade_penalty * nutrition_trade_stage_obj
@@ -10068,7 +10727,7 @@ def build_linear_regional_model(
     )
     grass_conv_penalty = float(grassland_conversion_penalty or 0.0)
     if grass_conv_penalty > 0 and grassland_to_cropland:
-        cost_stage_obj += grass_conv_penalty * land_scale * gp.quicksum(grassland_to_cropland.values())
+        land_cost_obj += grass_conv_penalty * land_scale * gp.quicksum(grassland_to_cropland.values())
     logger.info(
         "[LINEAR] grassland_to_cropland cost mode=%s per_ha_penalty=%.6g "
         "direct_luc_carbon_price=%s",
@@ -10078,7 +10737,7 @@ def build_linear_regional_model(
     )
     crop_to_grass_penalty = float(cropland_to_grassland_penalty or 0.0)
     if crop_to_grass_penalty > 0 and cropland_to_grassland:
-        cost_stage_obj += crop_to_grass_penalty * land_scale * gp.quicksum(cropland_to_grassland.values())
+        land_cost_obj += crop_to_grass_penalty * land_scale * gp.quicksum(cropland_to_grassland.values())
 
     # These variables are introduced with lower-bound definitions for the
     # positive/negative land-demand pieces. A numerically meaningful per-ha
@@ -10087,12 +10746,22 @@ def build_linear_regional_model(
     # gross LUC. Keep this far below shortage/land-slack penalties.
     land_demand_delta_tiebreak_penalty = 100.0
     land_conversion_tiebreak_penalty = 100.0
+    # In fixed-market mode these are land allocation tie-breaks, not economic
+    # incentives to alter prices or output. Retain the explicit legacy order.
+    defer_land_tiebreak = (land_options['land_cost_coupling'] == 'sequential'
+        or (other_buffer_enabled
+            and land_options['other_natural_land_buffer_priority'] == 'fixed_market'))
+    land_tiebreak_variables = []
     land_demand_delta_terms = []
     for delta_map in (land_demand_expansion_need, land_demand_contraction_need):
         if delta_map:
             land_demand_delta_terms.append(gp.quicksum(delta_map.values()))
     if land_demand_delta_terms:
-        cost_stage_obj += land_demand_delta_tiebreak_penalty * land_scale * gp.quicksum(land_demand_delta_terms)
+        if defer_land_tiebreak:
+            land_tiebreak_variables.extend(v for group in (
+                land_demand_expansion_need, land_demand_contraction_need) for v in group.values())
+        else:
+            cost_stage_obj += land_demand_delta_tiebreak_penalty * land_scale * gp.quicksum(land_demand_delta_terms)
         logger.info(
             "[LINEAR] land demand delta tiebreak penalty active: penalty_per_ha=%.6g maps=%d",
             land_demand_delta_tiebreak_penalty,
@@ -10111,11 +10780,17 @@ def build_linear_regional_model(
         forest_to_grassland,
         nonforest_to_cropland,
         nonforest_to_grassland,
+        nonforest_to_forest,
     ):
         if conv_map:
             gross_land_conversion_terms.append(gp.quicksum(conv_map.values()))
+            if defer_land_tiebreak:
+                land_tiebreak_variables.extend(conv_map.values())
     if gross_land_conversion_terms:
-        cost_stage_obj += land_conversion_tiebreak_penalty * land_scale * gp.quicksum(gross_land_conversion_terms)
+        if not defer_land_tiebreak:
+            cost_stage_obj += land_conversion_tiebreak_penalty * land_scale * gp.quicksum(gross_land_conversion_terms)
+        logger.info('[LINEAR] land tiebreak stage=%s',
+                    'fixed_market_land' if defer_land_tiebreak else 'primary_cost')
         logger.info(
             "[LINEAR] land conversion tiebreak penalty active: penalty_per_ha=%.6g maps=%d",
             land_conversion_tiebreak_penalty,
@@ -10176,7 +10851,7 @@ def build_linear_regional_model(
         if forest_to_grassland and land_priority_weight_forest_to_grass > 0.0:
             priority_terms.append(land_priority_weight_forest_to_grass * gp.quicksum(forest_to_grassland.values()))
         if priority_terms:
-            cost_stage_obj += land_priority_penalty * land_scale * gp.quicksum(priority_terms)
+            land_cost_obj += land_priority_penalty * land_scale * gp.quicksum(priority_terms)
             logger.info(
                 "[LINEAR] land conversion allocation priority active: "
                 "mode=%s penalty_per_ha=%.6g weights(grass_to_crop=%.6g,forest_to_crop=%.6g,forest_to_grass=%.6g) "
@@ -10213,8 +10888,9 @@ def build_linear_regional_model(
             node_data = idx.get((r, j, t)) if idx else None
             if node_data is None:
                 continue
+            land_reference = idx.get((r, j, hist_end_year), node_data)
             try:
-                q0_for_land = float(node_data.get('Q0', 0.0) or 0.0)
+                q0_for_land = float(land_reference.get('Q0', 0.0) or 0.0)
             except Exception:
                 q0_for_land = 0.0
             try:
@@ -10319,6 +10995,8 @@ def build_linear_regional_model(
         tax_unit_adder=tax_unit_adder,
     )
     cost_stage_obj += production_cost_obj
+    if energy_crop_land_trade_state and response_options.economic_price_feedback!='resource_trade_network':
+        cost_stage_obj += energy_crop_land_trade_state['cultivation_cost']
     if disable_production_cost_term:
         logger.info(
             "[LINEAR] production-cost term disabled by configuration "
@@ -10336,8 +11014,10 @@ def build_linear_regional_model(
     # Add abatement costs.
     cost_stage_obj += total_abatement_cost
 
-    # Add land carbon pricing: cp * E_land, encouraging lower LULUCF emissions.
-    if land_carbon_price_by_year:
+    if discounted_land:
+        land_cost_obj += gross_carbon_cost + forest_management_cost
+    # Explicit legacy endpoint product charge.
+    if land_carbon_price_by_year and not discounted_land:
         for key in Qs.keys():
             r, j, t = key
             if t <= hist_end_year:
@@ -10347,23 +11027,23 @@ def build_linear_regional_model(
                 e0_map = e0_by_region.get(key, {})
                 e_land = sum(float(v) for p, v in e0_map.items() if _is_lulucf_process(p))
                 if e_land > 0:
-                    cost_stage_obj += cp * e_land * qty_scale * Qs[key]
+                    land_cost_obj += cp * e_land * qty_scale * emission_quantity[key]
 
     # LUC emissions (explicit mode)
     if luc_emis_expr_by_year and land_carbon_price_by_year:
         for t, emis_expr in luc_emis_expr_by_year.items():
             cp = float(land_carbon_price_by_year.get(t, 0.0) or 0.0)
             if cp != 0:
-                cost_stage_obj += cp * emis_expr
+                land_cost_obj += cp * emis_expr
 
     # LUC emissions (area-based, only when the explicit linear LUC pool
     # objective is absent; otherwise optimize_luc would double count the same
     # land conversion signal.
-    if luc_direct_emis_by_year and land_carbon_price_by_year and not luc_emis_expr_by_year:
+    if not discounted_land and luc_direct_emis_by_year and land_carbon_price_by_year and not luc_emis_expr_by_year:
         for t, emis_expr in luc_direct_emis_by_year.items():
             cp = float(land_carbon_price_by_year.get(t, 0.0) or 0.0)
             if cp != 0:
-                cost_stage_obj += cp * emis_expr
+                land_cost_obj += cp * emis_expr
     elif luc_direct_emis_by_year and luc_emis_expr_by_year:
         logger.info("[LINEAR][LUC] skip area-based direct LUC objective because explicit linear LUC objective is active")
 
@@ -10378,9 +11058,18 @@ def build_linear_regional_model(
             crop_pen = float((pen or {}).get('crop', 0.0) or 0.0)
             grass_pen = float((pen or {}).get('pasture', 0.0) or 0.0)
             if crop_pen > 0 and (r, t) in luc_d_crop_pos:
-                cost_stage_obj += cp * crop_pen * land_scale * luc_d_crop_pos[(r, t)]
+                land_cost_obj += cp * crop_pen * land_scale * luc_d_crop_pos[(r, t)]
             if grass_pen > 0 and (r, t) in luc_d_grass_pos:
-                cost_stage_obj += cp * grass_pen * land_scale * luc_d_grass_pos[(r, t)]
+                land_cost_obj += cp * grass_pen * land_scale * luc_d_grass_pos[(r, t)]
+
+    # With endogenous resource prices the conditional land allocation already
+    # minimizes these monetary costs through its primal/dual KKT equations.
+    # Market clearing is a feasibility problem; counting a signed carbon transfer
+    # again as a global market objective would rank different equilibria by it.
+    conditional_land_market = (discounted_land and land_options['land_cost_coupling'] == 'joint'
+                               and response_options.economic_price_feedback == 'resource_trade_network')
+    if land_options['land_cost_coupling'] == 'joint' and not conditional_land_market:
+        cost_stage_obj += land_cost_obj
 
     if ces_state.get('linearization_slacks'):
         ces_restoration = gp.quicksum(ces_state['linearization_slacks'])
@@ -10388,16 +11077,185 @@ def build_linear_regional_model(
         single_stage_obj += 1e14 * qty_scale * ces_restoration
     single_stage_obj += cost_stage_obj
 
+    # Legacy CES restoration reopens these bounds during its seed search.
+    fixed_objective_terms = _fold_fixed_objective_terms(m, {
+        'slack': slack_stage_obj, 'cost': cost_stage_obj, 'land_cost': land_cost_obj, 'single': single_stage_obj},
+        mutable_bound_variables=ces_state.get('linearization_slacks', ()))
     m.setObjective(single_stage_obj, gp.GRB.MINIMIZE)
+    m.update()
+    # An unobserved positive/negative split has an arbitrary common offset.
+    # Remove only pairs whose sole row is d = positive - negative and which
+    # have no coefficient in either optimization stage. Every real d has the
+    # canonical nonnegative lift (max(d,0), max(-d,0)); physical decisions and
+    # all reported net changes therefore keep exactly the same feasible set.
+    unused_luc_splits = []
+    phase_terms = {}
+    for expression in (slack_stage_obj, cost_stage_obj, land_cost_obj):
+        for k in range(expression.size()):
+            if expression.getCoeff(k) != 0.:
+                phase_terms[expression.getVar(k).index] = True
+    for label, positives, negatives in (
+            ('crop', luc_d_crop_pos, luc_d_crop_neg),
+            ('grass', luc_d_grass_pos, luc_d_grass_neg)):
+        for key, positive in list(positives.items()):
+            negative = negatives[key]
+            if positive.index in phase_terms or negative.index in phase_terms:
+                continue
+            pcol, ncol = m.getCol(positive), m.getCol(negative)
+            if pcol.size() != 1 or ncol.size() != 1:
+                continue
+            row = pcol.getConstr(0)
+            if row.index != ncol.getConstr(0).index:
+                continue
+            if row.ConstrName != f"luc_d_{label}_split[{key[0]},{key[1]}]":
+                continue
+            assert row.Sense == '=' and row.RHS == 0.
+            assert pcol.getCoeff(0) == -1. and ncol.getCoeff(0) == 1.
+            assert positive.LB == negative.LB == 0.
+            assert positive.UB >= gp.GRB.INFINITY and negative.UB >= gp.GRB.INFINITY
+            unused_luc_splits.append(dict(row=row.ConstrName,
+                positive=positive.VarName, negative=negative.VarName,
+                projected_physical_domain_unchanged=True))
+            m.remove(row)
+            m.remove([positive, negative])
+            del positives[key], negatives[key]
+    if unused_luc_splits:
+        m.update()
+        logger.info('[LINEAR] removed %d unobserved land-change split pairs', len(unused_luc_splits))
     
     
+    if price_feedback:
+        from market_resource_prices import attach_market_resource_prices, resource_quote_units
+        resource_reference = price_ref_by_comm or _compute_price_ref_by_comm(idx, commodities, regions, hist_end_year)
+        currency_per_quote = None
+        if response_options.resource_cost_price_basis == 'usd2017':
+            market_reference = resource_reference
+            resource_reference = land_options['resource_cost_price_reference_usd2017']
+            currency_per_quote = resource_quote_units(market_reference, resource_reference,
+                land_options['resource_cost_price_reference_p0'], use_relative_price)
+            if output_dir:
+                pd.DataFrame([dict(commodity=j, year=hist_end_year, native_p0=p0,
+                    usd2017_per_product_unit=resource_reference[j], relative_quotes=use_relative_price,
+                    usd2017_per_quote_unit=currency_per_quote[j])
+                    for j,p0 in market_reference.items()]).to_csv(
+                        Path(output_dir)/'Diagnostics'/'resource_quote_units.csv',index=False)
+        if response_options.nonlinear:
+            active_producer_prices = {term['variable'].VarName for term in response_equations.logs.values()
+                                      if term['variable'].VarName.startswith('Ps[')}
+        else:
+            # Read the applied FO rows, including cross-price terms. Unused
+            # producer quotes must not impose a spurious positive rent bound.
+            m.update()
+            active_producer_prices = set()
+            for row in constr_supply.values():
+                expression = m.getRow(row)
+                active_producer_prices.update(expression.getVar(i).VarName for i in range(expression.size())
+                    if expression.getVar(i).VarName.startswith('Ps['))
+        if response_options.economic_price_feedback in {'crop_residue', 'feed_resources'}:
+            from market_resource_prices import attach_crop_residue_prices
+            attach_crop_residue_prices(m, price_feedback, quantities=Qs, ces=ces_state,
+                reference_quantities=Q0_cache, quantity_scale=qty_scale,
+                price_reference=resource_reference, relative_price=use_relative_price, currency_per_quote=currency_per_quote,
+                active_producer_prices=active_producer_prices,
+                feed_resource_row_units_tdm=nonmarket_contract['solver_resource_row_units_tdm'],
+                output_dir=output_dir)
+        else:
+            monetary_land_cost = gp.LinExpr(0.)
+            if luc_emis_expr_by_year and any(float(v)>0. for v in (land_carbon_price_by_year or {}).values()):
+                raise ValueError('Resource price feedback requires direct linear gross-land carbon costs, not legacy cohort auxiliaries')
+            # Physical scarcity remains in the market under either coupling.
+            # Sequential land costs select sources only after market activity
+            # is fixed; they must not enter its producer-price KKT system.
+            if land_options['land_cost_coupling'] == 'joint':
+                if discounted_land:
+                    monetary_land_cost += gross_carbon_cost + forest_management_cost
+                else:
+                    for year, expression in luc_direct_emis_by_year.items():
+                        monetary_land_cost += float((land_carbon_price_by_year or {}).get(year,0.))*expression
+                if grass_conv_penalty>0.:
+                    monetary_land_cost += grass_conv_penalty*land_scale*gp.quicksum(grassland_to_cropland.values())
+                if crop_to_grass_penalty>0.:
+                    monetary_land_cost += crop_to_grass_penalty*land_scale*gp.quicksum(cropland_to_grassland.values())
+            if energy_crop_land_trade_state:
+                monetary_land_cost += energy_crop_land_trade_state['cultivation_cost']
+            allocation_operating_costs = {}
+            for k in range(monetary_land_cost.size()):
+                name=monetary_land_cost.getVar(k).VarName
+                allocation_operating_costs[name]=allocation_operating_costs.get(name,0.)+monetary_land_cost.getCoeff(k)
+            allocation_operating_costs={name:value for name,value in allocation_operating_costs.items() if value!=0.}
+            attach_market_resource_prices(m, price_feedback, quantities=Qs, net_import=net_import,
+                exclusive_pairs=[(supplement,growth) for supplement,growth,*_ in forest_target_sources.values()
+                                 if supplement is not None],
+                ces=ces_state, reference_quantities=Q0_cache, quantity_scale=qty_scale,land_scale=land_scale,
+                price_reference=resource_reference,relative_price=use_relative_price,output_dir=output_dir,
+                currency_per_quote=currency_per_quote,
+                active_producer_prices=active_producer_prices,allocation_operating_costs=allocation_operating_costs,
+                feed_resource_row_units_tdm=nonmarket_contract['solver_resource_row_units_tdm'])
+            if response_options.market_feed_price_feedback == 'physical_price_change':
+                from market_feed_prices import attach_market_feed_prices
+                attach_market_feed_prices(m, price_feedback, ces=ces_state,
+                    feed_coefficients=feed_coeff_map, price_reference=resource_reference, currency_per_quote=currency_per_quote,
+                    relative_price=use_relative_price, response_records=response_equations.records,
+                    output_dir=output_dir)
+
+    primary_surplus = {}
+    if response_options.primary_product_surplus == 'feed_joint_output':
+        from joint_product_surplus import attach_primary_surplus
+        primary_surplus = attach_primary_surplus(m, quantities=Qs, ces=ces_state, feedback=price_feedback,
+            response_equations=response_equations, regional_balances=regional_balance_constr,
+            quantity_scale=qty_scale, output_dir=output_dir)
+
+    # Cross-price identification is not scarcity-price feedback. Import-only
+    # fixed-zero products must not contribute an independent free quote to
+    # other supply equations when the optional resource network is disabled.
+    if ces_state.get('source_pools') and not price_feedback:
+        from trade_source_model import attach_import_only_supply_prices
+        if response_options.nonlinear:
+            active_supply_prices = {term['variable'].VarName
+                for rec in response_equations.records if rec['kind']=='supply'
+                for term in [rec['own_term'], *rec['cross_terms'].values()] if term is not None}
+        else:
+            m.update()
+            active_supply_prices = set()
+            for row in constr_supply.values():
+                expression = m.getRow(row)
+                active_supply_prices.update(expression.getVar(i).VarName
+                    for i in range(expression.size()))
+        attach_import_only_supply_prices(m, ces_state,
+            fixed_zero_supply=fixed_zero_supply, active_price_names=active_supply_prices,
+            output_dir=output_dir)
+
     # Cache
-    
-    
+
+    historical_results = {}
+    if historical_as_constants:
+        for name, mapping in [("Qs",Qs),("Qd",Qd),("Pc",Pc),("Pw",Pw),
+                              ("Eij",Eij),("Cij",Cij),("excess",excess),("shortage",shortage)]:
+            historical_results[name] = {key: float(value) for key,value in mapping.items()
+                                        if not isinstance(value,gp.Var)}
+            for key in historical_results[name]:
+                del mapping[key]
     m._nzf_cache = {
+        "historical_as_constants": historical_as_constants,
+        "historical_results": historical_results,
         # Variables
         'Pc': Pc, 'Pw': Pw, 'Qs': Qs, 'Qd': Qd,
         'armington_ces': ces_state,
+        'price_feedback': price_feedback,
+        'response_options': response_options,
+        'unused_luc_split_elimination': unused_luc_splits,
+        'resolved_model_options': response_options.as_dict(),
+        'response_equations': response_equations,
+        'response_food_reference': response_food_reference,
+        'eat_target_status': {k:s for k,s in eat_observations.items() if s!='outside_scope'},
+        'fixed_eat': fixed_eat,
+        'primary_product_surplus': primary_surplus,
+        'response_food_income': response_food_income,
+        'response_food_base_prices': response_food_base_prices,
+        'trade_diet_headroom_audit': trade_diet_headroom_audit,
+        'response_ruminant_commodities': tuple(ruminant_commodities or ()),
+        'response_nutrition_indicator': nutrition_indicator,
+        'output_dir': output_dir,
         'supply_curtailment': supply_curtailment,
         'net_import': net_import,
         'nutrition_import_pos': nutrition_import_pos,
@@ -10409,8 +11267,17 @@ def build_linear_regional_model(
         # Constraint references
         'constr_supply': constr_supply,
         'constr_demand': constr_demand,
+        'demand_update_candidates': demand_update_candidates,
+        'sample_update_eligibility': {'trade_cap_enabled': bool(trade_cap_enabled),
+            'demand_coefficient_threshold': 1e-6 * inv_qty_scale},
         'constr_Edef': constr_Edef,
+        'fixed_zero_supply': frozenset(fixed_zero_supply),
         'nutri_constr': nutri_constr,
+        'nutrition_row_scale': nutrition_row_scale,
+        'human_food_quantity': human_food_quantity,
+        'nutrition_topup': nutrition_topup,
+        'first_order_food_floor': first_order_food_floor,
+        'human_food_balance_constr': human_food_balance_constr,
         'land_constr': land_constr,
         'land_slack': land_slack,
         'forest_global_target_constr': forest_global_target_constr,
@@ -10467,16 +11334,41 @@ def build_linear_regional_model(
         'regions': regions, 'commodities': commodities, 'years': years,
         'idx': idx,
         'e0_by_region': e0_by_region,
+        'nutrition_rhs': dict(nutrition_rhs or {}),
         'nutrient_per_unit_by_comm': nutrient_per_unit_by_comm,  # Used to calculate energy shortage
         'nutrition_demand_map': nutrition_demand_map,
         'nutrition_residual_demand_map': nutrition_residual_demand_map,
         'bioenergy_crop_demand_map': bioenergy_crop_demand_map,
+        'bioenergy_first_processing': first_processing,
         'energy_crop_land_requirement_map': energy_crop_land_requirement_map,
+        'energy_crop_land_trade_state': energy_crop_land_trade_state,
         'nonfood_commodities': sorted(nonfood_commodities),
         'cross_terms_top_n': cross_terms_top_n,
         'cross_terms_scale': cross_terms_scale,
         'feed_link_mode': feed_link_mode,
         'feed_link_livestock': sorted(feed_livestock_set),
+        'land_accounting_version': LAND_ACCOUNT_VERSION,
+        'forest_target_sources': forest_target_sources,
+        'land_accounting_options': land_options,
+        'cotton_joint': cotton_joint,
+        'other_natural_land_buffer_enabled': other_buffer_enabled,
+        'afforestation_other_natural_enabled': other_forest_enabled,
+        'base_other_land_area': base_other_land_area,
+        'other_land_buffer_objective': (gp.quicksum(v for group in
+            (nonforest_to_cropland,nonforest_to_grassland,nonforest_to_forest,cropland_to_othernat,grassland_to_othernat)
+            for v in group.values()) if other_buffer_enabled else None),
+        'nonmarket_feed_expressions': nonmarket_feed_expr,
+        'grazing_origin_state': nonmarket_contract.get('grazing_origin_state',{}),
+        'joint_residue_state': nonmarket_contract.get('joint_residue_state',{}),
+        'sci_activity_state': nonmarket_contract.get('sci_activity_state',{}),
+        'feed_resource_row_units_tdm': nonmarket_contract['solver_resource_row_units_tdm'],
+        'processing_feed_state': processing_feed_state,
+        'feed_origin_land_constraints': feed_origin_land_constraints,
+        'forage_land_expressions': forage_land_expr,
+        'luc_unit_coefficients': luc_unit_coefficients,
+        'forest_management_cost': forest_management_cost,
+        'land_carbon_price_knots': dict(land_carbon_price_by_year or {}),
+        'luc_gross_cost_expression': gross_carbon_cost if discounted_land else gp.quicksum(float((land_carbon_price_by_year or {}).get(t,0.))*expr for t,expr in luc_direct_emis_by_year.items()) if not luc_emis_expr_by_year else gp.LinExpr(0.),
         'feed_product_coefficients': dict(feed_coeff_map),
         'feed_demand_expr_by_key': feed_demand_expr_by_key,
         'seed_demand_expr_by_key': seed_demand_expr_by_key,
@@ -10484,6 +11376,7 @@ def build_linear_regional_model(
         'feed_credit_scaled_by_key': feed_credit_scaled_by_key,
         'objective_feasibility': slack_stage_obj,
         'objective_cost': cost_stage_obj,
+        'objective_land_cost': land_cost_obj,
         'objective_single_stage': single_stage_obj,
         'nutrition_supply_driven': bool(nutrition_supply_driven),
         'nutrition_trade_penalty': float(nutrition_trade_penalty or 0.0),
@@ -10491,6 +11384,7 @@ def build_linear_regional_model(
         'nutrition_export_headroom_weight_by_key': dict(nutrition_export_headroom_weight_by_key),
         'disable_production_cost_term': disable_production_cost_term,
         'production_cost_weight': float(PRODUCTION_COST_WEIGHT or 0.0),
+        'fixed_objective_terms': fixed_objective_terms,
         'slack_penalty': float(slack_penalty if slack_penalty is not None else 1e6),
         'supply_curtailment_enabled': bool(supply_curtailment_enabled),
         'supply_curtailment_penalty': float(curtail_penalty_val),
@@ -10534,11 +11428,14 @@ def build_linear_regional_model(
         'land_conversion_allocation_mode': land_alloc_mode,
         'grassland_to_cropland_cost_mode': grass_to_crop_cost_mode,
         'land_conversion_priority_ranking_active': bool(land_priority_ranking_active),
+        'land_tiebreak_variables': land_tiebreak_variables,
         # Resolve equal-cost source choices after the primary solve, with fixed
         # production/demand. No artificial monetary weight is added in this mode.
         'land_source_selection_enabled': (
-            land_alloc_mode == 'priority_nonforest_pasture_forest'
-            and grass_to_crop_cost_mode == 'per_ha_cost'
+            (land_alloc_mode == 'priority_nonforest_pasture_forest'
+             and grass_to_crop_cost_mode == 'per_ha_cost')
+            or (other_buffer_enabled and land_options['other_natural_land_buffer_priority'] == 'fixed_market')
+            or land_options['land_cost_coupling'] == 'sequential'
         ),
         'grassland_conversion_penalty': float(grass_conv_penalty or 0.0),
         'land_conversion_priority_penalty_per_ha': float(land_priority_penalty or 0.0),
@@ -10564,9 +11461,11 @@ def build_linear_regional_model(
         'background_grassland_to_forest': dict(background_grassland_to_forest),
         'nonforest_to_cropland': nonforest_to_cropland,
         'nonforest_to_grassland': nonforest_to_grassland,
+        'nonforest_to_forest': nonforest_to_forest,
         'cropland_actual_expr_by_region_year': cropland_actual_expr_by_region_year,
         'grassland_actual_expr_by_region_year': grassland_actual_expr_by_region_year,
         'forest_actual_expr_by_region_year': forest_actual_expr_by_region_year,
+        'other_land_actual_expr_by_region_year': other_land_actual_expr_by_region_year,
         'cropland_demand_effective_expr_by_region_year': cropland_demand_effective_expr_by_region_year,
         'grassland_demand_effective_expr_by_region_year': grassland_demand_effective_expr_by_region_year,
         'cropland_luc_expr_by_region_year': cropland_luc_expr_by_region_year,
@@ -10592,10 +11491,13 @@ def build_linear_regional_model(
         'tax_unit_adder': dict(tax_unit_adder or {}),
     }
     
+    if output_dir and m._nzf_cache['eat_target_status']:
+        from response_nonlinear import eat_intake_accounts
+        pd.DataFrame(eat_intake_accounts(m,solved=False)).to_csv(Path(output_dir)/'eat_lancet_consumption.csv',index=False)
     m.update()  # Update the model to get correct variable/constraint counts.
-    logger.info(f"[LINEAR] 模型构建完成: 变量={m.NumVars}, 约束={m.NumConstrs}")
+    logger.info(f"[LINEAR] Model build complete: vars={m.NumVars}, constrs={m.NumConstrs}")
     if has_macc:
-        logger.info(f"[LINEAR] 减排变量数: {len(abatement_vars)}")
+        logger.info(f"[LINEAR] Abatement variable count: {len(abatement_vars)}")
     
     if cross_fix_supply.get('count', 0) or cross_fix_demand.get('count', 0):
         logger.warning(
@@ -10631,7 +11533,14 @@ def _predict_excluded_commodities(
     price_bounds: Tuple[float, float] = (1e-6, 1e6),
     price_bounds_mode: str = 'absolute',
     price_bounds_p0_mult: Tuple[float, float] = (0.1, 10.0),
+    response_options: Optional[ModelResponseOptions] = None,
+    demand_partitions: Optional[dict] = None,
 ) -> Dict[str, Any]:
+    response_options = resolve_model_options(locals(), resolved=response_options)
+    demand_method = response_options.demand_method
+    if response_options.nonlinear:
+        from model_response import validate_native_reference_prices
+        validate_native_reference_prices(nodes, hist_end_year)
     logger = logging.getLogger(__name__)
     if not excluded_commodities:
         return {}
@@ -10701,19 +11610,28 @@ def _predict_excluded_commodities(
                 'region': str(n.country).strip(),
                 'commodity': n.commodity,
                 'year': n.year,
-                'Q0': getattr(n, 'Q0', 0.0) or 0.0,
+                'Q0': _supply_reference_t(n, hist_end_year),
                 'D0': getattr(n, 'D0', 0.0) or 0.0,
                 'P0': p0_val,
                 'yield0': yield0,
                 'grassland_coef': grassland_coef,
                 'livestock_feed_account': bool(meta.get('livestock_feed_account', False)),
                 'feed_only_entry': bool(meta.get('feed_only_entry', False)),
+                'trade_only_entry': bool(meta.get('trade_only_entry', False)),
+                'feed_market_eligible': bool(meta.get('feed_market_eligible', False)),
+                'profile_demand_only_node': bool(meta.get('profile_demand_only_node', False)),
                 'livestock_background_only': bool(meta.get('livestock_background_only', False)),
                 'livestock_feed_unidentified': bool(meta.get('livestock_feed_unidentified', False)),
+                'resident_production_scope_excluded': resident_production_excluded(meta),
+                'processing_output_bounded': _processing_output_cap_t(n,hist_end_year) is not None,
+                'processing_output_cap_t': _processing_output_cap_t(n,hist_end_year) or 0.0,
                 'seed_coefficient': float(meta.get('seed_coefficient', 0.0)),
                 'seed_reference_t': float(meta.get('seed_reference_t', 0.0)),
+                'seed_fixed_reference_t': float(meta.get('seed_fixed_reference_t', 0.0)),
                 'seed_coefficient_unidentified': bool(meta.get('seed_coefficient_unidentified', False)),
                 'eps_supply': getattr(n, 'eps_supply', 0.0) or 0.0,
+                'supply_price_missing': bool(meta.get('supply_price_missing', False)),
+                'nonfood_income_definition': meta.get('nonfood_income_definition'),
                 'eps_supply_yield': getattr(n, 'eps_supply_yield', 0.0) or 0.0,
                 'eps_supply_temp': getattr(n, 'eps_supply_temp', 0.0) or 0.0,
                 'Ymult': getattr(n, 'Ymult', 1.0) or 1.0,
@@ -10721,6 +11639,11 @@ def _predict_excluded_commodities(
                 'eps_demand': getattr(n, 'eps_demand', 0.0) or 0.0,
                 'eps_pop_demand': getattr(n, 'eps_pop_demand', 0.0) or 0.0,
                 'eps_income_demand': getattr(n, 'eps_income_demand', 0.0) or 0.0,
+            'income_elasticity_verified': bool(meta.get('income_elasticity_verified', False)),
+            'income_elasticity_missing': bool(meta.get('income_elasticity_missing', False)),
+            'demand_price_missing': bool(meta.get('demand_price_missing', False)),
+            'demand_cross_categories_selected': bool(meta.get('demand_cross_categories_selected', False)),
+            'supply_cross_categories_selected': bool(meta.get('supply_cross_categories_selected', False)),
                 'epsS_row': dict(getattr(n, 'epsS_row', {}) or {}),
                 'epsD_row': dict(getattr(n, 'epsD_row', {}) or {}),
                 'pop_base': pop_base,
@@ -10743,9 +11666,9 @@ def _predict_excluded_commodities(
     regions = regional_df['region'].unique().tolist()
     commodities = sorted(regional_df['commodity'].unique().tolist())
     idx: Dict[Tuple[str, str, int], Dict[str, Any]] = {}
-    for _, row in regional_df.iterrows():
+    for row in regional_df.to_dict('records'):
         key = (row['region'], row['commodity'], row['year'])
-        idx[key] = row.to_dict()
+        idx[key] = row
 
     method = str(demand_method).lower()
     strict_nutrition = (method == 'nutrition')
@@ -10760,7 +11683,7 @@ def _predict_excluded_commodities(
         if not nutrition_profile_xlsx:
             try:
                 from config_paths import get_input_base
-                nutrition_profile_xlsx = str(Path(get_input_base()) / 'Driver' / 'Nutrition' / 'Nutrition_profile_rescaled.xlsx')
+                nutrition_profile_xlsx = get_data_path('nutrition_profile_rescaled_xlsx')
             except Exception:
                 nutrition_profile_xlsx = None
         nutrition_demand_map = build_nutrition_demand_map(
@@ -10791,12 +11714,12 @@ def _predict_excluded_commodities(
     if method == 'elasticity' and (waste_reduction_by or losses_ratio_by):
         try:
             from config_paths import get_input_base
-            comp_path = str(Path(get_input_base()) / 'Production_Trade' / 'Demand_composition.xlsx')
+            comp_path = get_data_path('demand_composition')
             loss_ratio_by_item = _load_demand_composition_losses_ratio(comp_path)
             _, demand_item_map = _load_item_demand_extra_and_map(dict_v3_path)
             normalize_comp_item = _normalize_comp_item_name
         except Exception as exc:
-            logger.warning("[LINEAR] 读取Losses比例失败: %s", exc)
+            logger.warning("[LINEAR] Failed to read Losses ratio: %s", exc)
             loss_ratio_by_item = {}
             demand_item_map = {}
 
@@ -10820,8 +11743,23 @@ def _predict_excluded_commodities(
     Pc_rel: Dict[Tuple[str, int], float] = {}
     Qs: Dict[Tuple[str, str, int], float] = {}
     Qd: Dict[Tuple[str, str, int], float] = {}
+    excluded_response_audit = []
     neg_qs: List[Tuple[str, str, int, float]] = []
     neg_qd: List[Tuple[str, str, int, float]] = []
+
+    # BIO targets include explicitly recorded energy-import-only territories
+    # outside the food-market node set. Keep their fixed demand in global
+    # clearing, without inventing resident forest production or ordinary uses.
+    for key,partition in (demand_partitions or {}).items():
+        if key in idx:continue
+        r,j,t=key
+        if t<=hist_end_year or j not in commodities or partition.ordinary_fraction!=0.:
+            raise ResponseDataError('Unrepresented BIO account must be a future fixed energy import: '+str(key))
+        idx[key]=dict(Q0=0.,D0=0.,P0=float(price_ref_by_comm.get(j,1.)),eps_supply=0.,eps_demand=0.,
+            eps_income_demand=0.,eps_pop_demand=0.,pop_base=1.,pop_t=1.,inc_base=1.,inc_t=1.,
+            resident_production_scope_excluded=True,
+            nonfood_income_definition='fixed_energy_import_only_outside_food_market_scope')
+        if r not in regions:regions.append(r)
 
     for j in commodities:
         ref = float(price_ref_by_comm.get(j, 1.0) or 1.0)
@@ -10844,11 +11782,26 @@ def _predict_excluded_commodities(
                     Pc[(j, t)] = ref
                 continue
 
+            if response_options.nonlinear:
+                from response_excluded import clear_excluded_ce
+                pmin, pmax = _p_bounds(j)
+                separate = clear_excluded_ce(idx=idx, region_keys=region_keys, base_year=hist_end_year,
+                    price_lower=pmin, price_upper=pmax, price_scale=ref if use_relative_price else 1.,
+                    reference_price=ref, options=response_options, nutrition_map=nutrition_demand_map,
+                    nonfood=nonfood_commodities, tax=tax_unit_adder, feed_reduction=feed_reduction_by,
+                    demand_partitions=demand_partitions)
+                Pc[(j,t)] = separate['price']
+                if use_relative_price:Pc_rel[(j,t)] = separate['price_variable']
+                Qs.update(separate['Qs']);Qd.update(separate['Qd'])
+                excluded_response_audit.append(separate['diagnostics'])
+                continue
+
             sum_a_s = 0.0
             sum_b_s = 0.0
             sum_a_d = 0.0
             sum_b_d = 0.0
             region_params: List[Tuple[str, float, float, float, float]] = []
+            supply_tapers = {}
 
             for r, jj, tt in region_keys:
                 data = idx[(r, jj, tt)]
@@ -10862,6 +11815,16 @@ def _predict_excluded_commodities(
                     D0_base = max(1e-6, data.get('D0', 1e-6))
                     P0_base = max(1e-6, data.get('P0', 1.0))
 
+                if data.get('resident_production_scope_excluded'):
+                    Q0_base = 0.0
+                reference = idx.get(base_key, data)
+                if float(reference.get('Q0', 0.) or 0.) > 0 and not data.get('processing_output_bounded') and not data.get('resident_production_scope_excluded') and data.get('supply_price_missing'):
+                    raise ResponseDataError(f'Missing excluded own-price supply elasticity: {(r, jj, tt)}')
+                if float(reference.get('D0', 0.) or 0.) > 0:
+                    if data.get('demand_price_missing'):
+                        raise ResponseDataError(f'Missing excluded own-price demand elasticity: {(r, jj, tt)}')
+                    if (method == 'elasticity' or j in nonfood_commodities) and data.get('income_elasticity_missing'):
+                        raise ResponseDataError(f'Missing excluded nonfood income elasticity: {(r, jj, tt)}')
                 P0 = max(1e-6, P0_base)
                 eps_s = data.get('eps_supply', 0.0) or 0.0
                 eta_y = data.get('eps_supply_yield', 0.0) or 0.0
@@ -10877,6 +11840,10 @@ def _predict_excluded_commodities(
                 if tax_unit_adder:
                     tau = float(tax_unit_adder.get((r, jj, tt), 0.0) or 0.0)
                     a_s = a_s - b_s_abs * tau
+
+                if data.get('processing_output_bounded'):
+                    a_s = float(data['processing_output_cap_t'])
+                    b_s = b_s_abs = 0.0
 
                 eps_d = data.get('eps_demand', 0.0) or 0.0
                 eps_pop = data.get('eps_pop_demand', 0.0) or 0.0
@@ -10907,7 +11874,7 @@ def _predict_excluded_commodities(
                         except Exception:
                             profile_val = None
                         if profile_val is not None and np.isfinite(profile_val) and profile_val >= 0:
-                            D0_base = max(1e-6, profile_val)
+                            D0_base = max(0.0, profile_val)
                             nutrition_anchor_uses_profile = True
                     if nutrition_anchor_uses_profile:
                         pop_effect = 1.0
@@ -10944,13 +11911,88 @@ def _predict_excluded_commodities(
                     b_d_abs = D0_adjusted * eps_d / P0
                     b_d = b_d_abs * ref if use_relative_price else b_d_abs
 
+                partition=(demand_partitions or {}).get((r,jj,tt))
+                if partition is not None:
+                    a_d=a_d*partition.ordinary_fraction+partition.fixed_quantity_t
+                    b_d*=partition.ordinary_fraction
                 sum_a_s += a_s
                 sum_b_s += b_s
                 sum_a_d += a_d
                 sum_b_d += b_d
                 region_params.append((r, a_s, b_s, a_d, b_d))
+                supply_tapers[r] = (Q0_base, (ref if use_relative_price else 1.)/P0, -tau/P0, eps_s)
 
             if not region_params:
+                continue
+
+            capacity_by_key = {(r,j,t):float(idx[(r,j,t)]['processing_output_cap_t'])
+                for r,*_ in region_params if idx[(r,j,t)].get('processing_output_bounded')}
+            extended_supply = response_options.first_order_supply_low_price_response == 'monotone_zero_extension'
+            if extended_supply:
+                from model_response import first_order_extended_supply_ratio
+                if any(b_s < 0 or b_d > 0 for _,_,b_s,_,b_d in region_params):
+                    raise ResponseDataError('Independent low-price supply requires monotone own responses')
+                pmin_j,pmax_j = _p_bounds(j)
+                if any(pmin_j*factor+offset < 0. for r,(q0,factor,offset,eps) in supply_tapers.items()
+                       if (r,j,t) not in capacity_by_key):
+                    raise ResponseDataError('Independent low-price supply requires a nonnegative net-price domain')
+                def extended_independent_supply(price):
+                    result = {}
+                    for r,a,b,_,_ in region_params:
+                        if (r,j,t) in capacity_by_key:continue
+                        q0,factor,offset,eps = supply_tapers[r]
+                        result[r,j,t] = q0*first_order_extended_supply_ratio(
+                            (a+b*price)/q0, factor*price+offset, eps) if q0>0 else 0.
+                    return result
+            if capacity_by_key:
+                if any(b_s < 0 or b_d > 0 for _,_,b_s,_,b_d in region_params):
+                    raise ResponseDataError('Bounded independent processing market requires monotone own responses')
+                from response_excluded import clear_bounded_processing_market
+                pmin_j,pmax_j = _p_bounds(j)
+                capacity_result = clear_bounded_processing_market(
+                    keys=[(r,j,t) for r,*_ in region_params],capacities=capacity_by_key,
+                    normal_supply=(lambda p:{key:max(0.,value) for key,value in extended_independent_supply(p).items()})
+                        if extended_supply else lambda p:{(r,j,t):max(0.,a+b*p) for r,a,b,_,_ in region_params
+                        if (r,j,t) not in capacity_by_key},
+                    demand=lambda p:{(r,j,t):max(0.,a+b*p) for r,_,_,a,b in region_params},
+                    lower=pmin_j,upper=pmax_j,reference=1. if use_relative_price else ref,
+                    options=response_options)
+                pc_var=capacity_result['price']
+                Pc[(j,t)]=pc_var*ref if use_relative_price else pc_var
+                if use_relative_price:Pc_rel[(j,t)]=pc_var
+                Qs.update(capacity_result['Qs']);Qd.update(capacity_result['Qd'])
+                excluded_response_audit.append(dict(capacity_result['diagnostics'],
+                    commodity=j,year=t,form='first_order',
+                    first_order_supply_low_price_response=response_options.first_order_supply_low_price_response))
+                continue
+
+            if extended_supply:
+                from scipy.optimize import brentq
+                def extended_balance(price):
+                    return math.fsum(extended_independent_supply(price).values()) - math.fsum(a+b*price for _,_,_,a,b in region_params)
+                lo,hi = extended_balance(pmin_j),extended_balance(pmax_j)
+                if lo==hi==0.:
+                    pc_var = 1. if use_relative_price else ref
+                    if not pmin_j<=pc_var<=pmax_j:
+                        raise ResponseDataError('Balanced independent market reference outside configured price bounds')
+                elif lo*hi>0.:
+                    raise ResponseDataError(f'Independent extended first-order root not bracketed for {(j,t)}: {lo}, {hi}')
+                else:
+                    pc_var = brentq(extended_balance,pmin_j,pmax_j,xtol=1e-12,rtol=1e-12,maxiter=200)
+                supply = extended_independent_supply(pc_var)
+                demand = {(r,j,t):a+b*pc_var for r,_,_,a,b in region_params}
+                residual = math.fsum(supply.values())-math.fsum(demand.values())
+                tolerance = response_options.response_quantity_absolute_tolerance + response_options.response_relative_tolerance*max(math.fsum(supply.values()),math.fsum(demand.values()),1.)
+                if min(*supply.values(),*demand.values())<0. or abs(residual)>tolerance:
+                    raise ResponseDataError(f'Independent extended first-order solution violates quantity/balance: {(j,t)}, residual={residual}')
+                Qs.update(supply);Qd.update(demand)
+                Pc[(j,t)] = pc_var*ref if use_relative_price else pc_var
+                if use_relative_price:Pc_rel[(j,t)] = pc_var
+                excluded_response_audit.append(dict(commodity=j,year=t,form='first_order',
+                    first_order_supply_low_price_response=response_options.first_order_supply_low_price_response,
+                    root_selection='bracketed_extended_first_order',price=Pc[(j,t)],
+                    clearing_residual_t=residual,tolerance_t=tolerance,
+                    joint_land_trade_constraints=False,cross_price_response=False))
                 continue
 
             denom = sum_b_s - sum_b_d
@@ -10991,21 +12033,40 @@ def _predict_excluded_commodities(
         sample = ", ".join(f"{r}:{j}:{t}:{v:.2e}" for r, j, t, v in neg_qd[:5])
         logger.warning(f"[LINEAR] excluded Qd negative -> clamp to 0; sample={sample}")
 
-    result: Dict[str, Any] = {'Pc': Pc, 'Qs': Qs, 'Qd': Qd}
+    if demand_partitions:
+        if neg_qs or neg_qd:
+            raise ResponseDataError('Physical BIO independent demand has negative first-order quantities')
+        for j in commodities:
+            for t in years:
+                if t<=hist_end_year:continue
+                qs_total=math.fsum(v for (r,jj,tt),v in Qs.items() if jj==j and tt==t)
+                qd_total=math.fsum(v for (r,jj,tt),v in Qd.items() if jj==j and tt==t)
+                tolerance=response_options.response_quantity_absolute_tolerance+response_options.response_relative_tolerance*max(qs_total,qd_total,1.)
+                if abs(qs_total-qd_total)>tolerance:
+                    raise ResponseDataError(f'Physical independent BIO clearing failed: {j}/{t}/{qs_total-qd_total}')
+    result: Dict[str, Any] = {'Pc': Pc, 'Qs': Qs, 'Qd': Qd, 'excluded_response_audit': excluded_response_audit}
     if use_relative_price:
         result['Pc_rel'] = Pc_rel
     return result
 
 
 def _compute_max_violation(model: gp.Model,
-                           top_n: int = 20) -> Tuple[float, List[Dict[str, Any]]]:
+                           top_n: int = 20, *,
+                           row_tolerances: Optional[Mapping[str, float]] = None,
+                           default_tolerance: Optional[float] = None,
+                           original_row_values: Optional[Mapping[int, Tuple[float, float, float]]] = None) -> Tuple[float, List[Dict[str, Any]]]:
     max_violation = 0.0
     violations: List[Dict[str, Any]] = []
+    from response_diagnostics import original_constraint_scales
+    row_scales = original_constraint_scales(model)
 
     for c in model.getConstrs():
         sense = c.Sense
-        rhs = float(c.RHS)
-        slack = float(c.Slack)
+        scale = row_scales.get(c.index, 1.)
+        rhs = float(c.RHS) * scale
+        slack = float(c.Slack) * scale
+        if original_row_values is not None and c.index in original_row_values:
+            lhs,rhs,slack=original_row_values[c.index]
         if sense == '=':
             violation = abs(slack)
             lhs = rhs - slack
@@ -11059,7 +12120,17 @@ def _compute_max_violation(model: gp.Model,
                     'violation': violation,
                 })
 
-    violations.sort(key=lambda x: x['violation'], reverse=True)
+    if default_tolerance is not None:
+        # Feed rows are reported in physical tonnes, although their solver
+        # rows have account-specific units. Use their existing physical audit
+        # tolerance; nutrition and all unlisted rows/bounds retain the explicit
+        # post_solve_violation_tol. Raw physical differences remain in output.
+        for item in violations:
+            item['tolerance'] = (row_tolerances or {}).get(item['name'], default_tolerance)
+            item['normalized_violation'] = item['violation'] / item['tolerance']
+        violations.sort(key=lambda x: x['normalized_violation'], reverse=True)
+    else:
+        violations.sort(key=lambda x: x['violation'], reverse=True)
     if top_n > 0:
         violations = violations[:top_n]
     return max_violation, violations
@@ -11122,6 +12193,9 @@ def _optimize_model_with_retries(model: gp.Model,
                                  logger: logging.Logger,
                                  *,
                                  phase_label: Optional[str] = None) -> int:
+    options = (getattr(model,'_nzf_cache',{}) or {}).get('response_options')
+    if options is not None and options.uses_native_solver:
+        return optimize_native(model,logger,phase_label=phase_label)
     phase_txt = f" ({phase_label})" if phase_label else ""
     def _retry_numeric_status(status: int) -> int:
         if status != gp.GRB.NUMERIC:
@@ -11129,9 +12203,11 @@ def _optimize_model_with_retries(model: gp.Model,
         logger.warning(f"[LINEAR] status=NUMERIC{phase_txt}; retry with Method=1 (dual simplex)...")
         try:
             model.setParam('Method', 1)
-            model.optimize()
+            optimize_budgeted(model, phase=phase_label or 'primary-or-CES')
             status = int(model.Status)
             logger.info(f"[LINEAR] Method=1 retry done{phase_txt}, status={status}")
+        except SolveBudgetExceeded:
+            raise
         except Exception as exc:
             logger.warning(f"[LINEAR] Method=1 retry failed{phase_txt}: {exc}")
         if status == gp.GRB.NUMERIC:
@@ -11139,38 +12215,48 @@ def _optimize_model_with_retries(model: gp.Model,
             try:
                 model.setParam('Method', 2)
                 model.setParam('BarHomogeneous', 1)
-                model.optimize()
+                optimize_budgeted(model, phase=phase_label or 'primary-or-CES')
                 status = int(model.Status)
                 logger.info(f"[LINEAR] BarHomogeneous retry done{phase_txt}, status={status}")
+            except SolveBudgetExceeded:
+                raise
             except Exception as exc:
                 logger.warning(f"[LINEAR] BarHomogeneous retry failed{phase_txt}: {exc}")
         return status
 
-    logger.info(f"[LINEAR] 开始求解{phase_txt}（无时限）...")
+    budget = getattr(model, '_nzf_solve_budget', None)
+    remaining = budget.remaining() if budget is not None else None
+    logger.info('[LINEAR] start solve%s; remaining wall budget=%s', phase_txt, remaining if remaining is not None else 'unlimited')
     cache = getattr(model, '_nzf_cache', {}) or {}
+    initial_point = cache.pop('ces_initial_point', None)
+    if initial_point is not None:
+        from ces_proximal_solver import optimize_ces_from_point
+        return optimize_ces_from_point(model, logger, initial_point)
     projected_ces = prepare_quantity_projection(model, cache)
-    model.optimize()
+    optimize_budgeted(model, phase=phase_label or 'primary-or-CES')
 
     status = int(model.Status)
     status = _retry_numeric_status(status)
 
     if status == gp.GRB.INF_OR_UNBD:
-        logger.warning(f"[LINEAR] 状态=INF_OR_UNBD{phase_txt}，尝试关闭DualReductions重新求解以区分不可行/无界...")
+        logger.warning(f"[LINEAR] Status=INF_OR_UNBD{phase_txt}; retrying with DualReductions=0 to distinguish infeasible/unbounded...")
         try:
             model.setParam('DualReductions', 0)
             model.setParam('InfUnbdInfo', 1)
-            model.optimize()
+            optimize_budgeted(model, phase=phase_label or 'primary-or-CES')
             status = int(model.Status)
-            logger.info(f"[LINEAR] 重新求解完成{phase_txt}，状态={status}")
+            logger.info(f"[LINEAR] Re-solve complete{phase_txt}, status={status}")
+        except SolveBudgetExceeded:
+            raise
         except Exception as exc:
-            logger.warning(f"[LINEAR] 重新求解失败{phase_txt}: {exc}")
+            logger.warning(f"[LINEAR] Re-solve failed{phase_txt}: {exc}")
         status = _retry_numeric_status(status)
 
     if status == gp.GRB.INFEASIBLE:
         logger.warning('[LINEAR] verify presolved infeasibility using primal simplex with Presolve=0')
         model.setParam('Presolve',0)
         model.setParam('Method',0)
-        model.optimize()
+        optimize_budgeted(model, phase=phase_label or 'primary-or-CES')
         status = int(model.Status)
 
     ces_state = (getattr(model, '_nzf_cache', {}) or {}).get('armington_ces', {})
@@ -11184,23 +12270,43 @@ def _optimize_model_with_retries(model: gp.Model,
             logger.info('[CES] iteration=%d nonlinear_relative_residual=%.6g', iteration, residual)
             if ces_state['converged']:
                 break
-            model.optimize()
+            optimize_budgeted(model, phase=phase_label or 'primary-or-CES')
             status = _retry_numeric_status(int(model.Status))
             if status == gp.GRB.INFEASIBLE:
                 logger.warning('[CES] cross-check inner infeasibility with Presolve=0, Method=0')
                 model.setParam('Presolve',0); model.setParam('Method',0)
-                model.optimize(); status=int(model.Status)
+                optimize_budgeted(model, phase=phase_label or 'primary-or-CES'); status=int(model.Status)
             if status != gp.GRB.OPTIMAL:
                 break
-        if not ces_state['converged']:
-            raise RuntimeError(f'Armington CES did not converge: inner_status={status}, residual={residual}')
-    logger.info(f"[LINEAR] 求解完成{phase_txt}，状态={status}")
+        if not ces_state['converged'] and status != gp.GRB.TIME_LIMIT:
+            if str(phase_label or '').startswith(('land-source-', 'land_', 'restore_primary')):
+                raise RuntimeError(f'Armington CES did not converge during selected-market extraction: inner_status={status}, residual={residual}')
+            from ces_proximal_solver import optimize_ces_fallback
+            logger.warning('[CES] legacy iterations stalled; verify local stationarity over the original price domain')
+            status = optimize_ces_fallback(model, logger)
+    elif (ces_state.get('records') and not projected_ces
+          and status in (gp.GRB.INFEASIBLE, gp.GRB.INF_OR_UNBD, gp.GRB.NUMERIC)
+          and not str(phase_label or '').startswith(('land-source-', 'land_', 'restore_primary'))):
+        # An infeasible initial CES tangent is not an infeasibility certificate
+        # for the curved system. The same bounded fallback must also be reached
+        # before any feasible LP iterate exists; its original-equation and
+        # hard-zero restoration checks remain mandatory.
+        from ces_proximal_solver import optimize_ces_fallback
+        logger.warning('[CES] initial LP failed; attempt original-domain CES feasibility restoration')
+        status = optimize_ces_fallback(model, logger)
+    logger.info(f"[LINEAR] Solve complete{phase_txt}, status={status}")
     return status
 
 
 def _clear_land_source_selection(model: gp.Model) -> None:
     """Remove previous sample's selection constraints before a model update."""
     cache = getattr(model, '_nzf_cache', {}) or {}
+    objective = cache.pop('land_source_selection_objective', None)
+    if objective is not None:
+        model.setObjective(*objective)
+    for name, value in cache.pop('land_source_selection_loading_parameters', {}).items():
+        setattr(model.Params, name, value)
+    cache.pop('land_source_selection_original_bounds', None)
     constraints = cache.pop('land_source_selection_constraints', [])
     if constraints:
         model.remove(constraints)
@@ -11211,38 +12317,79 @@ def _clear_land_source_selection(model: gp.Model) -> None:
     if constraints or bounds:
         model.update()
     cache.pop('land_source_selection_audit', None)
+    from ces_proximal_solver import clear_ces_solution_selection
+    clear_ces_solution_selection(model)
 
 
 def _select_land_sources_on_optimal_face(model: gp.Model,
                                          logger: logging.Logger) -> Dict[str, Any]:
-    """Prefer nonforest, pasture, then forest without trading off primary cost.
+    """Rank land sources after fixing the primary market and its cost.
 
-    Lock the current primary objective and production/demand, then minimize
-    forest conversion followed by pasture-to-cropland. Keep these constraints
+    Minimize enabled O-C/G buffers first on this fixed market, then forest
+    conversion followed by pasture-to-cropland. Keep these constraints
     for extraction; cached-sample updates remove them before the next solve.
     This policy selects sources, not a calibrated global land-use prediction.
     """
     cache = getattr(model, '_nzf_cache', {}) or {}
+    if cache.get('response_options') is not None and cache['response_options'].uses_native_solver:
+        return select_native_land_sources(model,logger)
     if not cache.get('land_source_selection_enabled'):
         return {}
     if model.Status != gp.GRB.OPTIMAL or model.SolCount < 1:
         return {}
-    if cache.get('land_source_selection_constraints'):
+    if cache.get('land_source_selection_constraints') or cache.get('land_source_selection_bounds'):
         raise RuntimeError("Clear the previous land-source selection before re-solving a changed model")
-    forest_vars = list((cache.get('forest_to_cropland') or {}).values()) + list((cache.get('forest_to_grassland') or {}).values())
-    pasture_vars = list((cache.get('grassland_to_cropland') or {}).values())
-    if not forest_vars and not pasture_vars:
+    from pasture_luc_accounts import land_source_selection_stages
+    stages = land_source_selection_stages(cache)
+    if not any(variables for _, variables in stages):
         return {}
+    if cache.get('armington_ces', {}).get('proximal_audit', {}).get('accepted'):
+        from land_selection_solver import select_verified_market_land
+        return select_verified_market_land(model, logger)
     primary = model.getObjective()
     primary_sense = model.ModelSense
     primary_optimum = float(model.ObjVal)
     scale = float(cache.get('land_scale', 1.0) or 1.0)
-    activity = [(group, key, var, float(var.X)) for group in ('Qs', 'Qd', 'Pc', 'Pw') for key, var in (cache.get(group) or {}).items()]
+    bound_snaps = []
+    def _selection_value(var: gp.Var) -> float:
+        value = float(var.X)
+        selected = max(float(var.LB), min(float(var.UB), value))
+        if selected != value:
+            # The LP solution can differ from a physical zero bound by roundoff.
+            # Pin the feasible bound, never an infeasible negative observation.
+            if abs(selected-value) > float(model.Params.FeasibilityTol):
+                raise RuntimeError(f'Land-selection primal violates original bound: {var.VarName}={value}')
+            bound_snaps.append({'variable': var.VarName, 'before': value, 'selected': selected})
+        return selected
+    activity = [(group, key, var, _selection_value(var)) for group in ('Qs', 'Qd', 'Pc', 'Pw') for key, var in (cache.get(group) or {}).items()]
+    fixed_values = {var.index: value for _, _, var, value in activity}
+    trade_pin_reconciliation = []
+    for key, var in (cache.get('net_import') or {}).items():
+        value = _selection_value(var)
+        con = (cache.get('regional_balance_constr') or {}).get(key)
+        if con is not None and con.Sense == '=':
+            row = model.getRow(con)
+            terms = [(row.getVar(i), row.getCoeff(i)) for i in range(row.size())]
+            coefficient = math.fsum(c for v, c in terms if v.index == var.index)
+            if coefficient and all(v.index == var.index or v.index in fixed_values for v, _ in terms):
+                # The old +/-1e12 trade bounds can round X by 4e-5 tonnes.
+                # Pin the trade implied by the unchanged market balance, not
+                # a second, inconsistent rounded copy of that same equation.
+                implied = math.fsum([float(con.RHS), *(-c*fixed_values[v.index]
+                    for v, c in terms if v.index != var.index)]) / coefficient
+                if implied != value:
+                    trade_pin_reconciliation.append(dict(variable=var.VarName, observed=value, implied=implied))
+                value = implied
+        activity.append(('net_import', key, var, value))
+    for key, record in cache.get('armington_ces', {}).get('records', {}).items():
+        for field in ('domestic', 'imports', 'exports', 'composite', 'price'):
+            var = record[field]
+            activity.append((field, key, var, _selection_value(var)))
     # Complementary slackness describes the optimal LP face without adding
     # the primary objective (whose penalties can reach 1e12) as a matrix row.
     # Preserve every nonzero reduced-cost variable and every priced inequality.
     # Snapshot dual attributes before adding constraints invalidates the solve.
-    priced_vars = [(var, float(var.X)) for var in model.getVars() if var.RC != 0.0]
+    priced_vars = [(var, _selection_value(var)) for var in model.getVars() if var.RC != 0.0]
     priced_rows = [(model.getRow(con), float(con.RHS)) for con in model.getConstrs()
                    if con.Sense != '=' and con.Pi != 0.0]
     primary_terms = [(primary.getVar(i), primary.getCoeff(i), float(primary.getVar(i).X))
@@ -11289,6 +12436,8 @@ def _select_land_sources_on_optimal_face(model: gp.Model,
                             'optimal_face_method': 'complementary_slackness',
                             'fixed_reduced_cost_variables': len(priced_vars),
                             'fixed_priced_inequalities': len(priced_rows),
+                            'primal_bound_snaps': bound_snaps,
+                            'trade_pin_reconciliation': trade_pin_reconciliation,
                             'redundant_trade_bounds_tightened': len(tightened_bounds),
                             'pin_tolerance_model_units': 0.0, 'stages': [], 'solver_attempts': []}
     def _selection_failed(message: str) -> None:
@@ -11325,7 +12474,8 @@ def _select_land_sources_on_optimal_face(model: gp.Model,
         finally:
             model.Params.Presolve = previous_presolve
             model.Params.Method = previous_method
-    for label, variables in [('forest', forest_vars), ('pasture_to_crop', pasture_vars)]:
+    audit['other_natural_land_buffer_priority'] = cache.get('land_accounting_options', {}).get('other_natural_land_buffer_priority', 'fixed_market')
+    for label, variables in stages:
         if not variables:
             continue
         objective = gp.quicksum(variables)
@@ -11335,12 +12485,45 @@ def _select_land_sources_on_optimal_face(model: gp.Model,
             _selection_failed(f"Land-source selection {label} failed: status={status}")
         optimum = float(objective.getValue())
         fixed.append(model.addConstr(objective == optimum, name='land_select_' + label))
-        audit['stages'].append({'stage': label, 'area_ha': optimum * scale, 'status': status})
+        audit['stages'].append({'stage': label,
+            ('cost' if label == 'land_cost' else 'area_ha'): optimum * scale, 'status': status})
     # Restore the production objective so ObjVal retains its public meaning.
     model.setObjective(primary, primary_sense)
     status = _optimize_selection('land-source-restore-primary')
     if status != gp.GRB.OPTIMAL:
         _selection_failed(f"Land-source final solve failed: status={status}")
+    # A nonbasic gross-flow variable can be a few ulps below its original
+    # zero lower bound after the final simplex solve. Re-solve the unchanged
+    # balances with those active bounds fixed exactly, rather than exporting
+    # negative hectares or weakening the physical-ledger acceptance threshold.
+    flow_groups = ('forest_to_cropland', 'forest_to_grassland',
+                   'grassland_to_cropland', 'grassland_to_forest', 'grassland_to_othernat',
+                   'cropland_to_grassland', 'cropland_to_forest', 'cropland_to_othernat',
+                   'nonforest_to_cropland', 'nonforest_to_grassland', 'nonforest_to_forest')
+    zero_polish = []
+    saved_bound_indices = {var.index for var, _, _ in tightened_bounds}
+    for polish_round in range(5):
+        negative = [var for group in flow_groups for var in (cache.get(group) or {}).values()
+                    if float(var.X) < 0.0 and float(var.LB) == 0.0]
+        if not negative:break
+        # Stabilize the entire numerical zero active set. Otherwise simplex
+        # can move the same few ulps to a different zero flow on each retry.
+        radius = min(float(model.Params.FeasibilityTol), 10.*max(abs(float(v.X)) for v in negative))
+        active_zero = [var for group in flow_groups for var in (cache.get(group) or {}).values()
+                       if float(var.LB) == 0.0 and float(var.X) <= radius]
+        for var in active_zero:
+            value = float(var.X)
+            if abs(value) > float(model.Params.FeasibilityTol):
+                _selection_failed(f'Gross-flow bound violation exceeds solver tolerance: {var.VarName}={value}')
+            if var.index not in saved_bound_indices:
+                tightened_bounds.append((var, float(var.LB), float(var.UB)))
+                saved_bound_indices.add(var.index)
+            zero_polish.append({'variable': var.VarName, 'before_scaled': value, 'selected_scaled': 0.0})
+            var.UB = 0.0
+        status = _optimize_selection('land-source-zero-bound-polish')
+        if status != gp.GRB.OPTIMAL:
+            _selection_failed(f'Land-source zero-bound polish failed: status={status}')
+    audit['zero_bound_polish'] = zero_polish
     audit.update({'status': status, 'primary_after': float(primary.getValue()),
                   'primary_delta': float(primary.getValue()) - primary_optimum,
                   'primary_termwise_delta': float(math.fsum(coef * (var.X - before) for var, coef, before in primary_terms)),
@@ -11465,7 +12648,18 @@ def _compute_step_land_state(result: Dict[str, Any],
     base_crop_demand = defaultdict(float)
     base_grass_demand = defaultdict(float)
 
+    joint_crops = set()
+    for row in result.get('cotton_joint_accounts', []):
+        country,year = row['country'],row['year']
+        joint_crops.add((country,year))
+        area = row['cotton_area_ha'] + row['other_oilcrops_area_ha']
+        if year == hist_end_year:
+            base_crop_demand[country] += area
+        if year == target_year:
+            crop_demand[country] += area
     for (r, j, t), node_data in idx.items():
+        if (r,t) in joint_crops and j in {'Oilpalm','Cotton'}:
+            continue
         t_int = int(t)
         if t_int == hist_end_year:
             q0_val = float(node_data.get('Q0', 0.0) or 0.0)
@@ -11587,6 +12781,7 @@ def _compute_step_land_state(result: Dict[str, Any],
         forest_net = (
             crop_to_forest
             + grass_to_forest
+            + (result.get('nonforest_to_forest') or {}).get((r, target_year), 0.)
             + bg_crop_to_forest
             + bg_grass_to_forest
             - forest_to_crop
@@ -11684,7 +12879,9 @@ def _build_regional_idx_from_nodes(nodes: List[Any],
 def _solve_linear_regional_rolling(logger: logging.Logger,
                                    solver_kwargs: Dict[str, Any],
                                    *,
-                                   objective_strategy: str) -> Dict[str, Any]:
+                                   objective_strategy: str,
+    response_options: Optional[ModelResponseOptions] = None,
+) -> Dict[str, Any]:
     years = sorted({int(y) for y in (solver_kwargs.get('years') or [])})
     base_hist_end_year = int(solver_kwargs.get('hist_end_year', 2020) or 2020)
     future_years = _future_years_after_hist(years, base_hist_end_year)
@@ -11714,6 +12911,7 @@ def _solve_linear_regional_rolling(logger: logging.Logger,
         'forest_to_grassland': -1,
         'nonforest_to_cropland': -1,
         'nonforest_to_grassland': -1,
+        'nonforest_to_forest': -1,
         'luc_qs_forest_cap_lhs': -1,
         'luc_qs_forest_cap_rhs': -1,
         'abatement': 2,
@@ -11725,6 +12923,8 @@ def _solve_linear_regional_rolling(logger: logging.Logger,
         'rolling_mode': True,
         'rolling_steps': [],
         'objective_strategy': objective_strategy,
+        'resolved_model_options': response_options.as_dict() if response_options else {},
+        'model_response_signature': response_options.signature if response_options else '',
     }
     for name in merge_year_pos:
         combined[name] = {}
@@ -11771,6 +12971,7 @@ def _solve_linear_regional_rolling(logger: logging.Logger,
             step_years,
             objective_strategy,
         )
+        step_kwargs['response_options'] = response_options
         step_result = solve_linear_regional(**step_kwargs)
         try:
             step_status = int(step_result.get('status', -1))
@@ -11900,7 +13101,7 @@ def solve_linear_regional(
     nodes: List[Any],
     commodities: List[str],
     years: List[int],
-    time_limit: float = 300.0,
+    time_limit: Optional[float] = None,
     dict_v3_path: Optional[str] = None,
     output_dir: Optional[str] = None,  # IIS output directory
     gurobi_log_path: Optional[str] = None,  # Gurobi log file path
@@ -11916,8 +13117,14 @@ def solve_linear_regional(
     price_wedge_by_region: Optional[Dict[str, float]] = None,
     market_clearing_mode: str = 'country_trade',
     armington_sigma_by_comm: Optional[Dict[Any, float]] = None,
+    world_price_closure: str = 'arithmetic_mean',
+    trade_export_source_reference_mode: str = 'calibrated_only',
+    armington_source_sigma_by_comm: Optional[Dict[str, float]] = None,
     trade_base_net_import: Optional[Dict[Tuple[str, str], float]] = None,
     trade_base_volume: Optional[Dict[Tuple[str, str], float]] = None,
+    trade_observed_reference: Optional[pd.DataFrame] = None,
+    trade_future_import_share_floor: Optional[Dict[Tuple[str, str, int], float]] = None,
+    trade_export_capacity_additions: Optional[List[Dict[str, Any]]] = None,
     trade_cap_region_volume: Optional[Dict[Tuple[str, str], float]] = None,
     trade_cap_region_map: Optional[Dict[Any, str]] = None,
     trade_cap_ratio: Any = None,
@@ -11980,7 +13187,8 @@ def solve_linear_regional(
     limit_reforestation_to_released_ag_land: bool = True,
     prevent_land_conversion_cycles: bool = True,
     reforestation_physical_cap_enabled: bool = True,
-    reforestation_max_forest_increase_ratio: Optional[float] = 0.30,
+    reforestation_max_forest_increase_ratio: Optional[float] = 0.30,  # retired compatibility argument
+    land_accounting_options: Optional[Dict[str, Any]] = None,
     max_growth_rate_per_period: Optional[float] = None,
     max_decline_rate_per_period: Optional[float] = None,
     hist_end_year: int = 2020,
@@ -12042,6 +13250,9 @@ def solve_linear_regional(
     enable_violation_iis: bool = True,
     enable_output_diagnostics: bool = False,
     enable_verbose_logging: bool = True,
+    response_options: Optional[ModelResponseOptions] = None,
+    solver_budget: Optional[SolveBudget] = None,
+    model_reuse: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """
     Solve the full linear regional model.
@@ -12056,6 +13267,21 @@ def solve_linear_regional(
     - Cij: Regional abatement costs {(r, j, t): value}.
     - abatement: Abatement {(r, j, t, proc, seg): value}.
     """
+    response_options = resolve_model_options(locals(), resolved=response_options)
+    response_options = replace(response_options, world_price_closure=world_price_closure,
+                               trade_export_source_reference_mode=trade_export_source_reference_mode)
+    if not response_options.uses_native_solver and solver_budget is None:
+        solver_budget = SolveBudget(time_limit)
+    demand_method = response_options.demand_method
+    use_relative_price = response_options.use_relative_price
+    relative_price_bounds = response_options.relative_price_bounds
+    price_bounds_mode = response_options.price_bounds_mode
+    price_bounds_p0_mult = response_options.price_bounds_p0_mult
+    price_bounds = response_options.price_bounds
+    cross_terms_top_n = response_options.cross_terms_top_n
+    cross_terms_scale = response_options.cross_terms_scale
+    zero_price_shutdown_enabled = response_options.zero_price_shutdown_enabled
+
     logger = logging.getLogger(__name__)
     
     # Build the full model.
@@ -12076,6 +13302,13 @@ def solve_linear_regional(
         objective_strategy,
         future_years_in_run,
     )
+    if (str(objective_strategy or 'auto').strip().lower() in {'', 'auto', 'default', 'none'}
+            and not response_options.uses_native_solver
+            and str(market_clearing_mode).lower()=='regional_armington'):
+        # CES restoration is an algorithmic feasibility objective, not a
+        # monetary cost. Use the existing two-stage solve instead of mixing
+        # its 1e14 penalty with the physical/economic cost coefficients.
+        objective_strategy_norm = 'lexicographic_slack'
     rolling_enabled = (
         len(future_years_in_run) > 1
         and (
@@ -12105,9 +13338,53 @@ def solve_linear_regional(
             logger,
             rolling_kwargs,
             objective_strategy=objective_strategy_norm,
+        
+            response_options=response_options,
         )
 
-    m = build_linear_regional_model(
+    separate_kwargs = dict(
+        nodes=nodes, excluded_commodities=excluded_items, years=years, dict_v3_path=dict_v3_path,
+        population_by_country_year=population_by_country_year, income_mult_by_country_year=income_mult_by_country_year,
+        hist_end_year=hist_end_year, demand_method=demand_method, nutrition_profile_xlsx=nutrition_profile_xlsx,
+        nutrition_profile_sheet=nutrition_profile_sheet, nutrition_indicator=nutrition_indicator,
+        nutrition_use_baseyear_for_future=nutrition_use_baseyear_for_future, tax_unit_adder=tax_unit_adder,
+        feed_reduction_by=feed_reduction_by, waste_reduction_by=waste_reduction_by, losses_ratio_by=losses_ratio_by,
+        use_relative_price=use_relative_price, relative_price_bounds=relative_price_bounds, price_bounds=price_bounds,
+        price_bounds_mode=price_bounds_mode, price_bounds_p0_mult=price_bounds_p0_mult, response_options=response_options)
+    cotton_prediction = {}
+    if (land_accounting_options or {}).get('cotton_joint_accounts') and 'Cotton' in excluded_items:
+        from cotton_joint_accounts import cotton_land_inputs, load_cotton_reference
+        # The separate textile market can clear before the food system. Its domestic
+        # farm harvest supplies both the land requirement and the joint cottonseed.
+        cotton_prediction = _predict_excluded_commodities(**dict(separate_kwargs, excluded_commodities=['Cotton']))
+        cotton_yields = {(n.country,n.commodity,int(n.year)): (yield_by_region_comm_year or {}).get(
+            (n.country,n.commodity,int(n.year)), (n.meta or {}).get('yield0')) for n in nodes if n.commodity=='Cotton'}
+        farm = cotton_land_inputs(load_cotton_reference(), cotton_prediction['Qs'], cotton_yields, base_year=hist_end_year)
+        land_accounting_options = dict(land_accounting_options, cotton_farms=farm.to_dict('records'))
+        separate_kwargs['excluded_commodities'] = [item for item in excluded_items if item!='Cotton']
+
+    if model_reuse is not None:
+        from linear_demand_cache import LinearDemandReuse
+        if not isinstance(model_reuse, LinearDemandReuse):
+            raise TypeError("model_reuse must be an owned LinearDemandReuse session")
+    if (land_accounting_options or {}).get('sci_residue_profile') is not None:
+        # Each S4 pass starts with the original offer and feed contracts.
+        # Keep this solve's selected wood detail and new residue limits local.
+        land_accounting_options=dict(land_accounting_options)
+        for key in ('nonmarket_feed','bioenergy_wood_supply'):
+            land_accounting_options[key]=dict(land_accounting_options[key])
+    sci_residue_plan=None
+    def _build_for_solve(**kwargs):
+        nonlocal sci_residue_plan
+        if (kwargs.get('land_accounting_options') or {}).get('sci_residue_profile') is not None:
+            from bioenergy_sci_residues import prepare_dispatch
+            sci_residue_plan=prepare_dispatch(kwargs)
+        if model_reuse is None:
+            return build_linear_regional_model(**kwargs)
+        return model_reuse.build(build_linear_regional_model, kwargs,
+            regional_aggregation=_USE_REGIONAL_AGGREGATION)
+
+    m = _build_for_solve(
         nodes=nodes,
         commodities=model_commodities,
         years=years,
@@ -12126,8 +13403,14 @@ def solve_linear_regional(
         price_wedge_by_region=price_wedge_by_region,
         market_clearing_mode=market_clearing_mode,
         armington_sigma_by_comm=armington_sigma_by_comm,
+        world_price_closure=world_price_closure,
+        trade_export_source_reference_mode=trade_export_source_reference_mode,
+        armington_source_sigma_by_comm=armington_source_sigma_by_comm,
         trade_base_net_import=trade_base_net_import,
         trade_base_volume=trade_base_volume,
+        trade_observed_reference=trade_observed_reference,
+        trade_future_import_share_floor=trade_future_import_share_floor,
+        trade_export_capacity_additions=trade_export_capacity_additions,
         trade_cap_region_volume=trade_cap_region_volume,
         trade_cap_region_map=trade_cap_region_map,
         trade_cap_ratio=trade_cap_ratio,
@@ -12182,6 +13465,7 @@ def solve_linear_regional(
         prevent_land_conversion_cycles=prevent_land_conversion_cycles,
         reforestation_physical_cap_enabled=reforestation_physical_cap_enabled,
         reforestation_max_forest_increase_ratio=reforestation_max_forest_increase_ratio,
+        land_accounting_options=land_accounting_options,
         max_growth_rate_per_period=max_growth_rate_per_period,
         max_decline_rate_per_period=max_decline_rate_per_period,
         hist_end_year=hist_end_year,
@@ -12239,55 +13523,126 @@ def solve_linear_regional(
         energy_crop_land_requirement_by_region_year=energy_crop_land_requirement_by_region_year,
         enable_output_diagnostics=enable_output_diagnostics,
         enable_verbose_logging=enable_verbose_logging,
-    )
-    # Remove the 300.0-second solve limit as requested by the user.
-    # m.setParam('TimeLimit', time_limit)
+    
+            response_options=response_options,
+        )
+    # No implicit legacy 300s cutoff. Explicit budgets span every solve stage.
+    attach_budget(m, solver_budget if not response_options.uses_native_solver else None)
+    m._nzf_cache.pop('primary_solver_status', None)
+    m._nzf_cache.pop('primary_solver_solution_count', None)
+    m._nzf_cache.pop('primary_solver_runtime', None)
+    m._nzf_cache.pop('solve_budget_audit', None)
 
     result: Dict[str, Any] = {
         'status': None,
         'model': m,
         'objective_strategy': objective_strategy_norm,
+        'resolved_model_options': response_options.as_dict(),
+        'model_response_signature': response_options.signature,
+        'native_nonlinear_constraint_count': sum(int(c.GenConstrType)==gp.GRB.GENCONSTR_NL for c in m.getGenConstrs()),
     }
-    if objective_strategy_norm == 'lexicographic_slack':
-        cache = getattr(m, '_nzf_cache', {}) or {}
-        slack_obj = cache.get('objective_feasibility')
-        cost_obj = cache.get('objective_cost')
-        if slack_obj is None or cost_obj is None:
-            logger.warning("[LINEAR] lexicographic objective unavailable in cache; fallback to single_stage")
-            objective_strategy_norm = 'single_stage'
-            result['objective_strategy'] = objective_strategy_norm
-        else:
-            m.setObjective(slack_obj, gp.GRB.MINIMIZE)
-            m.update()
-            phase1_status = _optimize_model_with_retries(m, logger, phase_label="phase1-slack")
-            result['status_phase1'] = phase1_status
-            if phase1_status in (gp.GRB.OPTIMAL, gp.GRB.SUBOPTIMAL) and m.SolCount > 0:
-                slack_opt = float(m.ObjVal)
-                slack_tol = max(1e-8, abs(slack_opt) * 1e-6)
-                result['slack_objective'] = slack_opt
-                result['slack_objective_tol'] = slack_tol
-                slack_fix = m.addConstr(
-                    slack_obj <= slack_opt + slack_tol,
-                    name="lexicographic_slack_fix",
-                )
-                m.update()
-                m.setObjective(cost_obj, gp.GRB.MINIMIZE)
-                m.update()
-                status = _optimize_model_with_retries(m, logger, phase_label="phase2-cost")
-                result['status_phase2'] = status
-                result['slack_fix_constr'] = slack_fix.ConstrName
+    from response_diagnostics import export_response_inputs
+    export_response_inputs(m)
+    if m._nzf_cache.get('processing_feed_state') or m._nzf_cache.get('other_natural_land_buffer_enabled'):
+        objective_strategy_norm = 'lexicographic_slack'
+        buffer_before_market = (m._nzf_cache.get('other_natural_land_buffer_enabled')
+            and m._nzf_cache['land_accounting_options'].get('other_natural_land_buffer_priority', 'fixed_market') == 'before_market')
+        result['objective_strategy'] = ('feasibility_then_minimum_other_land_then_primary_feed_then_cost'
+            if buffer_before_market else 'feasibility_then_primary_feed_then_cost_then_fixed_market_land')
+    try:
+        if objective_strategy_norm == 'lexicographic_slack':
+            cache = getattr(m, '_nzf_cache', {}) or {}
+            slack_obj = cache.get('objective_feasibility')
+            cost_obj = cache.get('objective_cost')
+            if slack_obj is None or cost_obj is None:
+                logger.warning("[LINEAR] lexicographic objective unavailable in cache; fallback to single_stage")
+                objective_strategy_norm = 'single_stage'
+                result['objective_strategy'] = objective_strategy_norm
             else:
-                status = phase1_status
-    if objective_strategy_norm == 'single_stage':
-        status = _optimize_model_with_retries(m, logger)
+                m.setObjective(slack_obj, gp.GRB.MINIMIZE)
+                m.update()
+                if (response_options.bioenergy_sci_package_sha256 and model_reuse is None
+                        and cache['land_accounting_options'].get('nonmarket_feed',{}).get('look_up_ration_start')):
+                    from hashlib import sha256
+                    fingerprint = f'{m.Fingerprint & 0xffffffff:08x}'
+                    ration_file = Path(get_data_path('bioenergy_starts')) / (fingerprint+'.ration.json.gz')
+                    if ration_file.is_file():
+                        order = sha256('\n'.join(m.VarName).encode()).hexdigest()
+                        m.dispose()
+                        return {'ration_numerical_start':dict(path=str(ration_file),fingerprint=fingerprint,
+                                variable_order=order,sha256=sha256(ration_file.read_bytes()).hexdigest())}
+                phase1_status = _optimize_model_with_retries(m, logger, phase_label="phase1-slack")
+                result['status_phase1'] = phase1_status
+                if phase1_status in (gp.GRB.OPTIMAL, gp.GRB.SUBOPTIMAL) and m.SolCount > 0:
+                    slack_opt = float(m.ObjVal)
+                    slack_tol = max(1e-8, abs(slack_opt) * 1e-6)
+                    result['slack_objective'] = slack_opt
+                    result['slack_objective_tol'] = slack_tol
+                    from ces_proximal_solver import prepare_next_ces_objective
+                    prepare_next_ces_objective(m, slack_obj, slack_opt, slack_tol)
+                    slack_fix = m.addConstr(
+                        slack_obj <= slack_opt + slack_tol,
+                        name="lexicographic_slack_fix",
+                    )
+                    m.update()
+                    feed_priority = cache.get('processing_feed_state', {}).get('raw_objective')
+                    priority_status = gp.GRB.OPTIMAL
+                    buffer_objective = cache.get('other_land_buffer_objective')
+                    if (buffer_objective is not None
+                            and cache['land_accounting_options'].get('other_natural_land_buffer_priority', 'fixed_market') == 'before_market'):
+                        m.setObjective(buffer_objective, gp.GRB.MINIMIZE)
+                        m.update()
+                        priority_status = _optimize_model_with_retries(m, logger, phase_label='phase2-other-land-buffer')
+                        result['status_other_land_buffer'] = priority_status
+                        if priority_status == gp.GRB.OPTIMAL and m.SolCount:
+                            optimum = float(buffer_objective.getValue())
+                            tolerance = cache['land_accounting_options']['atol_ha']/cache['land_scale'] + abs(optimum)*cache['land_accounting_options']['rtol']
+                            prepare_next_ces_objective(m, buffer_objective, optimum, tolerance)
+                            m.addConstr(buffer_objective <= optimum+tolerance, name='other_land_buffer_priority_fix')
+                            result['other_land_buffer_priority'] = dict(area_ha=optimum*cache['land_scale'],
+                                tolerance_ha=tolerance*cache['land_scale'],status='optimal',priority='after_six_C_G_F_flows')
+                    if feed_priority is not None and priority_status == gp.GRB.OPTIMAL:
+                        m.setObjective(feed_priority, gp.GRB.MINIMIZE)
+                        m.update()
+                        priority_status = _optimize_model_with_retries(m, logger, phase_label='phase2-primary-feed')
+                        result['status_feed_priority'] = priority_status
+                        if priority_status == gp.GRB.OPTIMAL and m.SolCount:
+                            optimum = float(feed_priority.getValue())
+                            tolerance = max(1e-9, abs(optimum)*1e-9)
+                            prepare_next_ces_objective(m, feed_priority, optimum, tolerance)
+                            m.addConstr(feed_priority <= optimum+tolerance, name='processing_feed_priority_fix')
+                            result['processing_feed_priority'] = dict(primary_dm_t=optimum*cache['qty_scale'],
+                                tolerance_t=tolerance*cache['qty_scale'], status='optimal')
+                    if priority_status == gp.GRB.OPTIMAL:
+                        m.setObjective(cost_obj, gp.GRB.MINIMIZE)
+                        m.update()
+                        status = _optimize_model_with_retries(m, logger, phase_label="phase2-cost")
+                    else:
+                        status = priority_status
+                    result['status_phase2'] = status
+                    result['slack_fix_constr'] = slack_fix.ConstrName
+                else:
+                    status = phase1_status
+        if objective_strategy_norm == 'single_stage':
+            status = _optimize_model_with_retries(m, logger)
 
-    if status == gp.GRB.OPTIMAL:
-        result['land_source_selection'] = _select_land_sources_on_optimal_face(m, logger)
-        status = int(m.Status)
-        if output_dir and result['land_source_selection']:
-            selection_path = Path(output_dir) / 'Diagnostics' / 'land_source_selection.json'
-            selection_path.parent.mkdir(parents=True, exist_ok=True)
-            selection_path.write_text(json.dumps(result['land_source_selection'], indent=2), encoding='utf-8')
+        if status == gp.GRB.OPTIMAL:
+            result['land_source_selection'] = _select_land_sources_on_optimal_face(m, logger)
+            for stage in result['land_source_selection'].get('stages', []):
+                if stage['stage'] == 'other_land_buffer':
+                    result['other_land_buffer_priority'] = dict(area_ha=stage['area_ha'],
+                        status='optimal', priority='after_six_C_G_F_flows_at_fixed_primary_market')
+            status = int(m.Status)
+            if output_dir and result['land_source_selection']:
+                selection_path = Path(output_dir) / 'Diagnostics' / 'land_source_selection.json'
+                selection_path.parent.mkdir(parents=True, exist_ok=True)
+                selection_path.write_text(json.dumps(result['land_source_selection'], indent=2), encoding='utf-8')
+    except SolveBudgetExceeded as exc:
+        status = gp.GRB.TIME_LIMIT
+        logger.warning('[LINEAR] %s', exc)
+    if not response_options.uses_native_solver and solver_budget is not None:
+        result['solve_budget'] = solver_budget.audit()
+        m._nzf_cache['solve_budget_audit'] = result['solve_budget']
     result['status'] = status
     if getattr(m, 'SolCount', 0) > 0:
         try:
@@ -12295,39 +13650,54 @@ def solve_linear_regional(
         except Exception:
             pass
 
+    if status==gp.GRB.NUMERIC and enable_infeasible_iis:
+        # A numerical failure needs its actual equations, even when no IIS
+        # exists. Preserve both readable and full-precision solver formats.
+        diagnostic_dir=Path(output_dir) if output_dir else Path.cwd()
+        diagnostic_dir.mkdir(parents=True,exist_ok=True)
+        from solver_model_export import export_failure_model
+        result['numeric_model_exports'] = export_failure_model(m, diagnostic_dir/'linear_model_numeric.lp')
     if status in (gp.GRB.INF_OR_UNBD, gp.GRB.UNBOUNDED) and enable_infeasible_iis:
-        try:
-            if output_dir:
-                model_path = Path(output_dir) / "linear_model_inf_or_unbd.lp"
-            else:
-                model_path = Path("linear_model_inf_or_unbd.lp")
-            model_path.parent.mkdir(parents=True, exist_ok=True)
-            m.write(str(model_path))
-            logger.info(f"[LINEAR] 状态{status}模型已保存到: {model_path}")
-        except Exception as e:
-            logger.warning(f"[LINEAR] 无法保存状态{status}模型文件: {e}")
+        from solver_model_export import export_failure_model
+        model_path = (Path(output_dir) if output_dir else Path.cwd()) / 'linear_model_inf_or_unbd.lp'
+        result['failure_model_exports'] = export_failure_model(m, model_path)
+        logger.info(f"[LINEAR] Model with status {status} saved to: {model_path.with_suffix('.mps')}")
     
+    # Preserve optimization runtime separately from subsequent IIS diagnostics.
+    (getattr(m, '_nzf_cache', {}) or {}).update(primary_solver_runtime=(solver_budget.elapsed() if not response_options.uses_native_solver and solver_budget is not None else float(m.Runtime)),
+        primary_solver_status=int(status),primary_solver_solution_count=int(m.SolCount))
     # IIS analysis when the model is infeasible
     if status == gp.GRB.INFEASIBLE:
         if not enable_infeasible_iis:
-            logger.warning("[LINEAR] 模型不可行；batch mode 已关闭 LP/IIS 输出")
+            logger.warning("[LINEAR] Model infeasible; LP/IIS output is disabled in batch mode")
         else:
-            logger.warning("[LINEAR] 模型不可行，开始 IIS 分析...")
+            logger.warning("[LINEAR] Model infeasible; starting IIS analysis...")
             
             # Save the model for manual inspection before IIS analysis, which may fail due to numerical issues.
-            try:
-                if output_dir:
-                    model_path = Path(output_dir) / "linear_model_infeasible.lp"
-                else:
-                    model_path = Path("linear_model_infeasible.lp")
-                model_path.parent.mkdir(parents=True, exist_ok=True)
-                m.write(str(model_path))
-                logger.info(f"[LINEAR] 不可行模型已保存到: {model_path}")
-            except Exception as e:
-                logger.warning(f"[LINEAR] 无法保存模型文件: {e}")
+            from solver_model_export import export_failure_model
+            model_path = (Path(output_dir) if output_dir else Path.cwd()) / 'linear_model_infeasible.lp'
+            result['failure_model_exports'] = export_failure_model(m, model_path)
+            logger.info(f"[LINEAR] Infeasible model saved to: {model_path.with_suffix('.mps')}")
             
             try:
-                m.computeIIS()
+                saved_iis_params = {name:getattr(m.Params,name) for name in ('TimeLimit','Method','Presolve')}
+                try:
+                    m.Params.TimeLimit = response_options.response_iis_time_limit
+                    # The compatibility feasibility recheck leaves primal
+                    # simplex/presolve-off settings behind. Let the diagnostic
+                    # choose a suitable algorithm instead of inheriting them.
+                    m.Params.Method = -1
+                    m.Params.Presolve = -1
+                    m.computeIIS()
+                finally:
+                    m._nzf_cache['iis_diagnostic'] = {
+                        'status_after_diagnostic':int(m.Status),
+                        'time_limit_seconds':response_options.response_iis_time_limit,
+                        'runtime_seconds':float(m.Runtime)}
+                    for name,value in saved_iis_params.items():setattr(m.Params,name,value)
+                result['iis_minimal'] = bool(m.IISMinimal)
+                result['iis_time_limit_seconds'] = response_options.response_iis_time_limit
+                m._nzf_cache['iis_minimal'] = result['iis_minimal']
 
                 # Collect IIS constraints.
                 iis_constrs = []
@@ -12336,6 +13706,9 @@ def solve_linear_regional(
                 for c in m.getConstrs():
                     if c.IISConstr:
                         iis_constrs.append(c.ConstrName)
+                iis_general_constrs = [c.GenConstrName for c in m.getGenConstrs() if c.IISGenConstr]
+                result['iis_general_constrs'] = iis_general_constrs
+                iis_constrs.extend(iis_general_constrs)
 
                 for v in m.getVars():
                     if v.IISLB:
@@ -12343,7 +13716,7 @@ def solve_linear_regional(
                     if v.IISUB:
                         iis_bounds.append(f"{v.VarName} (upper bound)")
 
-                logger.error(f"[LINEAR] IIS 包含 {len(iis_constrs)} 个约束, {len(iis_bounds)} 个变量边界")
+                logger.error(f"[LINEAR] IIS contains {len(iis_constrs)} constraints, {len(iis_bounds)} variable bounds")
 
                 # Count IIS constraints by category.
                 iis_by_type = {}
@@ -12352,18 +13725,18 @@ def solve_linear_regional(
                     ctype = cname.split('[')[0] if '[' in cname else cname
                     iis_by_type[ctype] = iis_by_type.get(ctype, 0) + 1
 
-                logger.error("[LINEAR] IIS 约束类型统计:")
+                logger.error("[LINEAR] IIS constraint type summary:")
                 for ctype, count in sorted(iis_by_type.items(), key=lambda x: -x[1]):
-                    logger.error(f"  {ctype}: {count} 个")
+                    logger.error(f"  {ctype}: {count}")
 
                 # Show details of the first ten IIS constraints.
-                logger.error("[LINEAR] IIS 约束示例 (前20个):")
+                logger.error("[LINEAR] IIS constraint examples (first 20):")
                 for cname in iis_constrs[:20]:
                     logger.error(f"  - {cname}")
 
                 # Show IIS variable bounds.
                 if iis_bounds:
-                    logger.error("[LINEAR] IIS 变量边界 (前10个):")
+                    logger.error("[LINEAR] IIS variable bounds (first 10):")
                     for vname in iis_bounds[:10]:
                         logger.error(f"  - {vname}")
 
@@ -12417,26 +13790,26 @@ def solve_linear_regional(
 
                 # Aggregate by commodity-year.
                 comm_years = {(j, t) for _, j, t in (supply_keys | demand_keys | balance_keys | trade_pos | trade_neg | pc_ub | pc_lb)}
-                if comm_years:
-                    logger.error("[IIS-DIRECTION] 方向性诊断(供给过大/需求过大):")
+                if comm_years and not response_options.uses_native_solver:
+                    logger.error("[IIS-DIRECTION] Directional diagnosis (excess supply / excess demand):")
                     for j, t in sorted(comm_years):
                         pos_r = {r for (r, jj, tt) in trade_pos if jj == j and tt == t}
                         neg_r = {r for (r, jj, tt) in trade_neg if jj == j and tt == t}
                         ub_r = {r for (r, jj, tt) in pc_ub if jj == j and tt == t}
                         lb_r = {r for (r, jj, tt) in pc_lb if jj == j and tt == t}
                         if pos_r and not neg_r:
-                            reason = "需求过大/净进口受限"
+                            reason = "Excess demand / net import cap binding"
                         elif neg_r and not pos_r:
-                            reason = "供给过大/净出口受限"
+                            reason = "Excess supply / net export cap binding"
                         elif pos_r and neg_r:
-                            reason = "进出口上限同时触发(方向混合)"
+                            reason = "Both import and export caps binding (mixed direction)"
                         else:
                             if ub_r and not lb_r:
-                                reason = "供给不足(价格上界限制供给扩张)"
+                                reason = "Insufficient supply (upper price bound limits supply expansion)"
                             elif lb_r and not ub_r:
-                                reason = "供给过剩(价格下界限制供给下降)"
+                                reason = "Excess supply (lower price bound limits supply reduction)"
                             else:
-                                reason = "方向不明(无贸易上限、价格边界不明确)"
+                                reason = "Indeterminate direction (no binding trade cap or clear price bound)"
                         logger.error(
                             "  - item=%s year=%s | import_cap=%d export_cap=%d Pc_ub=%d Pc_lb=%d => %s",
                             j, t, len(pos_r), len(neg_r), len(ub_r), len(lb_r), reason
@@ -12444,7 +13817,8 @@ def solve_linear_regional(
 
                 # Check nutrition conflicts implicated by the IIS.
                 method = str(demand_method).lower()
-                if method in {'nutrition', 'nutrition_band', 'nutrition_anchor'} and nutrition_rhs:
+                if (not response_options.uses_native_solver and method in {'nutrition', 'nutrition_band', 'nutrition_anchor'}
+                        and nutrition_rhs):
                     cache = getattr(m, '_nzf_cache', {})
                     nutrition_map = cache.get('nutrition_demand_map', {}) or {}
                     nutrient_dict = cache.get('nutrient_per_unit_by_comm', {}) or {}
@@ -12522,13 +13896,21 @@ def solve_linear_regional(
                         iis_path = Path("linear_model_iis.ilp")
                     iis_path.parent.mkdir(parents=True, exist_ok=True)
                     m.write(str(iis_path))
-                    logger.info(f"[LINEAR] IIS 已保存到: {iis_path}")
+                    logger.info(f"[LINEAR] IIS saved to: {iis_path}")
                     result['iis_path'] = str(iis_path)
                 except Exception as e:
-                    logger.warning(f"[LINEAR] 无法保存 IIS 文件: {e}")
+                    logger.warning(f"[LINEAR] Failed to save IIS file: {e}")
+                else:
+                    from solver_model_export import replay_reported_conflict
+                    diagnostic = m._nzf_cache['iis_diagnostic']
+                    diagnostic['solver_reported_minimal'] = result['iis_minimal']
+                    remaining = response_options.response_iis_time_limit - diagnostic['runtime_seconds']
+                    diagnostic['exported_subsystem_replay'] = replay_reported_conflict(iis_path, remaining)
+                    logger.info('[LINEAR] IIS export replay: %s', diagnostic['exported_subsystem_replay'])
 
             except Exception as e:
-                logger.error(f"[LINEAR] IIS 分析失败: {e}")
+                m._nzf_cache.setdefault('iis_diagnostic', {})['diagnostic_error'] = str(e)
+                logger.error(f"[LINEAR] IIS analysis failed: {e}")
     
     if solver_result_is_extractable(
         status,
@@ -12597,6 +13979,16 @@ def solve_linear_regional(
             result['Pc'] = pc_rel
         result['Qs'] = {k: v.X * qty_scale for k, v in cache['Qs'].items()}
         result['Qd'] = {k: v.X * qty_scale for k, v in cache['Qd'].items()}
+        if cache.get('cotton_joint'):
+            from cotton_oilcrop_land import realized_joint_accounts
+            result['cotton_joint_accounts'] = realized_joint_accounts(cache['cotton_joint'], result['Qs'])
+            if output_dir:
+                pd.DataFrame(result['cotton_joint_accounts']).to_csv(Path(output_dir)/'cotton_joint_accounts.csv',index=False)
+        result['primary_product_surplus'] = {k: item['quantity'].X*qty_scale
+            for k,item in cache.get('primary_product_surplus',{}).get('items',{}).items()}
+        if cache.get('primary_product_surplus'):
+            from joint_product_surplus import export_primary_surplus
+            export_primary_surplus(m)
         result['seed_demand'] = {k: float(v.getValue()) * qty_scale for k,v in cache.get('seed_demand_expr_by_key',{}).items()}
         if output_dir and result['seed_demand']:
             pd.DataFrame([dict(region=k[0],commodity=k[1],year=k[2],seed_t=v)
@@ -12611,6 +14003,15 @@ def solve_linear_regional(
                     ref=(price_ref.get(key[1],1.) if use_rel else 1.)
                     result['Pc'][key]=ces_value(rec,'pd')*ref
                     if use_rel: result['Pc_rel'][key]=ces_value(rec,'pd')
+            result['world_price_closure'] = ces_state.get('price_closure','arithmetic_mean')
+            result['economic_price_feedback'] = cache.get('price_feedback',{}).get('mode','none')
+            result['market_feed_price_feedback'] = cache.get('price_feedback',{}).get('market_feed_price_feedback','none')
+            if cache.get('price_feedback'):
+                for label,field in [('producer_net_price','producer'),('export_source_price','export'),('national_import_price','imported')]:
+                    result[label]={key:float(var.X)*(price_ref.get(key[1],1.) if use_rel else 1.)
+                        for key,var in cache['price_feedback'][field].items() if isinstance(var,gp.Var) and key[2]>hist_end_year}
+            result['trade_export_source_reference_mode'] = ces_state.get('export_source_reference_mode','calibrated_only')
+            result['import_mass_factor'] = {key:float(pool['mass'].X) for key,pool in ces_state.get('source_pools',{}).items()}
             result['armington_method'] = ces_state.get('method','sequential_linearization')
             result['armington_converged'] = bool(ces_state.get('converged'))
             result['armington_iterations'] = ces_state['history']
@@ -12621,7 +14022,9 @@ def solve_linear_regional(
                                         for key,rec in ces_state['records'].items()}
             if output_dir:
                 rows = [dict(region=key[0], commodity=key[1], year=key[2],
-                             physical_demand_t=result['Qd'][key] + rec['bio']*qty_scale,
+                             physical_demand_t=(ces_value(rec,'qd') + rec['bio'])*qty_scale,
+                             primary_product_surplus_t=result['primary_product_surplus'].get(key, 0.),
+                             total_production_t=result['Qs'][key],
                              domestic_sales_t=rec['domestic'].X*qty_scale,
                              gross_imports_t=rec['imports'].X*qty_scale,
                              gross_exports_t=rec['exports'].X*qty_scale,
@@ -12629,16 +14032,45 @@ def solve_linear_regional(
                              consumer_price=result['consumer_price'][key], reference_status=rec['reference_status'],
                              domestic_price=ces_value(rec,'pd')*(price_ref.get(key[1],1.) if use_rel else 1.),
                              import_price=ces_value(rec,'pm')*(price_ref.get(key[1],1.) if use_rel else 1.),
+                             import_mass_factor=float(rec['source_pool']['mass'].X) if rec.get('source_pool') else 1.,
+                             import_price_unit='currency_per_import_index' if rec.get('source_pool') else 'currency_per_tonne',
+                             world_price_closure=ces_state.get('price_closure','arithmetic_mean'),
                              ces_method=ces_state.get('method','sequential_linearization'))
                         for key,rec in ces_state['records'].items()]
                 pd.DataFrame(rows).to_csv(Path(output_dir)/'Diagnostics'/'armington_sources.csv',index=False)
                 (Path(output_dir)/'Diagnostics'/'armington_iterations.json').write_text(
                     json.dumps(ces_state['history'],indent=2),encoding='utf-8')
 
+        result['human_food_demand'] = {key: var.X * qty_scale
+            for key, var in cache.get('human_food_quantity', {}).items()}
+        # Dense, physical-unit use accounts accompany HumanFood through country
+        # allocation and reporting. Explicit zero is distinct from unavailable.
+        food_keys = result['human_food_demand']
+        result['other_nonfood_demand'] = {key: float(cache.get('nutrition_residual_demand_map', {}).get(key, 0.))
+            for key in food_keys}
+        result['food_account_metadata'] = {'quantity_unit': 't',
+            'basis': 'solver_human_food', 'nonfood_accounts_complete': True}
         result['bioenergy_crop_demand'] = dict(cache.get('bioenergy_crop_demand_map', {}) or {})
+        processing = cache.get('bioenergy_first_processing', {})
+        if processing:
+            from bioenergy_regional_processing import extract_first_generation
+            result['bioenergy_crop_demand'].update({k:v.getValue()*qty_scale for k,v in processing['market_use'].items()})
+            result['bioenergy_processing_tdm'] = extract_first_generation(processing, qty_scale)
         result['energy_crop_land_requirement'] = _land_dict_out(
             cache.get('energy_crop_land_requirement_map', {}) or {}
         )
+        if cache.get('energy_crop_land_trade_state'):
+            from bioenergy_land_trade import extract_land_trade
+            trade_rows,area_map,validation=extract_land_trade(cache['energy_crop_land_trade_state'])
+            result['bioenergy_land_trade']=trade_rows
+            for key,area in area_map.items():
+                result['energy_crop_land_requirement'][key]=result['energy_crop_land_requirement'].get(key,0.)+area
+            result['bioenergy_land_trade_validation']=validation
+            if 'bioenergy_processing_tdm' in result:
+                destinations = cache['energy_crop_land_trade_state']['contract']['demand']
+                result['bioenergy_processing_tdm'].update({(r['country'],r['feedstock'],r['year']):r['consumption_tdm']
+                    for r in trade_rows if r['year']>2023 and (r['country'],r['feedstock'],r['year']) in destinations})
+            if not validation['passed']:raise ValueError('Dedicated biomass production/trade mass balance failed')
         feed_expr_map = cache.get('feed_demand_expr_by_key', {}) or {}
         if feed_expr_map:
             feed_result: Dict[Tuple[str, str, int], float] = {}
@@ -12664,6 +14096,10 @@ def solve_linear_regional(
             if feed_credit_result:
                 result['feed_credit'] = feed_credit_result
                 result['feed_demand_net_of_bioenergy_credit'] = feed_net_result
+        for account in ('feed_demand', 'seed_demand', 'feed_credit'):
+            block = result.setdefault(account, {})
+            for key in food_keys:
+                block.setdefault(key, 0.0)
         if cache.get('supply_curtailment'):
             result['supply_curtailment'] = {
                 k: v.X * qty_scale for k, v in cache.get('supply_curtailment', {}).items()
@@ -12678,6 +14114,15 @@ def solve_linear_regional(
         # Emissions results
         result['Eij'] = {k: v.X for k, v in cache.get('Eij', {}).items()}
         result['Cij'] = {k: v.X for k, v in cache.get('Cij', {}).items()}
+        for block, values in cache.get("historical_results", {}).items():
+            factor = qty_scale if block in {"Qs", "Qd", "excess", "shortage"} else 1.0
+            restored = {key: value * factor for key,value in values.items()}
+            if block == "Pc" and use_rel:
+                result.setdefault("Pc_rel", {}).update(values)
+                restored = {key: value * float(cache["price_ref_by_comm"].get(key[-2],1.0))
+                            for key,value in values.items()}
+            result.setdefault(block, {}).update(restored)
+        result["historical_as_constants"] = bool(cache.get("historical_as_constants"))
         result['base_cropland_demand'] = _land_dict_out(cache.get('base_cropland_demand', {}) or {})
         result['base_grassland_demand'] = _land_dict_out(cache.get('base_grassland_demand', {}) or {})
         result['base_cropland_demand_raw'] = _land_dict_out(cache.get('base_cropland_demand_raw', {}) or {})
@@ -12832,6 +14277,9 @@ def solve_linear_regional(
         result['nonforest_to_grassland'] = {
             k: _land_var_out(v) for k, v in cache.get('nonforest_to_grassland', {}).items()
         }
+        result['nonforest_to_forest'] = {
+            k: _land_var_out(v) for k, v in cache.get('nonforest_to_forest', {}).items()
+        }
         result['land_anchor_clip_cropland_by_region'] = _land_dict_out(
             cache.get('land_anchor_clip_cropland_by_region', {}) or {}
         )
@@ -12839,6 +14287,221 @@ def solve_linear_regional(
             cache.get('land_anchor_clip_grassland_by_region', {}) or {}
         )
         
+        from pasture_luc_accounts import final_gross_ledger
+        result['land_accounting_version']=cache['land_accounting_version']
+        result['other_natural_land_buffer_enabled'] = cache['other_natural_land_buffer_enabled']
+        result['afforestation_other_natural_enabled'] = cache['afforestation_other_natural_enabled']
+        result['national_land_area_ha'] = dict(cache['land_accounting_options'].get('national_land_area_ha',{}))
+        result['base_other_land_area'] = _land_dict_out(cache['base_other_land_area'])
+        result['other_land_actual_by_region_year'] = {k:_land_expr_out(v)
+            for k,v in cache['other_land_actual_expr_by_region_year'].items()}
+        if cache['forest_target_sources']:
+            rows = []
+            for (country,year,src), (_,_,flow,background,ordinary,extra,anchor,demand,stock,end) in cache['forest_target_sources'].items():
+                gross = (flow.X+background)*land_scale
+                if anchor is not None:
+                    endpoint_use = (demand.getValue() if hasattr(demand,'getValue') else float(demand))*land_scale
+                    endpoint_stock = end.getValue()*land_scale
+                    released_use = anchor*land_scale-endpoint_use
+                    released_stock = stock*land_scale-endpoint_stock
+                    usable = min(extra,max(0.,min(released_use,released_stock)))
+                else:
+                    released_use = released_stock = None
+                    usable = extra
+                limit = ordinary+usable
+                tol = cache['land_accounting_options']['atol_ha']+cache['land_accounting_options']['rtol']*max(gross,limit)
+                rows.append(dict(country=country,year=year,source=src,ordinary_cap_ha=ordinary,
+                    additional_screened_ha=extra,net_release_in_use_ha=released_use,
+                    net_release_in_stock_ha=released_stock,usable_cap_ha=limit,
+                    actual_to_forest_ha=gross,extra_used_ha=max(0.,gross-ordinary),passed=gross<=limit+tol))
+            audit = pd.DataFrame(rows)
+            if output_dir:
+                audit.to_csv(Path(output_dir)/'forest_target_source_audit.csv',index=False)
+            if not audit.passed.all():
+                raise ValueError('Forest target exceeds screened land or actual agricultural retirement: '
+                                 +audit.loc[~audit.passed].head().to_json(orient='records'))
+            result['forest_target_source_audit'] = rows
+        ledger, land_checks=final_gross_ledger(result,output_dir=output_dir,
+            atol=cache['land_accounting_options']['atol_ha'],rtol=cache['land_accounting_options']['rtol'])
+        result['land_gross_ledger']=ledger.to_dict('records')
+        result['land_balance_checks']=land_checks.to_dict('records')
+        if cache.get('luc_unit_coefficients') is not None:
+            from luc_cost_coefficients import affine_cost_at_solution, check_carbon_cost
+            carbon_checks=check_carbon_cost(ledger,cache['luc_unit_coefficients'],cache['land_accounting_options']['carbon_spec'],
+                prices=land_carbon_price_by_year,output_dir=output_dir)
+            result['luc_carbon_cost_checks']=carbon_checks.to_dict('records')
+            priced=affine_cost_at_solution(cache['luc_gross_cost_expression'])
+            recomputed=float(carbon_checks.cost.sum())
+            plantation_cost=0.
+            forest_rows=result.get('bioenergy_land_trade_validation',{}).get('plantation_sources',[])
+            if forest_rows and any((land_carbon_price_by_year or {}).values()):
+                from energy_plantations import rotation_adjustments
+                endpoints=pd.DataFrame(forest_rows).groupby(['country','source_class','year'],as_index=False)[['area_ha','production_tdm']].sum()
+                actual=rotation_adjustments(endpoints,cache['land_accounting_options']['carbon_spec'])
+                if cache['luc_unit_coefficients']['metric'] == 'discounted_annual':
+                    from energy_plantations import rotation_rental
+                    plantation_cost = float(rotation_rental(endpoints, cache['land_accounting_options']['carbon_spec'],
+                                                cache['luc_unit_coefficients']['schedule']).sum())
+                else:
+                    prices=actual.year.map(land_carbon_price_by_year).fillna(0.)
+                    plantation_cost=float((1000*actual.luc_adjustment_ktco2*prices).sum())
+                recomputed+=plantation_cost
+            cost_tolerance=1e-5+1e-9*max(abs(priced),abs(recomputed))
+            result['luc_objective_cost_check']=dict(objective_cost=priced,recomputed_cost=recomputed,plantation_adjustment_cost=plantation_cost,
+                residual=priced-recomputed,passed=abs(priced-recomputed)<=cost_tolerance)
+            if cache['luc_unit_coefficients']['metric'] == 'discounted_annual':
+                spec = cache['land_accounting_options']['carbon_spec']
+                schedule = cache['luc_unit_coefficients']['schedule']
+                forest_areas = ledger.loc[ledger.target.eq('F'), 'solver_area_ha']
+                # The plantation deduction can offset the full gross bill. Sum the
+                # signed native terms together before comparing with the hectare ledger.
+                operating = affine_cost_at_solution(cache['forest_management_cost'])
+                trade_state=cache.get('energy_crop_land_trade_state') or {}
+                energy_costs=trade_state.get('contract',{}).get('annual_cost_usd2017_ha',{})
+                energy_areas = [r['new_forest_ha'] for r in forest_rows
+                                if (r['country'],r['feedstock'],r['year']) in energy_costs]
+                from luc_cost_coefficients import forest_management_from_hectares
+                gross_units = []
+                for row in ledger.loc[ledger.target.eq('F')].itertuples():
+                    activity = cache[row.direction].get((row.country,row.year))
+                    gross_units.append((activity.X if activity is not None else 0.,row.solver_area_ha))
+                plantation_units = [
+                    (trade_state['forest_sources'][r['country'],r['feedstock'],r['source_class'],r['year']].X,
+                     r['new_forest_ha']) for r in forest_rows if r['source_class']!='F'
+                    and (r['country'],r['feedstock'],r['year']) in energy_costs]
+                expected = forest_management_from_hectares(gross_units,plantation_units,land_scale,
+                    spec['establishment_cost']*schedule.annuity_factor.iloc[0]+spec['recurring_cost'])
+                result['luc_objective_cost_check'].update(metric='discounted_annual', new_forest_ha=math.fsum(forest_areas),
+                    forest_management_cost=operating, recomputed_forest_management_cost=expected,
+                    new_energy_plantation_ha_with_cultivation_cost=math.fsum(energy_areas),
+                    product_proxy_tax=0., horizon_years=spec['horizon'], discount_rate=spec['discount_rate'])
+                if not math.isclose(operating,expected,rel_tol=1e-9,abs_tol=1e-5):
+                    raise ValueError(f'Forest establishment and management cost differs from realized hectares: '
+                                     f'{operating} versus {expected} USD2017/year')
+            feedback = cache.get('price_feedback') or {}
+            if output_dir and feedback.get('domestic_quote_bounds'):
+                quotes = []
+                for key, (net_cap, quote_cap) in feedback['domestic_quote_bounds'].items():
+                    producer = feedback['producer'][key]
+                    if not isinstance(producer, gp.Var) or not producer.VarName.startswith('Ps['):
+                        continue
+                    gross = feedback['domestic'][key].X
+                    quotes.append(dict(country=key[0], commodity=key[1], year=key[2],
+                        price_unit='relative_to_commodity_reference' if use_relative_price else 'currency_per_tonne',
+                        original_upper=net_cap, domestic_upper=quote_cap, producer_upper=producer.UB,
+                        domestic_price=gross, producer_price=producer.X,
+                        exceeds_original_domestic_upper=gross>net_cap+1e-8*max(1.,net_cap)))
+                pd.DataFrame(quotes).to_csv(Path(output_dir)/'land_carbon_market_price_bounds.csv',index=False)
+            if not result['luc_objective_cost_check']['passed']:
+                raise ValueError('Gross LUC cost in the objective differs from directional cohort accounting')
+            if output_dir:
+                (Path(output_dir)/'luc_objective_cost_check.json').write_text(json.dumps(result['luc_objective_cost_check'],indent=2),encoding='utf-8')
+        result['nonmarket_feed_requirement']={k:float(v.getValue()) for k,v in cache.get('nonmarket_feed_expressions',{}).items()}
+        nonmarket_policy=cache['land_accounting_options'].get('nonmarket_feed',{})
+        if nonmarket_policy.get('coproduct_policy')=='static_reference_shares':
+            # Reporting only: fixed recipe quantities have no processing,
+            # trade, allocation variables or future 2020-tonnage constraints.
+            static_rows=[]
+            for (r,l,t,kind,pool),coef in nonmarket_policy.get('coefficients',{}).items():
+                if t>hist_end_year and kind=='coproduct':
+                    static_rows.append(dict(country=r,livestock_commodity=l,year=t,pool=pool,
+                        feed_dm_kg=coef*float(cache['Qs'][r,l,t].X)*qty_scale,
+                        coefficient_kg_dm_per_t=coef,background_herd=False))
+            for (r,t,kind,pool),amount in nonmarket_policy.get('background',{}).items():
+                if t>hist_end_year and kind=='coproduct':
+                    static_rows.append(dict(country=r,livestock_commodity='BACKGROUND_TOTAL',year=t,pool=pool,
+                        feed_dm_kg=amount,coefficient_kg_dm_per_t=None,background_herd=True))
+            result['static_coproduct_allocation']=static_rows
+            if output_dir:
+                pd.DataFrame(static_rows,columns=['country','livestock_commodity','year','pool',
+                    'feed_dm_kg','coefficient_kg_dm_per_t','background_herd']).to_csv(
+                        Path(output_dir)/'static_coproduct_feed_actual.csv',index=False)
+        if cache.get('processing_feed_state'):
+            from processing_feed_supply import processing_feed_audit, audit_concentrate_allocation
+            policy = cache['land_accounting_options']['nonmarket_feed']['processing_feed']
+            checks, audit = audit_concentrate_allocation(cache['processing_feed_state'], policy['recipe'],
+                cache['Qs'], year=policy['recipe'].target_year, multipliers=policy['multipliers'], qty_scale=qty_scale)
+            result['processing_feed_nutrient_audit'] = audit
+            if output_dir:
+                checks.to_csv(Path(output_dir)/'processing_feed_nutrient_checks.csv',index=False)
+                (Path(output_dir)/'processing_feed_nutrient_audit.json').write_text(json.dumps(audit,indent=2),encoding='utf-8')
+            if not audit['passed']:
+                raise ValueError('Solved processing/feed allocation failed original physical nutrient or quality tolerances; see processing_feed_nutrient_checks.csv')
+            ps = policy['supply']
+            routes, pools = processing_feed_audit(cache['processing_feed_state'], ps, qty_scale=qty_scale)
+            result['processing_feed_routes'] = routes.to_dict('records')
+            result['processing_feed_pools'] = pools.to_dict('records')
+            materials=cache['land_accounting_options']['nonmarket_feed']['processing_feed']['recipe'].materials
+            actual=[]
+            for (i,t),var in cache['processing_feed_state']['variables'].items():
+                row=materials.loc[i];dm=float(var.getValue())*qty_scale
+                actual.append(dict(country=row.M49_Country_Code,livestock_commodity=row.livestock_commodity,
+                    material_row=i,material=row.material,source_kind=row.source_kind,source_item=row.source_item,
+                    year=t,feed_dm_t=dm,feed_commodity=row.feed_commodity,
+                    feed_t=dm/float(row.primary_commodity_DM_fraction) if row.source_kind=='commodity_feed' else None,
+                    background_herd=row.activity_type=='background'))
+            result['processing_feed_allocation']=actual
+            if output_dir:
+                routes.to_csv(Path(output_dir)/'processing_feed_routes_actual.csv',index=False)
+                pools.to_csv(Path(output_dir)/'processing_feed_pools_actual.csv',index=False)
+                pd.DataFrame(actual).to_csv(Path(output_dir)/'processing_feed_allocation_actual.csv',index=False)
+
+        result['cultivated_forage_land']={k:float(v.getValue())*land_scale for k,v in cache.get('forage_land_expressions',{}).items()}
+        grazing_rows=[]
+        for (r,t),origin in cache.get('grazing_origin_state',{}).items():
+            need=float(origin['original_need_kg'].getValue())
+            outside=float(origin['outside_used_kg'].getValue())
+            replacement=float(origin['replacement_tdm_scaled'].X)*origin['quantity_scale']*1000.
+            area=float(origin['additional_pasture_ha'].getValue())
+            if abs(need-outside-replacement)>1e-4+1e-9*abs(need):
+                raise ValueError('Solved grazing origin transfer does not conserve dry matter')
+            grazing_rows.append(dict(country=r,year=t,original_outside_feed_dm_kg=need,
+                retained_outside_feed_dm_kg=outside,replacement_pasture_dm_kg=replacement,
+                additional_pasture_ha=area,pasture_yield_kg_dm_ha=origin['pasture_yield_kg_per_ha']))
+        result['grazing_origin_allocation']=grazing_rows
+        if output_dir and grazing_rows:
+            pd.DataFrame(grazing_rows).to_csv(Path(output_dir)/'grazing_origin_allocation.csv',index=False)
+
+        if cache.get('joint_residue_state'):
+            from joint_residue_resources import joint_residue_audit
+            residue_audit=joint_residue_audit({'joint_residue_state':cache['joint_residue_state']})
+            if output_dir:residue_audit.to_csv(Path(output_dir)/'joint_residue_resource_actual.csv',index=False)
+            result['bioenergy_residue_joint_ledger']=residue_audit.to_dict('records')
+            if sci_residue_plan is not None:
+                from bioenergy_sci_residues import verify_portfolio
+                activity=[]
+                for (r,t,source),(region,var,caps) in cache['sci_activity_state'].items():
+                    tonnes=float(var.X)*qty_scale
+                    capacity=min(float(c.getValue()) for c in caps)*qty_scale
+                    if tonnes < -1e-5 or tonnes>capacity+1e-5+1e-9*abs(capacity):
+                        raise ValueError(f'Solved noncrop energy exceeds source availability: {r}/{t}/{source}')
+                    activity.append(dict(country=r,year=t,feedstock=source,region=region,
+                        capacity_tdm=capacity,capacity_ej=capacity*15e-9,used_tdm=tonnes,used_ej=tonnes*15e-9))
+                region_energy=verify_portfolio(sci_residue_plan,residue_audit,activity)
+                if activity:
+                    keys=['country','year','feedstock']
+                    offers=sci_residue_plan['offers'].set_index(keys)
+                    offers.update(pd.DataFrame(activity).set_index(keys))
+                    sci_residue_plan['offers']=offers.reset_index()
+                    actual=pd.Series({(a['country'],a['year'],a['feedstock']):a['used_tdm'] for a in activity})
+                    wood=land_accounting_options['bioenergy_wood_supply']
+                    rows=wood['detail']
+                    ix=pd.MultiIndex.from_frame(rows[['M49_Country_Code','year','feedstock']])
+                    mask=ix.isin(actual.index)
+                    from bioenergy_sci_residues import set_tonnes
+                    amounts=pd.Series(actual.reindex(ix[mask]).to_numpy(),index=rows.index[mask])
+                    cols=['energy_target_tj','feedstock_demand_t','feedstock_demand_tdm']
+                    rows.loc[mask,cols]=set_tonnes(rows[mask].copy(),amounts)[cols]
+                if output_dir:region_energy.to_csv(Path(output_dir)/'sci_residue_regional_actual.csv',index=False)
+                result['sci_residue_offer_rows']=sci_residue_plan['offers'].to_dict('records')
+                result['sci_residue_region_rows']=region_energy.to_dict('records')
+            result['bioenergy_residue_validation']={'passed':bool(residue_audit.passed.all()),'rows':len(residue_audit)}
+            if not result['bioenergy_residue_validation']['passed']:
+                raise ValueError('Solved joint residue mass exceeds sourced total-removal limits; see joint_residue_resource_actual.csv')
+
+        result['feed_origin_retained_cover']=[dict(country=r,year=t,land_class=cls,
+            slack_ha=float(constr.Slack)*land_scale) for (r,t,cls),constr in cache.get('feed_origin_land_constraints',{}).items()]
+
         # Abatement results
         abat_vars = cache.get('abatement_vars', {})
         result['abatement'] = {k: v.X for k, v in abat_vars.items()}
@@ -12889,30 +14552,71 @@ def solve_linear_regional(
             k: v.X for k, v in priced_abat_vars.items()
         }
 
-        if excluded_items:
-            sep = _predict_excluded_commodities(
-                nodes=nodes,
-                excluded_commodities=excluded_items,
-                years=years,
-                dict_v3_path=dict_v3_path,
-                population_by_country_year=population_by_country_year,
-                income_mult_by_country_year=income_mult_by_country_year,
-                hist_end_year=hist_end_year,
-                demand_method=demand_method,
-                nutrition_profile_xlsx=nutrition_profile_xlsx,
-                nutrition_profile_sheet=nutrition_profile_sheet,
-                nutrition_indicator=nutrition_indicator,
-                nutrition_use_baseyear_for_future=nutrition_use_baseyear_for_future,
-                tax_unit_adder=tax_unit_adder,
-                feed_reduction_by=feed_reduction_by,
-                waste_reduction_by=waste_reduction_by,
-                losses_ratio_by=losses_ratio_by,
-                use_relative_price=use_rel,
-                relative_price_bounds=relative_price_bounds,
-                price_bounds=cache.get('price_bounds', (1e-6, 1e6)),
-                price_bounds_mode=cache.get('price_bounds_mode', price_bounds_mode),
-                price_bounds_p0_mult=cache.get('price_bounds_p0_mult', price_bounds_p0_mult),
-            )
+        if excluded_items and status != gp.GRB.OPTIMAL:
+            result['excluded_prediction'] = dict(status='not_run',
+                reason='primary_solver_not_optimal', primary_status=int(status))
+        if excluded_items and status == gp.GRB.OPTIMAL:
+            if output_dir:
+                # Preserve the completed primary market before a separate predictor
+                # can fail. This point is not a full-pipeline acceptance certificate.
+                import csv
+                point_path = Path(output_dir) / 'primary_market_solution.csv'
+                with point_path.open('w', newline='', encoding='utf-8') as stream:
+                    writer = csv.writer(stream)
+                    writer.writerow(['variable', 'value'])
+                    writer.writerows((v.VarName, float(v.X)) for v in m.getVars())
+                (Path(output_dir) / 'primary_market_status.json').write_text(json.dumps(dict(
+                    status=int(m.Status), solution_count=int(m.SolCount),
+                    point=str(point_path), objective=float(m.ObjVal),
+                    validation=cache.get('response_validation'),
+                    land_selection=cache.get('land_source_selection_audit'),
+                    excluded_prediction='pending', formal_acceptance=False), indent=2), encoding='utf-8')
+            wood=(land_accounting_options or {}).get('bioenergy_wood_supply')
+            if wood:
+                if 'Roundwood' not in excluded_items:
+                    raise ValueError('Physical wood supply requires Roundwood in the independent market')
+                from bioenergy_wood_supply import clear_physical_wood_supply
+                sep=dict(Pc={},Qs={},Qd={},excluded_response_audit=[])
+                wood_detail=wood['detail'];wood_ledgers=[];wood_allocations=[]
+                activity=(land_accounting_options or {}).get('bioenergy_noncrop_activity')
+                if activity:
+                    from bioenergy_activity_supply import allocate_activity_supply
+                    yield_changes={(n.country,n.commodity,int(n.year)):float(n.Ymult) for n in nodes}
+                    wood_detail,activity_ledger=allocate_activity_supply(wood_detail,activity,result['Qs'],
+                        yield_changes,result.get('static_coproduct_allocation',[]),
+                        fixed_residue_targets=wood['contract'].fixed_residue_targets)
+                    result['bioenergy_activity_detail']=wood_detail.to_dict('records')
+                    result['bioenergy_activity_ledger']=activity_ledger.to_dict('records')
+                    result['bioenergy_activity_validation']=dict(passed=bool(activity_ledger.passed.all()),
+                        source_sha256=activity.sha256,
+                        scope='energy allocation from known gross subset and observed energy-use shares; not complete nonenergy inventory')
+                    if output_dir:activity_ledger.to_csv(Path(output_dir)/'bioenergy_noncrop_activity_audit.csv',index=False)
+
+                for wood_year in sorted(t for t in years if t>hist_end_year):
+                    year_kwargs=dict(separate_kwargs,years=[hist_end_year,wood_year])
+                    def predict_wood(partitions):
+                        return _predict_excluded_commodities(**year_kwargs,demand_partitions=partitions)
+                    wood_result=clear_physical_wood_supply(wood_detail,wood['contract'],predict_wood,
+                        year=wood_year,output_dir=str(Path(output_dir)/'Diagnostics'/('wood_'+str(wood_year))) if output_dir else None)
+                    wood_detail=wood_result['detail'];wood_ledgers.append(wood_result['ledger'])
+                    wood_allocations.append(wood_result['allocation_audit'])
+                    prediction=wood_result['prediction']
+                    for field in ('Pc','Qs','Qd','Pc_rel'):
+                        if field in prediction:sep.setdefault(field,{}).update(prediction[field])
+                    sep['excluded_response_audit'].extend(prediction['excluded_response_audit'])
+                result['bioenergy_wood_detail']=wood_detail.to_dict('records')
+                result['bioenergy_wood_ledger']=pd.concat(wood_ledgers,ignore_index=True).to_dict('records')
+                result['bioenergy_wood_allocation']=pd.concat(wood_allocations,ignore_index=True).to_dict('records')
+                result['bioenergy_wood_validation']=dict(passed=True,source_sha256=wood['contract'].sha256,
+                    basis='independent_roundwood_market_with_primary_conversion_and_pulp_bounded_coproduct')
+            else:
+                sep=_predict_excluded_commodities(**separate_kwargs)
+            if cotton_prediction:
+                for field, values in cotton_prediction.items():
+                    if field=='excluded_response_audit':
+                        sep.setdefault(field,[]).extend(values)
+                    else:
+                        sep.setdefault(field,{}).update(values)
             if sep:
                 result['excluded_commodities'] = excluded_items
                 result['Pc'].update(sep.get('Pc', {}))
@@ -12920,6 +14624,9 @@ def solve_linear_regional(
                     result.setdefault('Pc_rel', {}).update(sep.get('Pc_rel', {}))
                 result['Qs'].update(sep.get('Qs', {}))
                 result['Qd'].update(sep.get('Qd', {}))
+                result['excluded_response_audit'] = sep.get('excluded_response_audit', [])
+                if output_dir and result['excluded_response_audit']:
+                    pd.DataFrame(result['excluded_response_audit']).to_csv(Path(output_dir)/'excluded_response_residuals.csv',index=False)
         
         # Summary statistics
         total_supply = sum(result['Qs'].values())
@@ -12958,6 +14665,7 @@ def solve_linear_regional(
             qd=solver_qd,
             net_import=result.get('net_import', {}),
             bioenergy=result.get('bioenergy_crop_demand', {}),
+            primary_surplus=result.get('primary_product_surplus', {}),
             shortage=result.get('shortage', {}),
             excess=result.get('excess', {}),
             hist_end_year=hist_end_year,
@@ -13034,8 +14742,8 @@ def solve_linear_regional(
         energy_shortage_ratio = (total_energy_shortage / total_energy_supply * 100) if total_energy_supply > 0 else 0
         
         if enable_verbose_logging:
-            logger.info(f"[LINEAR] 总供给={total_supply:.2e} kt (跨{len(result['Qs'])}个区域-商品-年份), 总需求={total_demand:.2e} kt")
-            logger.info(f"[LINEAR] 总过剩(slack)={total_excess_slack:.2e} kt (跨{len(result['excess'])}个商品-年份), 总短缺(slack)={total_shortage_slack:.2e} kt")
+            logger.info(f"[LINEAR] Total supply={total_supply:.2e} kt (across {len(result['Qs'])} region-commodity-years), total demand={total_demand:.2e} kt")
+            logger.info(f"[LINEAR] Total excess(slack)={total_excess_slack:.2e} kt (across {len(result['excess'])} commodity-years), total shortage(slack)={total_shortage_slack:.2e} kt")
             logger.info(
                 "[LINEAR] raw Qs-Qd positive=%.2e kt, raw Qd-Qs positive=%.2e kt "
                 "(diagnostic only; includes trade/bioenergy effects)",
@@ -13052,9 +14760,9 @@ def solve_linear_regional(
                         gap,
                     )
             if nutrient_dict:
-                logger.info(f"[LINEAR] 能量供给={total_energy_supply:.2e} kcal, 能量短缺={total_energy_shortage:.2e} kcal ({energy_shortage_ratio:.1f}%)")
+                logger.info(f"[LINEAR] Energy supply={total_energy_supply:.2e} kcal, energy shortage={total_energy_shortage:.2e} kcal ({energy_shortage_ratio:.1f}%)")
                 logger.info(
-                    "[LINEAR] 能量需求(raw)=%.2e kcal, 能量需求(pos)=%.2e kcal, 能量需求(neg)=%.2e kcal",
+                    "[LINEAR] Energy demand (raw)=%.2e kcal, energy demand (pos)=%.2e kcal, energy demand (neg)=%.2e kcal",
                     total_energy_demand,
                     total_energy_demand_pos,
                     total_energy_demand_neg,
@@ -13073,7 +14781,7 @@ def solve_linear_regional(
                             pos,
                             neg,
                         )
-            logger.info(f"[LINEAR] 总排放={total_emissions:.2e} tCO2e (跨{len(result['Eij'])}个区域-商品-年份), 总减排={total_abatement:.2e} tCO2e, 减排成本={total_abat_cost:.2e} USD")
+            logger.info(f"[LINEAR] Total emissions={total_emissions:.2e} tCO2e (across {len(result['Eij'])} region-commodity-years), total abatement={total_abatement:.2e} tCO2e, abatement cost={total_abat_cost:.2e} USD")
             
         # If total shortage is unusually large, report the ten commodities with the largest shortages.
         if enable_verbose_logging and total_shortage_slack > 1e6:  # Shortage > 1 Mt
@@ -13123,7 +14831,7 @@ def solve_linear_regional(
             
             if shortage_by_comm:
                 top_shortages = sorted(shortage_by_comm.items(), key=lambda x: x[1], reverse=True)[:10]
-                logger.warning(f"[LINEAR]  总短缺={total_shortage_slack:.2e} ({shortage_ratio:.1f}%重量, {energy_shortage_ratio:.1f}%能量) 异常大！前10大短缺商品:")
+                logger.warning(f"[LINEAR] Total shortage={total_shortage_slack:.2e} ({shortage_ratio:.1f}% mass, {energy_shortage_ratio:.1f}% energy) is abnormally large. Top 10 shortage commodities:")
                 for j, val in top_shortages:
                     supply_j = supply_by_comm.get(j, 0)
                     ratio_j = (val / supply_j * 100) if supply_j > 0 else 0
@@ -13134,11 +14842,13 @@ def solve_linear_regional(
                     energy_ratio_j = (energy_short_j / energy_supply_j * 100) if energy_supply_j > 0 else 0
                     
                     if nutrient_dict and energy_short_j > 0:
-                        logger.warning(f"  - {j}: 短缺={val:.2e} kt ({ratio_j:.1f}%重量, {energy_ratio_j:.1f}%能量)")
+                        logger.warning(f"  - {j}: shortage={val:.2e} kt ({ratio_j:.1f}% mass, {energy_ratio_j:.1f}% energy)")
                     else:
-                        logger.warning(f"  - {j}: 短缺={val:.2e} kt, 供给={supply_j:.2e} kt, 占比={ratio_j:.1f}%")
+                        logger.warning(f"  - {j}: shortage={val:.2e} kt, supply={supply_j:.2e} kt, share={ratio_j:.1f}%")
     
-    if status in (gp.GRB.OPTIMAL, gp.GRB.SUBOPTIMAL, gp.GRB.TIME_LIMIT):
+    if status in (gp.GRB.OPTIMAL, gp.GRB.SUBOPTIMAL, gp.GRB.TIME_LIMIT) and m.SolCount > 0:
+        # A time limit can terminate without any incumbent. Slack/X are then
+        # undefined; preserve the rejected solver status rather than crashing.
         # Post-solve violation check (unscaled)
         if post_solve_violation_tol is not None:
             try:
@@ -13146,23 +14856,42 @@ def solve_linear_regional(
             except Exception:
                 tol_val = None
             if tol_val is not None and tol_val > 0:
+                from response_diagnostics import physical_linear_residuals, original_nutrition_values
+                nutrition_values=original_nutrition_values(m)
+                feed_tolerances = {row['account']: row['tolerance']
+                    for row in physical_linear_residuals(m)
+                    if row['equation'] == 'nonmarket_feed_capacity'}
                 max_violation, top_violations = _compute_max_violation(
-                    m,
-                    top_n=post_solve_violation_top_n,
+                    m, top_n=post_solve_violation_top_n,
+                    row_tolerances=feed_tolerances, default_tolerance=tol_val,
+                    original_row_values=nutrition_values,
                 )
+                normalized_violation = max((row['normalized_violation']
+                    for row in top_violations), default=0.)
+                result['postsolve_violation_check'] = dict(
+                    passed=normalized_violation <= 1.,
+                    maximum_normalized_violation=normalized_violation,
+                    feed_tolerance_basis='existing_original_tonne_physical_audit',
+                    feed_accounts=len(feed_tolerances),
+                    nutrition_basis='exact_signed_dot_product_of_original_nutrient_inputs',
+                    other_rows_and_bounds_absolute_tolerance=tol_val)
                 result['max_violation'] = max_violation
                 if top_violations:
                     result['violation_top'] = top_violations
                 # Explicit fail on nutrition constraint violations
                 nutri_max = 0.0
                 nutri_top: List[Dict[str, Any]] = []
+                from response_diagnostics import original_constraint_scales
+                row_scales = original_constraint_scales(m)
                 for c in m.getConstrs():
                     name = c.ConstrName
                     if not name.startswith("nutri["):
                         continue
                     sense = c.Sense
-                    rhs = float(c.RHS)
-                    slack = float(c.Slack)
+                    scale = row_scales.get(c.index, 1.)
+                    rhs = float(c.RHS) * scale
+                    solver_slack=float(c.Slack)*scale
+                    lhs,rhs,slack=nutrition_values[c.index]
                     if sense == '=':
                         violation = abs(slack)
                         lhs = rhs - slack
@@ -13184,6 +14913,7 @@ def solve_linear_regional(
                             'lhs': lhs,
                             'rhs': rhs,
                             'violation': violation,
+                            'solver_scaled_slack_original_units': solver_slack,
                         })
                 if nutri_top:
                     nutri_top.sort(key=lambda x: x['violation'], reverse=True)
@@ -13211,14 +14941,13 @@ def solve_linear_regional(
                         iis_path = _write_violation_iis(m, output_dir, tol_val)
                         if iis_path:
                             result['violation_iis_path'] = str(iis_path)
-                if max_violation > tol_val and status != gp.GRB.INFEASIBLE:
+                if normalized_violation > 1. and status != gp.GRB.INFEASIBLE:
                     result['status_raw'] = status
                     result['status'] = gp.GRB.NUMERIC
                     status = result['status']
                     logger.error(
-                        "[LINEAR] Post-solve violation %.6e exceeds tol %.6e; mark as NUMERIC",
-                        max_violation,
-                        tol_val,
+                        "[LINEAR] Post-solve maximum normalized violation %.6e exceeds 1; mark as NUMERIC",
+                        normalized_violation,
                     )
                     for item in top_violations[:10]:
                         logger.error(
@@ -13280,10 +15009,10 @@ def solve_linear_regional(
                 resid_path = _write_constraint_residuals(m, output_dir)
                 if resid_path:
                     logger.info(f"[LINEAR] constraint residuals written: {resid_path}")
-                qd_path = _write_demand_equation_check(m, output_dir, years_filter=diag_years)
+                qd_path = None if response_options.nonlinear else _write_demand_equation_check(m, output_dir, years_filter=diag_years)
                 if qd_path:
                     logger.info(f"[LINEAR] demand equation check written: {qd_path}")
-                qs_path = _write_supply_equation_check(m, output_dir, years_filter=diag_years)
+                qs_path = None if response_options.nonlinear else _write_supply_equation_check(m, output_dir, years_filter=diag_years)
                 if qs_path:
                     logger.info(f"[LINEAR] supply equation check written: {qs_path}")
                 bc_path = _write_balance_clear_diagnosis(m, output_dir, years_filter=diag_years)
@@ -13353,7 +15082,7 @@ def solve_linear_regional(
                 epsD_row_raw = {k: v for k, v in (data.get('epsD_row', {}) or {}).items() if k in cache.get('commodities', [])}
                 eps_d_val = float(eps_d_map.get((r, j, t), 0.0) or 0.0)
                 epsD_row_scaled = _scale_cross_terms(epsD_row_raw, cross_terms_scale)
-                epsD_row_limited = _limit_cross_terms(epsD_row_scaled, cross_terms_top_n)
+                epsD_row_limited = _limit_cross_terms(epsD_row_scaled, None if data.get('demand_cross_categories_selected') else cross_terms_top_n)
                 _, sum_cross_eps, _ = _normalize_cross_eps(epsD_row_limited, eps_d_val)
                 coeff = 1.0 - eps_d_val - float(sum_cross_eps)
                 logger.error(
@@ -13387,7 +15116,35 @@ def solve_linear_regional(
     result['status_name'] = solver_metadata['status_name']
     result['sol_count'] = sol_count
     result['has_solution'] = bool(solver_metadata['has_solution'])
-    result['runtime_seconds'] = runtime_seconds
+    result['runtime_seconds'] = (getattr(m, '_nzf_cache', {}) or {}).get('primary_solver_runtime',runtime_seconds)
+    from response_diagnostics import solver_quality_record
+    result['response_solver_quality'] = solver_quality_record(m)
+    if response_options.uses_native_solver:
+        result['runtime_seconds'] = result['response_solver_quality']['runtime_seconds']
+    if m.SolCount > 0:
+        from response_diagnostics import export_response_diagnostics
+        audited_quality = export_response_diagnostics(m)
+        if audited_quality is not None:
+            result['response_solver_quality'] = audited_quality
+        postcheck = result.get('postsolve_violation_check')
+        if postcheck is not None:
+            result['response_solver_quality']['postsolve_violation_check'] = postcheck
+            if not postcheck['passed']:
+                result['response_solver_quality']['accepted'] = False
+            if output_dir:
+                (Path(output_dir)/'solver_quality.json').write_text(
+                    json.dumps(result['response_solver_quality'],indent=2),encoding='utf-8')
+    elif output_dir:
+        (Path(output_dir)/'solver_quality.json').write_text(
+            json.dumps(result['response_solver_quality'],indent=2),encoding='utf-8')
+    if m._nzf_cache.get('land_accounting_options',{}).get('nonmarket_feed',{}).get('match_residues'):
+        from residue_feed_matching import market_snapshot
+        candidate = m._nzf_cache.get('residue_feed_trial_coordinates')
+        if m.SolCount > 0 or candidate:
+            result['residue_feed_snapshot'] = market_snapshot(m, None if m.SolCount else candidate)
+    if model_reuse is not None:
+        model_reuse.solved(m, result.get("status"))
+        result["model_reuse"] = dict(m._nzf_cache.get("model_reuse_event", {}))
     return result
 
 
@@ -13440,7 +15197,8 @@ def build_linear_model_cache(
     limit_reforestation_to_released_ag_land: bool = True,
     prevent_land_conversion_cycles: bool = True,
     reforestation_physical_cap_enabled: bool = True,
-    reforestation_max_forest_increase_ratio: Optional[float] = 0.30,
+    reforestation_max_forest_increase_ratio: Optional[float] = 0.30,  # retired compatibility argument
+    land_accounting_options: Optional[Dict[str, Any]] = None,
     cross_terms_top_n: Optional[int] = None,
     cross_terms_scale: Optional[float] = None,
     disable_production_cost_term: bool = True,
@@ -13449,6 +15207,7 @@ def build_linear_model_cache(
     supply_curtailment_enabled: bool = False,
     supply_curtailment_penalty: Optional[float] = None,
     zero_price_shutdown_enabled: bool = False,
+    response_options: Optional[ModelResponseOptions] = None,
 ) -> LinearModelCache:
     """
     Build the linear regional model and return its cache for Monte Carlo simulation.
@@ -13485,6 +15244,10 @@ def build_linear_model_cache(
     Returns:
         LinearModelCache object.
     """
+    options = resolve_model_options(locals(), resolved=response_options)
+    if options.uses_native_solver:
+        raise ValueError('Native constant-elasticity models cannot enter the linear RHS cache; rebuild each sample')
+    response_options = options
     logger = logging.getLogger(__name__)
     
     # Build the model.
@@ -13531,6 +15294,7 @@ def build_linear_model_cache(
         prevent_land_conversion_cycles=prevent_land_conversion_cycles,
         reforestation_physical_cap_enabled=reforestation_physical_cap_enabled,
         reforestation_max_forest_increase_ratio=reforestation_max_forest_increase_ratio,
+        land_accounting_options=land_accounting_options,
         cross_terms_top_n=cross_terms_top_n,
         cross_terms_scale=cross_terms_scale,
         disable_production_cost_term=disable_production_cost_term,
@@ -13539,7 +15303,9 @@ def build_linear_model_cache(
         supply_curtailment_enabled=supply_curtailment_enabled,
         supply_curtailment_penalty=supply_curtailment_penalty,
         zero_price_shutdown_enabled=zero_price_shutdown_enabled,
-    )
+    
+            response_options=response_options,
+        )
     
     # Extract the cache.
     c = m._nzf_cache
@@ -13614,8 +15380,8 @@ def build_linear_model_cache(
         tax_unit_adder=c.get('tax_unit_adder', {}),
     )
     
-    logger.info(f"[LINEAR_MC] 模型缓存构建完成: 变量={m.NumVars}, 约束={m.NumConstrs}")
-    logger.info(f"[LINEAR_MC] 区域数={len(c['regions'])}, 商品数={len(c['commodities'])}, 年份数={len(c['years'])}")
+    logger.info(f"[LINEAR_MC] Model cache built: vars={m.NumVars}, constrs={m.NumConstrs}")
+    logger.info(f"[LINEAR_MC] Regions={len(c['regions'])}, Commodities={len(c['commodities'])}, Years={len(c['years'])}")
     
     return cache
 
@@ -13642,11 +15408,12 @@ def apply_linear_sample_updates(
     Demand: Qd = a_d + b_d * Pc + sum(b_dj * Pc_j).
     
     Here a_s and a_d incorporate yield, temperature, population, and income effects.
-    MC updates modify these intercepts.
+    Demand MC updates scale all price coefficients and the price-only intercept,
+    while preserving feed, seed and other nonfood terms.
     
     Update rules:
-    1. Population multiplier: update demand intercept a_d (RHS).
-    2. Income multiplier: update demand intercept a_d (RHS).
+    1. Population multiplier: update demand own/cross slopes and price intercept.
+    2. Income multiplier: update demand own/cross slopes and price intercept.
     3. Yield multiplier: update supply intercept a_s (RHS).
     4. Temperature multiplier: update supply intercept a_s (RHS).
     5. Emission-factor multiplier: update the Qs coefficient in E_def.
@@ -13662,6 +15429,9 @@ def apply_linear_sample_updates(
         nutrition_rhs: Nutrition constraint RHS {(region, year): value}.
         land_limits: Land constraints {(region, year): value}.
     """
+    options = (getattr(cache.model, '_nzf_cache', {}) or {}).get('response_options')
+    if options is not None and options.uses_native_solver:
+        raise ValueError('Native constant-elasticity models cannot receive linear sample updates')
     from mc_sample_utils import validated_multipliers
 
     pop_mult_by_region = validated_multipliers(pop_mult_by_region, name='population')
@@ -13671,6 +15441,11 @@ def apply_linear_sample_updates(
     e0_mult_by_region_comm_proc = validated_multipliers(e0_mult_by_region_comm_proc, name='EF')
     m = cache.model
     cache_meta = getattr(m, '_nzf_cache', {}) or {}
+    fixed_zero_supply = cache_meta.get('fixed_zero_supply', ())
+    demand_plan = None
+    if pop_mult_by_region is not None or income_mult_by_region is not None:
+        from linear_demand_cache import plan_demand_updates
+        demand_plan = plan_demand_updates(m, population=pop_mult_by_region, income=income_mult_by_region)
     _clear_land_source_selection(m)
     hist_end_year = int(getattr(cache, 'hist_end_year', cache_meta.get('hist_end_year', 2020) or 2020))
     cross_terms_top_n = cache_meta.get('cross_terms_top_n')
@@ -13708,6 +15483,8 @@ def apply_linear_sample_updates(
     
     if yield_mult_by_region_comm is not None or temp_mult_by_region_comm is not None:
         for key, con in cache.constr_supply.items():
+            if key in fixed_zero_supply:
+                continue
             r, j, t = key
             
             Q0 = cache.Q0.get(key, 1.0)
@@ -13738,7 +15515,7 @@ def apply_linear_sample_updates(
             idx_data = cache.idx.get(key, {})
             epsS_row_raw = {k: v for k, v in (idx_data.get('epsS_row', {}) or {}).items() if k in cache.commodities}
             epsS_row_scaled = _scale_cross_terms(epsS_row_raw, cross_terms_scale)
-            epsS_row = _limit_cross_terms(epsS_row_scaled, cross_terms_top_n)
+            epsS_row = _limit_cross_terms(epsS_row_scaled, None if idx_data.get('supply_cross_categories_selected') else cross_terms_top_n)
 
             P0 = max(1e-6, float(P0 or 0.0))
             b_s_abs = Q0 * eps_s / P0
@@ -13803,102 +15580,11 @@ def apply_linear_sample_updates(
     # + Σ[ε_dj*D0_adj/P0j*(Pj-P0j)]
     # MC update: pop_effect_new = (pop_t * pop_mult / pop_base) ^ epsilon_pop.
     
-    if pop_mult_by_region is not None or income_mult_by_region is not None:
-        for key, con in cache.constr_demand.items():
-            r, j, t = key
-            
-            D0 = cache.D0.get(key, 1.0)
-            P0 = cache.P0.get(key, 1.0)
-            eps_d = cache.eps_d.get(key, 0.0)
-            eps_pop = cache.eps_pop.get(key, 0.0)
-            eps_inc = cache.eps_inc.get(key, 0.0)
-            pop_base = cache.pop_base.get(key, 1.0)
-            inc_base = cache.inc_base.get(key, 1.0)
-            
-            # Get multipliers.
-            p_mult = 1.0
-            i_mult = 1.0
-            if pop_mult_by_region:
-                p_mult = pop_mult_by_region.get(r, 1.0)
-            if income_mult_by_region:
-                i_mult = income_mult_by_region.get(r, 1.0)
-            
-            # Get original population and income ratios.
-            idx_data = cache.idx.get(key, {})
-            pop_t = float(idx_data.get('pop_t', pop_base) or pop_base)
-            inc_t = float(idx_data.get('inc_t', inc_base) or inc_base)
-            
-            # New population and income effects
-            pop_ratio_new = (pop_t * p_mult) / max(1e-9, pop_base)
-            inc_ratio_new = (inc_t * i_mult) / max(1e-9, inc_base)
-            pop_effect_new = pop_ratio_new ** eps_pop if eps_pop != 0 else 1.0
-            inc_effect_new = inc_ratio_new ** eps_inc if eps_inc != 0 else 1.0
-            
-            # Get cross-price elasticities.
-            epsD_row_raw = {k: v for k, v in (idx_data.get('epsD_row', {}) or {}).items() if k in cache.commodities}
-            epsD_row_scaled = _scale_cross_terms(epsD_row_raw, cross_terms_scale)
-            epsD_row_limited = _limit_cross_terms(epsD_row_scaled, cross_terms_top_n)
-            epsD_row, sum_cross_eps, _ = _normalize_cross_eps(epsD_row_limited, eps_d)
-            
-            # New adjusted D0
-            D0_adjusted_new = D0 * pop_effect_new * inc_effect_new
-            
-            # New intercept
-            P0 = max(1e-6, float(P0 or 0.0))
-            b_d_abs = D0_adjusted_new * eps_d / P0
-            b_d = b_d_abs
-            if use_relative_price:
-                price_ref_self = float(price_ref_by_comm.get(j, 1.0) or 1.0)
-                if not np.isfinite(price_ref_self) or price_ref_self <= 0:
-                    price_ref_self = 1.0
-                b_d = b_d_abs * price_ref_self
-            COEFF_THRESHOLD = 1e-6 * inv_qty_scale
-            if abs(b_d) < COEFF_THRESHOLD:
-                b_d = 0.0
+    if demand_plan is not None:
+        from linear_demand_cache import apply_demand_updates
+        apply_demand_updates(m, demand_plan)
 
-            price_wedge_self = _price_wedge_local(r, j, t)
-            cross_wedge_shift = 0.0
-            cross_const_offset_d = 0.0
-            if epsD_row:
-                for other_comm, cross_eps in epsD_row.items():
-                    if other_comm == j:
-                        continue
-                    other_base_key = (r, other_comm, hist_end_year)
-                    P0_other = cache.idx.get(other_base_key, {}).get('P0')
-                    if P0_other is None:
-                        other_key = (r, other_comm, t)
-                        P0_other = cache.idx.get(other_key, {}).get('P0', P0) or P0
-                    P0_other = max(1e-6, float(P0_other))
-                    b_cross_abs = D0_adjusted_new * float(cross_eps) / P0_other
-                    b_cross = b_cross_abs
-                    pc_other_base_for_offset = P0_other
-                    if use_relative_price:
-                        price_ref_other = float(price_ref_by_comm.get(other_comm, 1.0) or 1.0)
-                        if not np.isfinite(price_ref_other) or price_ref_other <= 0:
-                            price_ref_other = 1.0
-                        b_cross = b_cross_abs * price_ref_other
-                        pc_other_base_for_offset = P0_other / price_ref_other
-                    b_cross = _sanitize_cross_coef(
-                        b_cross,
-                        base_qty=D0_adjusted_new,
-                        cross_eps=float(cross_eps),
-                        use_relative_price=use_relative_price,
-                        ratio_tol=CROSS_COEF_RATIO_TOL,
-                    )
-                    if abs(b_cross) < COEFF_THRESHOLD:
-                        continue
-                    cross_const_offset_d += b_cross * pc_other_base_for_offset
-                    other_wedge = _price_wedge_local(r, other_comm, t)
-                    if other_wedge:
-                        cross_wedge_shift += b_cross * other_wedge
 
-            a_d_new = D0_adjusted_new * (1.0 - eps_d) - cross_const_offset_d
-            a_d_new += b_d * price_wedge_self + cross_wedge_shift
-            
-            # Update the constraint RHS.
-            con.RHS = a_d_new
-    
-    
     # 3. Update emissions definition constraints using emission-factor multipliers.
     
     # E_def: Eij = Σ(e0_p * Qs) - Σ(abatement)
@@ -13921,7 +15607,7 @@ def apply_linear_sample_updates(
             # Update the Qs coefficient.
             qs_var = cache.Qs.get(key)
             if qs_var is not None:
-                m.chgCoeff(con, qs_var, -new_sum_e0 * qty_scale)
+                m.chgCoeff(con, qs_var, 0.0 if key in fixed_zero_supply else -new_sum_e0 * qty_scale)
         
         # Also update coefficients in MACC abatement upper-bound constraints.
         for cap_key, cap_con in cache.abatement_caps.items():
@@ -13936,7 +15622,7 @@ def apply_linear_sample_updates(
             qs_var = cache.Qs.get((r, j, t))
             if qs_var is not None:
                 # MACC constraint: a - coeff * Qs <= 0; the coefficient is negative.
-                m.chgCoeff(cap_con, qs_var, -new_coeff)
+                m.chgCoeff(cap_con, qs_var, 0.0 if (r, j, t) in fixed_zero_supply else -new_coeff)
         
         # Update emissions coefficients in baseline abatement constraints as e0_mult changes.
         for req_key, req_con in cache.abatement_req_constr.items():
@@ -13949,16 +15635,18 @@ def apply_linear_sample_updates(
             new_coeff = float(e0p) * mult * qty_scale
             qs_var = cache.Qs.get((r, j, t))
             if qs_var is not None:
-                m.chgCoeff(req_con, qs_var, new_coeff)
+                m.chgCoeff(req_con, qs_var, 0.0 if (r, j, t) in fixed_zero_supply else new_coeff)
     
     
     # 4. Update nutrition constraint RHS values.
     
     if nutrition_rhs:
+        scales = cache_meta.get('nutrition_row_scale', {})
         for (r, t), con in cache.nutri_constr.items():
             rhs = nutrition_rhs.get((r, t))
             if rhs is not None:
-                con.RHS = float(rhs)
+                con.RHS = float(rhs) / scales.get((r, t), 1.)
+                cache_meta.setdefault('nutrition_rhs', {})[(r, t)] = float(rhs)
     
     
     # 5. Update land constraint RHS values.
@@ -14045,6 +15733,8 @@ def apply_linear_sample_updates(
         
         # New land carbon price
         for key, qs_var in cache.Qs.items():
+            if key in fixed_zero_supply:
+                continue
             r, j, t = key
             cp = float(land_cp_by_year.get(t, 0.0) or 0.0)
             if cp > 0:
@@ -14053,6 +15743,7 @@ def apply_linear_sample_updates(
                 if e_land > 0:
                     obj += cp * e_land * qty_scale * qs_var
         
+        _fold_fixed_objective_terms(m, {'updated_cost': obj})
         m.setObjective(obj, gp.GRB.MINIMIZE)
     
     # Update the model.
@@ -14082,12 +15773,15 @@ def run_linear_mc(
     population_by_country_year: Optional[Dict[Tuple[str, int], float]] = None,
     income_mult_by_country_year: Optional[Dict[Tuple[str, int], float]] = None,
     save_prefix: str = 'mc_linear_results',
-    time_limit_per_sample: float = 60.0,
+    time_limit_per_sample: Optional[float] = None,
     grassland_method: str = 'dynamic',
     slack_penalty: Optional[float] = 1e6,
     supply_curtailment_enabled: bool = False,
     supply_curtailment_penalty: Optional[float] = None,
     zero_price_shutdown_enabled: bool = False,
+    response_options: Optional[ModelResponseOptions] = None,
+    model_kwargs: Optional[Dict[str, Any]] = None,
+    demand_method: str = 'elasticity',
 ) -> pd.DataFrame:
     """
     Run Monte Carlo simulation with the linear regional model.
@@ -14113,6 +15807,28 @@ def run_linear_mc(
     Returns:
         DataFrame containing results for all samples.
     """
+    if model_kwargs is None:
+        raise ValueError('Conserved pasture/LUC Monte Carlo requires complete model_kwargs with reviewed land_accounting_options; use full per-sample rebuild, not the legacy fast cache')
+    response_options = resolve_model_options(locals(), resolved=response_options)
+    if response_options.uses_native_solver or response_options.demand_method != 'elasticity' or model_kwargs is not None:
+        from response_mc import run_regional_mc_rebuild
+        kwargs = dict(model_kwargs or {})
+        if time_limit_per_sample is not None:
+            kwargs['time_limit'] = time_limit_per_sample
+        kwargs.update(dict_v3_path=dict_v3_path, macc_path=macc_path,
+            land_carbon_price_by_year=land_carbon_price_by_year,
+            population_by_country_year=population_by_country_year,
+            income_mult_by_country_year=income_mult_by_country_year,
+            grassland_method=grassland_method, slack_penalty=slack_penalty,
+            supply_curtailment_enabled=supply_curtailment_enabled,
+            supply_curtailment_penalty=supply_curtailment_penalty,
+            zero_price_shutdown_enabled=zero_price_shutdown_enabled)
+        for field in ('use_relative_price','relative_price_bounds','price_bounds_mode',
+                      'price_bounds_p0_mult','price_bounds','cross_terms_top_n','cross_terms_scale'):
+            kwargs[field] = getattr(response_options,field)
+        return run_regional_mc_rebuild(nodes, commodities, years, specs_df, universe,
+            n_samples=n_samples, seed=seed, options=response_options,
+            model_kwargs=kwargs, save_prefix=save_prefix, solve=solve_linear_regional)
     from mc_bound_utils import draw_mc_multiplier
     from pathlib import Path
     if save_prefix:
@@ -14120,7 +15836,7 @@ def run_linear_mc(
 
     logger = logging.getLogger(__name__)
     
-    logger.info(f"[LINEAR_MC] 开始蒙特卡洛模拟: n_samples={n_samples}, seed={seed}")
+    logger.info(f"[LINEAR_MC] Starting Monte Carlo simulation: n_samples={n_samples}, seed={seed}")
     
     # Build the model cache.
     cache = build_linear_model_cache(
@@ -14137,7 +15853,9 @@ def run_linear_mc(
         supply_curtailment_enabled=supply_curtailment_enabled,
         supply_curtailment_penalty=supply_curtailment_penalty,
         zero_price_shutdown_enabled=zero_price_shutdown_enabled,
-    )
+    
+            response_options=response_options,
+        )
     cache_meta = getattr(cache.model, '_nzf_cache', {}) or {}
     try:
         qty_scale = float(cache_meta.get('qty_scale', 1.0) or 1.0)
@@ -14164,14 +15882,14 @@ def run_linear_mc(
     c_unit = 'Element unit' if 'Element unit' in df.columns else None
     
     if not all(c in df.columns for c in [c_elem, c_min, c_max]):
-        logger.warning("[LINEAR_MC] 规格表缺少必要列")
+        logger.warning("[LINEAR_MC] Spec table missing required columns")
         return pd.DataFrame()
     
     rng = np.random.default_rng(seed)
     recs = []
     
     for s in range(1, n_samples + 1):
-        logger.info(f"[LINEAR_MC] 样本 {s}/{n_samples}")
+        logger.info(f"[LINEAR_MC] Sample {s}/{n_samples}")
         
         # Build multiplier dictionaries for this sample.
         yield_mult: Dict[Tuple[str, str], float] = {}
@@ -14276,7 +15994,7 @@ def run_linear_mc(
             qs.index = ['median', 'p05', 'p95']
             qs.to_csv(f'{save_prefix}__summary.csv', encoding='utf-8-sig')
     
-    logger.info(f"[LINEAR_MC] 蒙特卡洛模拟完成: 成功样本={sum(1 for r in recs if r['status'] == gp.GRB.OPTIMAL)}/{n_samples}")
+    logger.info(f"[LINEAR_MC] Monte Carlo complete: optimal={sum(1 for r in recs if r['status'] == gp.GRB.OPTIMAL)}/{n_samples}")
     
     return out
 
@@ -14325,9 +16043,23 @@ def disaggregate_to_countries(
     feed_regional = regional_result.get('feed_demand', {}) or {}
     feed_credit_regional = regional_result.get('feed_credit', {}) or {}
     feed_net_regional = regional_result.get('feed_demand_net_of_bioenergy_credit', {}) or {}
+    food_components = {name: regional_result.get(name, {}) or {}
+        for name in ('human_food_demand', 'seed_demand', 'other_nonfood_demand')}
+    food_components_country = {name: {} for name in food_components}
     
+    processing_scope = []
+    processing_totals = defaultdict(float)
+    for node in nodes:
+        region = get_region(node.country, m49=getattr(node,'m49',None), dict_v3_path=dict_v3_path)
+        capacity = _processing_output_cap_t(node)
+        processing_scope.append(dict(region=region,commodity=node.commodity,year=node.year,
+            processing_output_bounded=capacity is not None))
+        if capacity is not None:processing_totals[(region,node.commodity,node.year)] += capacity
+    _check_processing_aggregation(pd.DataFrame(processing_scope))
+
     # 1. Calculate base-period country shares within each region.
     supply_shares: Dict[Tuple[str, str, int], Dict[str, float]] = {}
+    excluded_supply: Dict[Tuple[str, str, int], set] = defaultdict(set)
     demand_shares: Dict[Tuple[str, str, int], Dict[str, float]] = {}
     
     for n in nodes:
@@ -14337,7 +16069,9 @@ def disaggregate_to_countries(
         
         if key not in supply_shares:
             supply_shares[key] = {}
-        q0 = getattr(n, 'Q0', 0.0) or 0.0
+        scope_excluded = resident_production_excluded(getattr(n, 'meta', {}) or {})
+        if scope_excluded:excluded_supply[key].add(n.country)
+        q0 = 0.0 if scope_excluded else (getattr(n, 'Q0', 0.0) or 0.0)
         supply_shares[key][n.country] = supply_shares[key].get(n.country, 0.0) + q0
         
         if key not in demand_shares:
@@ -14354,6 +16088,8 @@ def disaggregate_to_countries(
     feed_country: Dict[Tuple[str, str, int], float] = {}
     feed_credit_country: Dict[Tuple[str, str, int], float] = {}
     feed_net_country: Dict[Tuple[str, str, int], float] = {}
+    surplus_regional = regional_result.get('primary_product_surplus', {})
+    surplus_country = {}
     
     for n in nodes:
         m49 = getattr(n, 'm49', None) or getattr(n, 'M49_Country_Code', None)
@@ -14372,7 +16108,22 @@ def disaggregate_to_countries(
         
         # Disaggregate supply.
         regional_key = (region, n.commodity, n.year)
-        if regional_key in Qs_regional:
+        scope_excluded = resident_production_excluded(getattr(n, 'meta', {}) or {})
+        processing_cap = _processing_output_cap_t(n)
+        if regional_key in Qs_regional and processing_cap is not None:
+            total_capacity = processing_totals[regional_key]
+            regional_processing = float(Qs_regional[regional_key])
+            if not np.isfinite(regional_processing) or regional_processing < -1e-6 or regional_processing > total_capacity+1e-6+1e-9*total_capacity:
+                raise ValueError('Regional processing result violates sourced capacity: '+str(regional_key))
+            share = processing_cap/total_capacity
+            Qs_country[country_key] = regional_processing*share
+            if regional_key in Eij_regional:Eij_country[country_key] = Eij_regional[regional_key]*share
+            if regional_key in Cij_regional:Cij_country[country_key] = Cij_regional[regional_key]*share
+        elif regional_key in Qs_regional and scope_excluded:
+            Qs_country[country_key] = 0.0
+            if regional_key in Eij_regional:Eij_country[country_key] = 0.0
+            if regional_key in Cij_regional:Cij_country[country_key] = 0.0
+        elif regional_key in Qs_regional:
             regional_Qs = Qs_regional[regional_key]
             total_Q0 = sum(supply_shares.get(key, {}).values())
             if total_Q0 > 1e-9:
@@ -14386,7 +16137,7 @@ def disaggregate_to_countries(
                 if regional_key in Cij_regional:
                     Cij_country[country_key] = Cij_regional[regional_key] * share
             else:
-                n_countries = len(supply_shares.get(key, {}))
+                n_countries = len(set(supply_shares.get(key, {})) - excluded_supply.get(key, set()))
                 if n_countries > 0:
                     Qs_country[country_key] = regional_Qs / n_countries
                     if regional_key in Eij_regional:
@@ -14394,6 +16145,22 @@ def disaggregate_to_countries(
                     if regional_key in Cij_regional:
                         Cij_country[country_key] = Cij_regional[regional_key] / n_countries
         
+        if regional_key in surplus_regional:
+            total_output = float(Qs_regional[regional_key])
+            surplus_country[country_key] = (float(surplus_regional[regional_key])
+                * Qs_country[country_key]/total_output if total_output > 0. else 0.)
+
+        # Use the identical total-use share for every food account component.
+        # This preserves both regional sums and country reporting identities;
+        # aggregate-region allocations remain explicitly labelled allocations.
+        if regional_key in Qd_regional:
+            weights = demand_shares.get(key, {})
+            total = sum(weights.values())
+            share = weights.get(n.country, 0.) / total if total > 1e-9 else (1. / len(weights) if weights else 0.)
+            for name, block in food_components.items():
+                if regional_key in block:
+                    food_components_country[name][country_key] = float(block[regional_key]) * share
+
         # Disaggregate demand.
         if regional_key in Qd_regional:
             regional_Qd = Qd_regional[regional_key]
@@ -14429,6 +16196,12 @@ def disaggregate_to_countries(
         'feed_demand': feed_country,
         'feed_credit': feed_credit_country,
         'feed_demand_net_of_bioenergy_credit': feed_net_country,
+        'primary_product_surplus': surplus_country,
+        'cotton_joint_accounts': regional_result.get('cotton_joint_accounts', []),
+        **food_components_country,
+        'food_account_metadata': {**(regional_result.get('food_account_metadata') or {}),
+            'allocation_basis': 'baseline_total_use_shares',
+            'country_resolved': all(len(shares) == 1 for shares in demand_shares.values())},
     }
 
 
@@ -14476,7 +16249,7 @@ def run_linear_regional_model(
     commodities: List[str],
     years: List[int],
     dict_v3_path: Optional[str] = None,
-    time_limit: float = 300.0,
+    time_limit: Optional[float] = None,
     # Emissions and abatement parameters
     macc_path: Optional[str] = None,
     land_carbon_price_by_year: Optional[Dict[int, float]] = None,
@@ -14500,8 +16273,14 @@ def run_linear_regional_model(
     price_wedge_by_region: Optional[Dict[str, float]] = None,
     market_clearing_mode: str = 'country_trade',
     armington_sigma_by_comm: Optional[Dict[Any, float]] = None,
+    world_price_closure: str = 'arithmetic_mean',
+    trade_export_source_reference_mode: str = 'calibrated_only',
+    armington_source_sigma_by_comm: Optional[Dict[str, float]] = None,
     trade_base_net_import: Optional[Dict[Tuple[str, str], float]] = None,
     trade_base_volume: Optional[Dict[Tuple[str, str], float]] = None,
+    trade_observed_reference: Optional[pd.DataFrame] = None,
+    trade_future_import_share_floor: Optional[Dict[Tuple[str, str, int], float]] = None,
+    trade_export_capacity_additions: Optional[List[Dict[str, Any]]] = None,
     trade_cap_ratio: Any = None,
     armington_trade_scale: Optional[float] = None,
     qty_scale: float = 1.0,
@@ -14523,7 +16302,7 @@ def run_linear_regional_model(
     logger = logging.getLogger(__name__)
     
     # 1. Solve the regional model.
-    logger.info("[LINEAR] 步骤 1: 求解区域模型...")
+    logger.info("[LINEAR] Step 1: solving regional model...")
     regional_result = solve_linear_regional(
         nodes=nodes,
         commodities=commodities,
@@ -14540,8 +16319,14 @@ def run_linear_regional_model(
         price_wedge_by_region=price_wedge_by_region,
         market_clearing_mode=market_clearing_mode,
         armington_sigma_by_comm=armington_sigma_by_comm,
+        world_price_closure=world_price_closure,
+        trade_export_source_reference_mode=trade_export_source_reference_mode,
+        armington_source_sigma_by_comm=armington_source_sigma_by_comm,
         trade_base_net_import=trade_base_net_import,
         trade_base_volume=trade_base_volume,
+        trade_observed_reference=trade_observed_reference,
+        trade_future_import_share_floor=trade_future_import_share_floor,
+        trade_export_capacity_additions=trade_export_capacity_additions,
         trade_cap_ratio=trade_cap_ratio,
         armington_trade_scale=armington_trade_scale,
         qty_scale=qty_scale,
@@ -14559,11 +16344,11 @@ def run_linear_regional_model(
     
     status = regional_result.get('status')
     if status not in (gp.GRB.OPTIMAL, gp.GRB.SUBOPTIMAL, gp.GRB.TIME_LIMIT):
-        logger.warning(f"[LINEAR] 求解失败，状态={status}")
+        logger.warning(f"[LINEAR] Solve failed, status={status}")
         return {'status': status, 'regional_result': regional_result, 'country_result': None}
     
     # 2. Disaggregate to countries.
-    logger.info("[LINEAR] 步骤 2: 分解到国家级...")
+    logger.info("[LINEAR] Step 2: disaggregating to country level...")
     country_result = disaggregate_to_countries(
         nodes=nodes,
         regional_result=regional_result,
@@ -14572,10 +16357,10 @@ def run_linear_regional_model(
     
     # 3. Apply results to nodes.
     if apply_to_nodes:
-        logger.info("[LINEAR] 步骤 3: 应用结果到节点...")
+        logger.info("[LINEAR] Step 3: applying results to nodes...")
         apply_results_to_nodes(nodes, country_result)
     
-    logger.info("[LINEAR] 完成！")
+    logger.info("[LINEAR] Complete.")
     
     return {
         'status': status,
@@ -14592,7 +16377,7 @@ def solve_with_grassland_iteration(
     nodes: List[Any],
     commodities: List[str],
     years: List[int],
-    time_limit: float = 300.0,
+    time_limit: Optional[float] = None,
     dict_v3_path: Optional[str] = None,
     output_dir: Optional[str] = None,
     gurobi_log_path: Optional[str] = None,
@@ -14608,8 +16393,14 @@ def solve_with_grassland_iteration(
     price_wedge_by_region: Optional[Dict[str, float]] = None,
     market_clearing_mode: str = 'country_trade',
     armington_sigma_by_comm: Optional[Dict[Any, float]] = None,
+    world_price_closure: str = 'arithmetic_mean',
+    trade_export_source_reference_mode: str = 'calibrated_only',
+    armington_source_sigma_by_comm: Optional[Dict[str, float]] = None,
     trade_base_net_import: Optional[Dict[Tuple[str, str], float]] = None,
     trade_base_volume: Optional[Dict[Tuple[str, str], float]] = None,
+    trade_observed_reference: Optional[pd.DataFrame] = None,
+    trade_future_import_share_floor: Optional[Dict[Tuple[str, str, int], float]] = None,
+    trade_export_capacity_additions: Optional[List[Dict[str, Any]]] = None,
     trade_cap_region_volume: Optional[Dict[Tuple[str, str], float]] = None,
     trade_cap_region_map: Optional[Dict[Any, str]] = None,
     trade_cap_ratio: Any = None,
@@ -14659,7 +16450,8 @@ def solve_with_grassland_iteration(
     limit_reforestation_to_released_ag_land: bool = True,
     prevent_land_conversion_cycles: bool = True,
     reforestation_physical_cap_enabled: bool = True,
-    reforestation_max_forest_increase_ratio: Optional[float] = 0.30,
+    reforestation_max_forest_increase_ratio: Optional[float] = 0.30,  # retired compatibility argument
+    land_accounting_options: Optional[Dict[str, Any]] = None,
     ruminant_intake_cap: Optional[Dict[Tuple[str, int], float]] = None,
     ruminant_commodities: Optional[List[str]] = None,
     luc_opt_mode: str = 'explicit',
@@ -14725,6 +16517,8 @@ def solve_with_grassland_iteration(
     cost_strategy_metadata: Optional[Mapping[str, Mapping[str, Any]]] = None,
     post_solve_violation_tol: Optional[float] = 1e-6,
     post_solve_violation_top_n: int = 20,
+    response_options: Optional[ModelResponseOptions] = None,
+    solver_budget: Optional[SolveBudget] = None,
 ) -> Dict:
     """
     Approach B: iterative solving with grassland area as an exogenous parameter.
@@ -14758,7 +16552,9 @@ def solve_with_grassland_iteration(
         - 'grassland_history': Grassland area at each iteration.
     """
     logger = logging.getLogger(__name__)
-    logger.info(f"[GRASSLAND_ITER] 开始方案B迭代求解（最大迭代次数={max_iterations}，收敛容差={convergence_tolerance*100:.1f}%）")
+    if solver_budget is None:
+        solver_budget = SolveBudget(time_limit)
+    logger.info(f"[GRASSLAND_ITER] Starting Approach B iterative solve (max_iterations={max_iterations}, tolerance={convergence_tolerance*100:.1f}%)")
     
     # Initialize grassland area.
     grass_area_current = dict(grass_area_by_region_year_initial or {})
@@ -14768,7 +16564,7 @@ def solve_with_grassland_iteration(
     converged = False
     
     for iteration in range(1, max_iterations + 1):
-        logger.info(f"\n[GRASSLAND_ITER] ===== 迭代 {iteration}/{max_iterations} =====")
+        logger.info(f"\n[GRASSLAND_ITER] ===== Iteration {iteration}/{max_iterations} =====")
         
         # Solve the linear model using current grassland area.
         result = solve_linear_regional(
@@ -14776,6 +16572,7 @@ def solve_with_grassland_iteration(
             commodities=commodities,
             years=years,
             time_limit=time_limit,
+            solver_budget=solver_budget,
             dict_v3_path=dict_v3_path,
             output_dir=output_dir,
             gurobi_log_path=gurobi_log_path,
@@ -14791,8 +16588,14 @@ def solve_with_grassland_iteration(
             price_wedge_by_region=price_wedge_by_region,
             market_clearing_mode=market_clearing_mode,
             armington_sigma_by_comm=armington_sigma_by_comm,
+            world_price_closure=world_price_closure,
+            trade_export_source_reference_mode=trade_export_source_reference_mode,
+            armington_source_sigma_by_comm=armington_source_sigma_by_comm,
             trade_base_net_import=trade_base_net_import,
             trade_base_volume=trade_base_volume,
+            trade_observed_reference=trade_observed_reference,
+            trade_future_import_share_floor=trade_future_import_share_floor,
+            trade_export_capacity_additions=trade_export_capacity_additions,
             trade_cap_region_volume=trade_cap_region_volume,
             trade_cap_region_map=trade_cap_region_map,
             trade_cap_ratio=trade_cap_ratio,
@@ -14848,6 +16651,7 @@ def solve_with_grassland_iteration(
             prevent_land_conversion_cycles=prevent_land_conversion_cycles,
             reforestation_physical_cap_enabled=reforestation_physical_cap_enabled,
             reforestation_max_forest_increase_ratio=reforestation_max_forest_increase_ratio,
+            land_accounting_options=land_accounting_options,
             ruminant_intake_cap=ruminant_intake_cap,
             ruminant_commodities=ruminant_commodities,
             max_growth_rate_per_period=max_growth_rate_per_period,
@@ -14897,25 +16701,27 @@ def solve_with_grassland_iteration(
             cost_strategy_metadata=cost_strategy_metadata,
             post_solve_violation_tol=post_solve_violation_tol,
             post_solve_violation_top_n=post_solve_violation_top_n,
+        
+            response_options=response_options,
         )
         
         if result['status'] != 2:  # Not OPTIMAL
-            logger.warning(f"[GRASSLAND_ITER] 迭代{iteration}未达到最优状态（status={result['status']}），终止迭代")
+            logger.warning(f"[GRASSLAND_ITER] Iteration {iteration} did not reach OPTIMAL (status={result['status']}); stopping iterations")
             result['iterations'] = iteration
             result['converged'] = False
             result['grassland_history'] = grass_area_history
             return result
         
         objective_current = result.get('objective', 0.0)
-        logger.info(f"[GRASSLAND_ITER] 迭代{iteration}完成，目标函数={objective_current:.2f}")
+        logger.info(f"[GRASSLAND_ITER] Iteration {iteration} complete, objective={objective_current:.2f}")
         
         # Check objective convergence.
         obj_change = None
         if objective_prev is not None:
             obj_change = abs(objective_current - objective_prev) / max(abs(objective_prev), 1e-6)
-            logger.info(f"[GRASSLAND_ITER] 目标函数变化: {obj_change*100:.3f}%")
+            logger.info(f"[GRASSLAND_ITER] Objective change: {obj_change*100:.3f}%")
             if obj_change < convergence_tolerance:
-                logger.info(f"[GRASSLAND_ITER]  目标函数收敛（变化 < {convergence_tolerance*100:.1f}%）")
+                logger.info(f"[GRASSLAND_ITER] Objective converged (change < {convergence_tolerance*100:.1f}%)")
                 converged = True
         
         # Calculate new grassland demand from optimized results.
@@ -14964,7 +16770,7 @@ def solve_with_grassland_iteration(
             grass_req_df = feed_outputs.grass_requirement
             
             if grass_req_df.empty:
-                logger.warning(f"[GRASSLAND_ITER] 迭代{iteration}：未计算到grassland需求，使用旧值")
+                logger.warning(f"[GRASSLAND_ITER] Iteration {iteration}: no grassland demand computed; keeping previous values")
                 grass_area_new = dict(grass_area_current)
             else:
                 # Aggregate to regions.
@@ -15001,10 +16807,10 @@ def solve_with_grassland_iteration(
             if grass_changes:
                 max_grass_change = max(grass_changes)
                 avg_grass_change = sum(grass_changes) / len(grass_changes)
-                logger.info(f"[GRASSLAND_ITER] Grassland变化: max={max_grass_change*100:.3f}%, avg={avg_grass_change*100:.3f}%")
+                logger.info(f"[GRASSLAND_ITER] Grassland change: max={max_grass_change*100:.3f}%, avg={avg_grass_change*100:.3f}%")
                 
                 if max_grass_change < convergence_tolerance and converged:
-                    logger.info(f"[GRASSLAND_ITER]  Grassland和目标函数均收敛，迭代完成")
+                    logger.info(f"[GRASSLAND_ITER] Both grassland and objective converged; iterations complete")
                     result['iterations'] = iteration
                     result['converged'] = True
                     result['grassland_history'] = grass_area_history
@@ -15018,7 +16824,7 @@ def solve_with_grassland_iteration(
             max_pct = f"{max_grass_change*100:.3f}%" if max_grass_change is not None else "N/A"
             avg_pct = f"{avg_grass_change*100:.3f}%" if avg_grass_change is not None else "N/A"
             logger.info(
-                f"[GRASSLAND_ITER] 摘要: iter={iteration}, obj_change={obj_pct}, "
+                f"[GRASSLAND_ITER] Summary: iter={iteration}, obj_change={obj_pct}, "
                 f"grass_max={max_pct}, grass_avg={avg_pct}, converged={converged}"
             )
             
@@ -15028,14 +16834,14 @@ def solve_with_grassland_iteration(
             objective_prev = objective_current
             
         except Exception as e:
-            logger.error(f"[GRASSLAND_ITER] 迭代{iteration}：计算新grassland失败: {e}")
+            logger.error(f"[GRASSLAND_ITER] Iteration {iteration}: failed to compute new grassland area: {e}")
             import traceback
             traceback.print_exc()
             # Continue using previous grassland values.
             grass_area_history.append(dict(grass_area_current))
     
     # Maximum iterations reached
-    logger.warning(f"[GRASSLAND_ITER]  达到最大迭代次数{max_iterations}，未完全收敛")
+    logger.warning(f"[GRASSLAND_ITER] Reached max iterations ({max_iterations}) without full convergence")
     result['iterations'] = max_iterations
     result['converged'] = False
     result['grassland_history'] = grass_area_history
@@ -15050,7 +16856,7 @@ if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format='%(asctime)s [%(levelname)s] %(message)s')
     
     # Create test data.
-    from dataclasses import dataclass
+    from dataclasses import dataclass, replace
     
     @dataclass
     class MockNode:
@@ -15085,13 +16891,18 @@ if __name__ == "__main__":
                     D0=1000 + np.random.rand() * 500,
                 ))
     
-    print(f"测试节点数: {len(nodes)}")
+    print(f"Test node count: {len(nodes)}")
     
     # Solve.
     result = solve_linear_regional(nodes, test_commodities, test_years, time_limit=60)
     
-    print(f"\n状态: {result['status']}")
+    print(f"\nStatus: {result['status']}")
     if 'Pc' in result:
-        print("\n价格结果:")
+        print("\nPrice results:")
         for (j, t), p in sorted(result['Pc'].items()):
             print(f"  {j}, {t}: {p:.2f}")
+
+
+def solve_regional_model(*args, response_options=None, **kwargs):
+    """Unified public entry; solve_linear_regional remains a compatible wrapper."""
+    return solve_linear_regional(*args, response_options=response_options, **kwargs)

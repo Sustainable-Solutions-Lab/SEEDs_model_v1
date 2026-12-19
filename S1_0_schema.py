@@ -5,6 +5,7 @@ S1.0_schema: Basic data structures; PROCESSES comes from dict_v3 rather than har
 from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
+from run_settings import settings as get_setting
 
 @dataclass
 class Node:
@@ -50,6 +51,8 @@ class Universe:
     item_cat2_by_commodity: Dict[str, str] = field(default_factory=dict)
     ssp_region_by_country: Dict[str, str] = field(default_factory=dict)
 
+    region_agg2_by_country: Dict[str, str] = field(default_factory=dict)
+
     def __post_init__(self) -> None:
         """Build reverse M49->country lookup when not provided explicitly."""
         if not self.country_by_m49 and self.m49_by_country:
@@ -87,12 +90,11 @@ class Universe:
 
 @dataclass
 class ScenarioConfig:
-    years_hist_start: int = 2010
-    years_hist_end: int = 2020
-    years_future: List[int] = field(default_factory=lambda: [2080])  # Restore execution for 2080 only.
-  # years_future: List[int] = field(default_factory=lambda: [2030, 2040, 2050, 2060, 2070, 2080])
-    feed_efficiency: float = 1.0
-    seed_rate_default: float = 0.05
+    years_hist_start: int = get_setting("scenario", "years_hist_start")
+    years_hist_end: int = get_setting("scenario", "years_hist_end")
+    years_future: List[int] = field(default_factory=lambda: get_setting("scenario", "years_future"))
+    feed_efficiency: float = get_setting("scenario", "feed_efficiency")
+    seed_rate_default: float = get_setting("scenario", "seed_rate_default")
 
 @dataclass
 class ScenarioData:

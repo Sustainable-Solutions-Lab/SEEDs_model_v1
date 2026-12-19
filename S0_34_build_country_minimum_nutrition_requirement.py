@@ -5,7 +5,7 @@ Build country/region nutrition indicators using dict_v3.xlsx (region sheet) as t
 - MDER (kcal/cap/day): FAO ESS "MinimumDietaryEnergyRequirement_en.xls" (3-year windows)
 - protein_g_cap_day & fat_g_cap_day (g/cap/day): FAOSTAT bulk (Food Security Data) latest 3-year window
 
-Input (region info): ../../src/dict_v3.xlsx, sheet "region"
+Input (region info): Code/input/Model_config/dict_v3.xlsx, sheet "region"
 Expected columns (flexible):
   - M49 code: one of ["M49_Country_Code", "Area Code (M49)", "Area Code"]
   - ISO3: one of ["ISO3 Code", "ISO3"]
@@ -14,6 +14,7 @@ Output: /mnt/data/region_with_MDER_protein_fat.xlsx by default
 """
 
 from __future__ import annotations
+from config_paths import get_data_path
 
 import argparse
 import os
@@ -26,6 +27,7 @@ from typing import Dict, Iterable, List, Optional, Set, Tuple
 import numpy as np
 import pandas as pd
 import requests
+from config_paths import get_src_base
 
 
 # URLs
@@ -488,7 +490,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument(
         "--dict",
-        default=str((Path(__file__).resolve().parent / "../../src/dict_v3.xlsx").resolve()),
+        default=str((Path(get_data_path('dict_v3_path'))).resolve()),
         help="Path to dict_v3.xlsx",
     )
     ap.add_argument("--sheet", default="region", help="Sheet name for region info")

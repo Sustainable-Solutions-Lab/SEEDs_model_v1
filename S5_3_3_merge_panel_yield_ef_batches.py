@@ -6,6 +6,7 @@ runs_diag/. Batch-level summary CSV files are the source of truth for the merged
 outputs; keeping run directories in place avoids large duplicate result trees.
 """
 from __future__ import annotations
+from response_identity import validate_batch_response_directories
 
 import argparse
 import gc
@@ -23,20 +24,9 @@ from S5_cost_summary_outputs import write_sensitivity_cost_summaries
 INVALID_TOTAL_CO2EQ_GT_VALUES = (1.264874,)
 
 
-CONFIG = {
-    "output_dir": "",  # empty -> <NZF_OUTPUT_DIR>/Panel_Yield_EF
-    "resubmit_command": "bash submit_sbatch_S5_3_1_panel_yield_ef.sh",
-    "data_summary_command": "python S5_3_2_panel_data_summary.py",
-    "merge_chunksize": 50000,
-    "batch_tag_log_limit": 12,
-    "stream_detail_dedup": False,
-    "batch": {
-        "total_batches": 0,  # 0 -> auto-detect existing batch dirs under batches/
-        "batch_tags": [],
-        "batches_subdir": "batches",
-        "strict": True,
-    },
-}
+from run_settings import workflow_config
+
+CONFIG = workflow_config("S5_3_3_merge_panel_yield_ef_batches")
 
 
 def _ensure_dir(path: Path) -> None:
@@ -291,6 +281,7 @@ def _stream_merge_csv_files(
     normalise_fn: Optional[Callable[[pd.DataFrame], pd.DataFrame]] = None,
     count_ok_column: Optional[str] = None,
     expected_scenario_ids: Optional[set] = None,
+    empty_columns: Sequence[str] = (),
 ) -> Dict[str, int]:
     """Merge CSVs without holding all batch data in memory.
 
@@ -375,7 +366,7 @@ def _stream_merge_csv_files(
         gc.collect()
 
     if not header_written:
-        pd.DataFrame(columns=first_columns or []).to_csv(tmp_path, index=False, encoding="utf-8-sig")
+        pd.DataFrame(columns=first_columns or list(empty_columns)).to_csv(tmp_path, index=False, encoding="utf-8-sig")
 
     if expected_scenario_ids is not None and seen_ids != expected_scenario_ids:
         missing = sorted(expected_scenario_ids - seen_ids)
@@ -450,6 +441,7 @@ def main() -> None:
         }
     }
     batches_root, tags, strict = _resolve_batch_tags(root_output_dir, cfg)
+    validate_batch_response_directories([batches_root / tag for tag in tags], output_dir=root_output_dir)
     _ensure_dir(root_output_dir)
     resubmit_command = str(cfg.get("resubmit_command") or "bash submit_sbatch_S5_3_1_panel_yield_ef.sh")
     data_summary_command = str(cfg.get("data_summary_command") or "python S5_3_2_panel_data_summary.py")
@@ -471,6 +463,7 @@ def main() -> None:
     try:
         tasks = (
             panel._build_panel_tasks(
+                scenario_id_builder=panel._scenario_id,
                 forest_values=[float(v) for v in panel.CONFIG.get("forest_area_change_pct_values") or []],
                 ruminant_values=panel._ruminant_cap_values_from_config(panel.CONFIG),
                 yield_values=panel._expand_axis_values(
@@ -663,31 +656,15 @@ def main() -> None:
         count_ok_column="run_status",
         expected_scenario_ids=expected_ids if strict else None,
     )
+    detail_keys = ["scenario_id", "year", "source_module", "Process", "Item", "GHG"]
     detail_stats = _stream_merge_csv_files(
         detail_paths,
         detail_out,
-        dedup_cols=(
-            [
-                "scenario_id",
-                "year",
-                "source_module",
-                "Process",
-                "Item",
-                "GHG",
-            ]
-            if bool(args.dedup_detail)
-            else []
-        ),
-        sort_cols=[
-            "scenario_id",
-            "year",
-            "source_module",
-            "Process",
-            "Item",
-            "GHG",
-        ],
+        dedup_cols=detail_keys if args.dedup_detail else [],
+        sort_cols=detail_keys,
         chunksize=merge_chunksize,
         normalise_fn=_normalise_ruminant_cap_columns,
+        empty_columns=detail_keys,
     )
     # Result rows are authoritative; batch metadata can be stale after retries.
     merged_status_df = pd.read_csv(result_out) if result_out.exists() else pd.DataFrame()

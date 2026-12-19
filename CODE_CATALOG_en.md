@@ -1,1904 +1,2921 @@
-# Code catalog: Net-zero food (`new_clear`)
+# SEEDs v1.2 code catalog
 
-Source snapshot: 22 September 2026.
+This catalog covers 323 source files in the organization repository. The v1.2 model includes 308 Python files and one JavaScript module. The final section lists 14 analysis and test scripts retained from the earlier release. Start with the [model guide](MODEL_GUIDE_en.md) for a first run.
 
-Companion to the [English model guide](MODEL_GUIDE_en.md). This catalog covers every active top-level Python, Shell, SQL, and notebook source, with a separate inventory of historical audit code. Direct imports are statically detected, including imports inside functions; dynamic loading is not a complete call graph. File-reference strings are clues, not a guarantee that a file is read or written in every execution.
+## Find a starting point
 
-**Coverage:** 192 active source files; 18 archived source files. Full interfaces, imports, file references, configuration snapshots, and SHA-256 hashes are in [source_inventory.json](source_inventory.json).
+| Task | Read in this order |
+| --- | --- |
+| Check the input package before a solve | [`check_run_config.py`](tools/check_run_config.py) → [`run_settings.py`](run_settings.py) → [`config_paths.py`](config_paths.py) |
+| Run BASE and assess its suitability for S5.4 | [`S4_0_main.py`](S4_0_main.py) → [`model_run_status.py`](model_run_status.py) → [`response_identity.py`](response_identity.py) |
+| Explain a market response or a failed initialization | [`model_response.py`](model_response.py) → [`market_initialization.py`](market_initialization.py) → [`response_nonlinear.py`](response_nonlinear.py) |
+| Trace a change in feed demand to land use | [`S3_2_feed_demand.py`](S3_2_feed_demand.py) → [`residue_feed_matching.py`](residue_feed_matching.py) → [`pasture_luc_accounts.py`](pasture_luc_accounts.py) |
+| Understand a world price fallback | [`S0_04_world_price_perUnit_cal.py`](S0_04_world_price_perUnit_cal.py) → [`S0_05_convert_price_to_usd.py`](S0_05_convert_price_to_usd.py) |
+| Run one batch and merge completed batches | [S5.4 worker](S5_4_1_monte_carlo_full_variables_batches.py) → [configuration check](mc_batch_config.py) → [merger](S5_4_2_merge_batches.py) |
+| Reconstruct a reported emissions total | [`S3_1_emissions_orchestrator_fao.py`](S3_1_emissions_orchestrator_fao.py) → [`emission_module_manifest.py`](emission_module_manifest.py) → [`S4_1_results.py`](S4_1_results.py) |
 
-## Shared utilities and cost-analysis tools
+## Reading an entry
 
-### `build_cost_database_comparison_report.py`
+Each heading gives a path relative to the repository root. **Source** opens the whole file. The other links on that line lead to selected definitions or the script entry point. A module without a main guard can perform file operations when imported, especially in S0. Inspect it as text first.
 
-Builds the cost-database comparison report from analysis outputs; this is a reporting utility, not the runtime cost loader.
+**Imports** and **Imported by** each show up to three direct in-tree Python relationships, including imports inside functions. Calls through wrappers, dynamic loading and data passed on disk can create additional dependencies. **File names** are selected string literals for finding the relevant I/O in the source. The active path and whether a file is read or written depend on the configuration and branch.
 
-[Source](../../build_cost_database_comparison_report.py) · 727 lines.
+## Sections
 
-Entry points / interfaces: [`build_artifact`](../../build_cost_database_comparison_report.py#L26).
+- [Run settings and provenance](#run-settings-and-provenance) (12)
+- [Core model and results](#core-model-and-results) (14)
+- [Market response and trade](#market-response-and-trade) (22)
+- [Initialization and solver controls](#initialization-and-solver-controls) (9)
+- [Production and commodity accounts](#production-and-commodity-accounts) (17)
+- [Livestock and nutrition](#livestock-and-nutrition) (19)
+- [Feed resources and rations](#feed-resources-and-rations) (35)
+- [Land and carbon](#land-and-carbon) (19)
+- [Emissions and mitigation costs](#emissions-and-mitigation-costs) (7)
+- [Bioenergy](#bioenergy) (15)
+- [Sensitivity and Monte Carlo](#sensitivity-and-monte-carlo) (28)
+- [Strategies and figures](#strategies-and-figures) (18)
+- [Workflow planner](#workflow-planner) (1)
+- [Preparing prices and production](#preparing-prices-and-production) (32)
+- [Preparing nutrition and scenarios](#preparing-nutrition-and-scenarios) (21)
+- [Preparing energy and land inputs](#preparing-energy-and-land-inputs) (26)
+- [Specialist input preparation](#specialist-input-preparation) (14)
+- [Additional analysis and test scripts](#additional-analysis-and-test-scripts) (14)
 
-Direct local imports: [config_paths.py](../../config_paths.py).
+## Run settings and provenance
+
+Trace the active configuration from the JSON loader to the files used in a run. Check the reference and status before reusing any saved result.
+
+### `run_settings.py`
+
+Load the shared run JSON and resolve roots, settings and workflow overrides for scripts and workers.
+
+[Source](run_settings.py) (248 lines) · [`code_root`](run_settings.py#L28) · [`settings`](run_settings.py#L227) · [`workflow_config`](run_settings.py#L233)
+
+- Imported by [`S0_40_LUCE_parameter_gen.py`](S0_40_LUCE_parameter_gen.py), [`S1_0_schema.py`](S1_0_schema.py), [`S3_6_scenarios.py`](S3_6_scenarios.py) and 34 more
+- File names include `run_config.json`
 
 ### `config_paths.py`
 
-Locates the shared Code root and input, src, output, and LUH2 directories; supports NZF_* environment overrides across operating systems.
+Resolve project paths, data aliases and the output root from configuration and environment variables.
 
-[Source](../../config_paths.py) · 80 lines.
+[Source](config_paths.py) (56 lines) · [`get_code_root`](config_paths.py#L10) · [`get_data_path`](config_paths.py#L34) · [`get_results_base`](config_paths.py#L38) · [`workflow_output`](config_paths.py#L43)
 
-Entry points / interfaces: [`get_code_root`](../../config_paths.py#L15), [`get_input_base`](../../config_paths.py#L35), [`get_src_base`](../../config_paths.py#L48), [`get_results_base`](../../config_paths.py#L61), [`get_luh2_data_base`](../../config_paths.py#L75).
+- Imports [`run_settings.py`](run_settings.py)
+- Imported by [`S0_01_elasticity_processor.py`](S0_01_elasticity_processor.py), [`S0_02_elasticity_region_fill.py`](S0_02_elasticity_region_fill.py), [`S0_03_feed_system_cal.py`](S0_03_feed_system_cal.py) and 92 more
 
-Imported by: [build_cost_database_comparison_report.py](../../build_cost_database_comparison_report.py), [cost_database_comparison_analysis.py](../../cost_database_comparison_analysis.py), [gce_emissions_complete.py](../../gce_emissions_complete.py), [gle_emissions_complete.py](../../gle_emissions_complete.py), [luc_emission_module.py](../../luc_emission_module.py), [S0_03_feed_system_cal.py](../../S0_03_feed_system_cal.py), [S0_08_make_LUC_mask_WGS.py](../../S0_08_make_LUC_mask_WGS.py), [S0_12_compute_pasture_DMyield_by_country.py](../../S0_12_compute_pasture_DMyield_by_country.py), [S0_16_gce_crop_parameters.py](../../S0_16_gce_crop_parameters.py), [S0_17_LUH2_data_analysis.py](../../S0_17_LUH2_data_analysis.py), [S0_18_soil_drained_EF_refill.py](../../S0_18_soil_drained_EF_refill.py), [S0_19_historical_max_production.py](../../S0_19_historical_max_production.py); further references are in the inventory.
+### `tools/check_run_config.py`
 
-### `cost_database_comparison_analysis.ipynb`
+Inspect the active run settings, workbook and sample assignments without solving the model.
 
-Interactive companion to the cost-database comparison analysis; inspects generated comparison tables and diagnostics without defining the main food-system equations.
+[Source](tools/check_run_config.py) (69 lines) · [`main`](tools/check_run_config.py#L20)
 
-[Source](../../cost_database_comparison_analysis.ipynb) · 1,232 lines.
+- Imports [`S3_6_scenarios.py`](S3_6_scenarios.py), [`S4_0_main.py`](S4_0_main.py), [`S5_4_1_monte_carlo_full_variables.py`](S5_4_1_monte_carlo_full_variables.py) and 2 more
 
-### `cost_database_comparison_analysis.py`
+### `runtime_run_config.py`
 
-Analyzes cost-database versions and their country-strategy differences; creates comparison tables for the companion notebook and report workflow, outside the model solver.
+Establish the configuration and emissions reporting scope for an individual run.
 
-[Source](../../cost_database_comparison_analysis.py) · 517 lines.
+[Source](runtime_run_config.py) (70 lines) · [`RunConfiguration`](runtime_run_config.py#L16) · [`emission_reporting_years`](runtime_run_config.py#L31) · [`filter_emission_years`](runtime_run_config.py#L47)
 
-Entry points / interfaces: [`run_analysis`](../../cost_database_comparison_analysis.py#L59).
-
-Direct local imports: [S2_0_load_data.py](../../S2_0_load_data.py), [config_paths.py](../../config_paths.py).
-
-### `cost_database_comparison_report_source.sql`
-
-SQL source queries for the cost-database comparison report; table paths and query inputs belong to the analysis/reporting workflow.
-
-[Source](../../cost_database_comparison_report_source.sql) · 82 lines.
-
-### `cost_database_v2.py`
-
-Validates the versioned nine-strategy cost JSON, including schema, units, target year, country coverage, unique keys, strategy layers, and final costs; returns a solver-ready cost map with provenance.
-
-[Source](../../cost_database_v2.py) · 732 lines.
-
-Entry points / interfaces: [`CostDatabaseValidationError`](../../cost_database_v2.py#L89), [`MitigationCostDatabase`](../../cost_database_v2.py#L94), [`file_sha256`](../../cost_database_v2.py#L140), [`load_cost_database_v2`](../../cost_database_v2.py#L515).
-
-Imported by: [S4_0_main.py](../../S4_0_main.py), [S5_7_1_strategy_endpoint_rerun_max_reduction_potential.py](../../S5_7_1_strategy_endpoint_rerun_max_reduction_potential.py).
-
-### `emission_module_manifest.py`
-
-Tracks required emissions modules, completion status, row counts, and errors; writes the per-run manifest used to reject incomplete totals.
-
-[Source](../../emission_module_manifest.py) · 167 lines.
-
-Entry points / interfaces: [`count_result_rows`](../../emission_module_manifest.py#L26), [`new_emission_module_records`](../../emission_module_manifest.py#L37), [`mark_emission_module`](../../emission_module_manifest.py#L55), [`emission_module_records_complete`](../../emission_module_manifest.py#L115), [`write_emission_module_manifest`](../../emission_module_manifest.py#L135).
-
-Imported by: [S4_0_main.py](../../S4_0_main.py).
-
-### `figure5_production_ef_report_source.sql`
-
-DuckDB queries over production-EF audit and quartile outputs; distinguishes production emissions per production calorie from sampled EF multipliers. Relative paths assume the Code working directory.
-
-[Source](../../figure5_production_ef_report_source.sql) · 57 lines.
-
-### `market_balance_diagnostics.py`
-
-Reconstructs country-commodity market balances from supply, demand, net imports, explicit bioenergy demand, and slack; produces diagnostics used by S4 and S5.
-
-[Source](../../market_balance_diagnostics.py) · 462 lines.
-
-Entry points / interfaces: [`build_market_balance_diagnostics`](../../market_balance_diagnostics.py#L132), [`summarize_market_balance_frame`](../../market_balance_diagnostics.py#L246), [`read_market_balance_summary`](../../market_balance_diagnostics.py#L416), [`validate_market_balance_gap`](../../market_balance_diagnostics.py#L437).
-
-Imported by: [S3_0_ds_linear_regional.py](../../S3_0_ds_linear_regional.py), [S4_0_main.py](../../S4_0_main.py), [S5_1_1_sensitivity_mc_variable_effect.py](../../S5_1_1_sensitivity_mc_variable_effect.py), [S5_3_1_sensitivity_panel_yield_ef.py](../../S5_3_1_sensitivity_panel_yield_ef.py), [S5_4_1_monte_carlo_full_variables.py](../../S5_4_1_monte_carlo_full_variables.py), [ST_bioenergy_full_run_smoke.py](../../ST_bioenergy_full_run_smoke.py).
-
-### `mc_bound_utils.py`
-
-Parses legacy Monte Carlo bounds, including Y2020 baseline multipliers, and preserves the distinction between change rates and direct multipliers.
-
-[Source](../../mc_bound_utils.py) · 57 lines.
-
-Entry points / interfaces: [`draw_mc_multiplier`](../../mc_bound_utils.py#L35).
-
-Imported by: [S3_0_ds_emis_mc_full.py](../../S3_0_ds_emis_mc_full.py), [S3_0_ds_linear_regional.py](../../S3_0_ds_linear_regional.py), [S3_6_scenarios.py](../../S3_6_scenarios.py).
-
-### `mc_sample_utils.py`
-
-Validates sampled driver and emission-factor maps before in-place solver updates, including finite values and the logarithmic path's positivity requirements.
-
-[Source](../../mc_sample_utils.py) · 27 lines.
-
-Entry points / interfaces: [`validated_multipliers`](../../mc_sample_utils.py#L8).
-
-Imported by: [S3_0_ds_emis_mc_full.py](../../S3_0_ds_emis_mc_full.py), [S3_0_ds_linear_regional.py](../../S3_0_ds_linear_regional.py).
-
-### `model_run_status.py`
-
-Normalizes solver outcomes, writes structured run status, and validates provenance and artifact integrity before resume; does not import Gurobi to read status records.
-
-[Source](../../model_run_status.py) · 720 lines.
-
-Entry points / interfaces: [`ResumeValidation`](../../model_run_status.py#L69), [`ArtifactIntegrityValidation`](../../model_run_status.py#L86), [`build_resume_fingerprint`](../../model_run_status.py#L98), [`solver_status_name`](../../model_run_status.py#L115), [`solver_status_has_solution`](../../model_run_status.py#L132), [`solver_result_is_extractable`](../../model_run_status.py#L160), [`normalize_solver_status`](../../model_run_status.py#L181), [`write_run_status`](../../model_run_status.py#L233). Additional interfaces are listed in the source inventory.
-
-Imported by: [S3_0_ds_linear_regional.py](../../S3_0_ds_linear_regional.py), [S3_3_bioenergy.py](../../S3_3_bioenergy.py), [S4_0_main.py](../../S4_0_main.py), [S5_0_1_sensitivity_mc_levels.py](../../S5_0_1_sensitivity_mc_levels.py), [S5_1_1_sensitivity_mc_variable_effect.py](../../S5_1_1_sensitivity_mc_variable_effect.py), [S5_3_1_sensitivity_panel_yield_ef.py](../../S5_3_1_sensitivity_panel_yield_ef.py), [S5_4_1_monte_carlo_full_variables.py](../../S5_4_1_monte_carlo_full_variables.py), [S5_6_1_max_emission_reduction_potential.py](../../S5_6_1_max_emission_reduction_potential.py), [ST_bioenergy_full_run_smoke.py](../../ST_bioenergy_full_run_smoke.py).
+- Imported by [`S4_0_main.py`](S4_0_main.py), [`S5_0_1_sensitivity_mc_levels.py`](S5_0_1_sensitivity_mc_levels.py), [`S5_1_1_sensitivity_mc_variable_effect.py`](S5_1_1_sensitivity_mc_variable_effect.py) and 3 more
 
 ### `runtime_data_cache.py`
 
-Caches CSV, Excel, and other tabular reads using file signatures and read arguments; exposes cache clearing for changed inputs.
+Cache repeated table reads within a process or on a compute node.
 
-[Source](../../runtime_data_cache.py) · 296 lines.
+[Source](runtime_data_cache.py) (291 lines) · [`get_runtime_cache_dir`](runtime_data_cache.py#L69) · [`read_excel_cached`](runtime_data_cache.py#L209) · [`read_csv_cached`](runtime_data_cache.py#L242)
 
-Entry points / interfaces: [`get_runtime_cache_dir`](../../runtime_data_cache.py#L69), [`read_excel_cached`](../../runtime_data_cache.py#L215), [`read_csv_cached`](../../runtime_data_cache.py#L247), [`read_pickle_cached`](../../runtime_data_cache.py#L256), [`read_excel_sidecar_cached`](../../runtime_data_cache.py#L265), [`read_tabular_cached`](../../runtime_data_cache.py#L281), [`clear_memory_caches`](../../runtime_data_cache.py#L293).
+- Imports [`run_settings.py`](run_settings.py)
+- Imported by [`S0_50_prepare_bioenergy_history.py`](S0_50_prepare_bioenergy_history.py), [`S0_51_prepare_bioenergy_feedstock_bridge.py`](S0_51_prepare_bioenergy_feedstock_bridge.py), [`S2_0_load_data.py`](S2_0_load_data.py) and 9 more
 
-Imported by: [gce_emissions_complete.py](../../gce_emissions_complete.py), [gle_emissions_complete.py](../../gle_emissions_complete.py), [S0_50_prepare_bioenergy_history.py](../../S0_50_prepare_bioenergy_history.py), [S0_51_prepare_bioenergy_feedstock_bridge.py](../../S0_51_prepare_bioenergy_feedstock_bridge.py), [S2_0_load_data.py](../../S2_0_load_data.py), [S3_0_ds_linear_regional.py](../../S3_0_ds_linear_regional.py), [S3_2_feed_demand.py](../../S3_2_feed_demand.py), [S3_3_bioenergy.py](../../S3_3_bioenergy.py), [S4_0_main.py](../../S4_0_main.py), [S4_1_results.py](../../S4_1_results.py).
+### `provenance_paths.py`
 
-## Physical emissions modules
+Resolve source paths consistently across synchronized copies of the project.
 
-### `gce_emissions_complete.py`
+[Source](provenance_paths.py) (119 lines) · [`resolve_project_source`](provenance_paths.py#L31) · [`source_sha256`](provenance_paths.py#L104)
 
-Main crop-emissions engine: uses production, harvested area, residues, rice, and fertilizer parameters to calculate process-specific greenhouse gases for S4 reporting.
+- Imports [`config_paths.py`](config_paths.py), [`run_settings.py`](run_settings.py)
+- Imported by [`crop_production_recovery.py`](crop_production_recovery.py), [`crop_yield_reference.py`](crop_yield_reference.py), [`dmi_reference.py`](dmi_reference.py) and 5 more
+- File names include `energy_plantations.csv`, `feed_origin_compatibility_v1.json`, `residue_feed_matching_v1.json.gz`
 
-[Source](../../gce_emissions_complete.py) · 1,344 lines.
+### `response_data_provenance.py`
 
-Entry points / interfaces: [`print`](../../gce_emissions_complete.py#L51), [`CropEmissionsCalculator`](../../gce_emissions_complete.py#L213), [`run_crop_emissions`](../../gce_emissions_complete.py#L1302).
+Compute content signatures for the files used to calibrate the response model.
 
-Direct local imports: [config_paths.py](../../config_paths.py), [runtime_data_cache.py](../../runtime_data_cache.py).
+[Source](response_data_provenance.py) (67 lines) · [`file_content_sha256`](response_data_provenance.py#L19) · [`response_input_identity`](response_data_provenance.py#L26) · [`response_input_signature`](response_data_provenance.py#L64)
 
-Imported by: [S4_0_main.py](../../S4_0_main.py).
+- Imports [`S2_0_load_data.py`](S2_0_load_data.py), [`config_paths.py`](config_paths.py)
+- Imported by [`S2_0_load_data.py`](S2_0_load_data.py), [`S4_0_main.py`](S4_0_main.py), [`S5_3_1_sensitivity_panel_yield_ef.py`](S5_3_1_sensitivity_panel_yield_ef.py) and 4 more
+- File names include `manifest.json`, `base_joint_accounts.csv`, `conversions.csv`
 
-### `gce_emissions_module_fao_legacy.py`
+### `response_identity.py`
 
-Legacy crop-process functions for residue N2O, residue burning, rice CH4, and fertilizer emissions; do not add these results to the complete engine indiscriminately.
+Check model form, income treatment, reference settings and result identity when selecting BASE.
 
-[Source](../../gce_emissions_module_fao_legacy.py) · 551 lines.
+[Source](response_identity.py) (177 lines) · [`select_response_base_reference`](response_identity.py#L75) · [`validate_response_base_reference`](response_identity.py#L32) · [`write_response_manifest`](response_identity.py#L96)
 
-Entry points / interfaces: [`load_params_wide`](../../gce_emissions_module_fao_legacy.py#L78), [`get_param_wide`](../../gce_emissions_module_fao_legacy.py#L96), [`compute_crop_residues_direct`](../../gce_emissions_module_fao_legacy.py#L241), [`compute_crop_residues_indirect`](../../gce_emissions_module_fao_legacy.py#L285), [`compute_burning`](../../gce_emissions_module_fao_legacy.py#L325), [`compute_synth_fert_direct`](../../gce_emissions_module_fao_legacy.py#L371), [`compute_synth_fert_indirect`](../../gce_emissions_module_fao_legacy.py#L397), [`compute_rice_ch4`](../../gce_emissions_module_fao_legacy.py#L430). Additional interfaces are listed in the source inventory.
+- Imports [`base_reference_contract.py`](base_reference_contract.py), [`luc_response_identity.py`](luc_response_identity.py), [`model_response.py`](model_response.py)
+- Imported by [`S4_0_main.py`](S4_0_main.py), [`S5_0_1_sensitivity_mc_levels.py`](S5_0_1_sensitivity_mc_levels.py), [`S5_1_1_sensitivity_mc_variable_effect.py`](S5_1_1_sensitivity_mc_variable_effect.py) and 13 more
+- File names include `run_status.json`, `model_response_manifest.json`, `emissions_summary_By_Country_Process_Item.csv`
 
-### `gfe_emissions_module_fao_legacy.py`
+### `base_reference_contract.py`
 
-Legacy forest-remaining-forest carbon-stock accounting. GFE here denotes forestry, not the GFISH aquaculture module, and is not the full land-transition engine.
+Define the accounting and file-content checks for a future BASE counterfactual.
 
-[Source](../../gfe_emissions_module_fao_legacy.py) · 253 lines.
+[Source](base_reference_contract.py) (140 lines) · [`reference_content_identity`](base_reference_contract.py#L26) · [`declare_reference_artifacts`](base_reference_contract.py#L36) · [`validate_future_base_reference`](base_reference_contract.py#L81)
 
-Entry points / interfaces: [`get_param`](../../gfe_emissions_module_fao_legacy.py#L77), [`compute_forest_fl_fl_biomass`](../../gfe_emissions_module_fao_legacy.py#L132), [`compute_forest_fl_fl_soil_tier1_zero`](../../gfe_emissions_module_fao_legacy.py#L182), [`run_gfe_forest_only`](../../gfe_emissions_module_fao_legacy.py#L208), [`run_gfe`](../../gfe_emissions_module_fao_legacy.py#L234).
+- Imports [`luc_response_identity.py`](luc_response_identity.py), [`model_run_status.py`](model_run_status.py)
+- Imported by [`S4_0_main.py`](S4_0_main.py), [`response_identity.py`](response_identity.py), [`response_mc.py`](response_mc.py) and 1 more
+- File names include `emissions_summary_By_Country_Process_Item.csv`, `production_summary.csv`, `market_summary.csv`
 
-### `gfire_emission_fixed_module.py`
+### `scenario_run_identity.py`
 
-Standardizes historical savanna and peatland fire emissions into a fixed reference series; does not predict future weather-driven fire occurrence.
+Identify the scenario design and input contents required to resume a completed case.
 
-[Source](../../gfire_emission_fixed_module.py) · 180 lines.
+[Source](scenario_run_identity.py) (138 lines) · [`plain`](scenario_run_identity.py#L19) · [`design_signature`](scenario_run_identity.py#L40) · [`input_content_identity`](scenario_run_identity.py#L57)
 
-Entry points / interfaces: [`load_fixed_gfire_emissions`](../../gfire_emission_fixed_module.py#L92).
+- Imports [`model_run_status.py`](model_run_status.py), [`pasture_luc_accounts.py`](pasture_luc_accounts.py)
+- Imported by [`S4_0_main.py`](S4_0_main.py), [`S5_0_1_sensitivity_mc_levels.py`](S5_0_1_sensitivity_mc_levels.py), [`S5_6_1_max_emission_reduction_potential.py`](S5_6_1_max_emission_reduction_potential.py) and 2 more
+- File names include `scenario_design.json`
 
-Imported by: [S4_0_main.py](../../S4_0_main.py).
+### `model_run_status.py`
 
-### `gfish_emission_module_complete.py`
+Record run state, solver evidence and completion checks used by scenario and resume workflows.
 
-Reads historical fisheries/aquaculture panels and computes future emissions from aquaculture shares, production, area, and CH4/N2O parameters.
+[Source](model_run_status.py) (786 lines) · [`write_run_status`](model_run_status.py#L233) · [`scientific_solver_rejection`](model_run_status.py#L360) · [`validate_run_for_resume`](model_run_status.py#L406)
 
-[Source](../../gfish_emission_module_complete.py) · 584 lines.
+- Imports [`luc_response_identity.py`](luc_response_identity.py)
+- Imported by [`S3_0_ds_linear_regional.py`](S3_0_ds_linear_regional.py), [`S3_3_bioenergy.py`](S3_3_bioenergy.py), [`S4_0_main.py`](S4_0_main.py) and 11 more
+- File names include `run_status.json`
 
-Entry points / interfaces: [`run_fish_emissions`](../../gfish_emission_module_complete.py#L342).
+### `batch_run_validation.py`
 
-Imported by: [S4_0_main.py](../../S4_0_main.py).
+Verify the provenance of each result before admitting it to a batch merge.
 
-### `gle_emissions_complete.py`
+[Source](batch_run_validation.py) (177 lines) · [`text_value`](batch_run_validation.py#L15) · [`run_key`](batch_run_validation.py#L19) · [`read_current_csv`](batch_run_validation.py#L23)
 
-Main livestock-emissions engine: reconstructs stocks and producing animals from output and computes enteric fermentation, manure management, manure application, and pasture deposition emissions.
+- Imports [`S5_1_1_sensitivity_mc_variable_effect.py`](S5_1_1_sensitivity_mc_variable_effect.py), [`model_run_status.py`](model_run_status.py), [`response_identity.py`](response_identity.py) and 1 more
+- Imported by [`S5_0_1_sensitivity_mc_levels.py`](S5_0_1_sensitivity_mc_levels.py), [`S5_6_2_merge_batches.py`](S5_6_2_merge_batches.py)
+- File names include `batch_run_validation.csv`, `model_response_manifest.json`, `emissions_fast_summary.csv`
 
-[Source](../../gle_emissions_complete.py) · 3,534 lines.
+## Core model and results
 
-Entry points / interfaces: [`LivestockEmissionsCalculator`](../../gle_emissions_complete.py#L73), [`calculate_stock_from_optimized_production`](../../gle_emissions_complete.py#L3266), [`run_livestock_emissions`](../../gle_emissions_complete.py#L3465).
-
-Direct local imports: [config_paths.py](../../config_paths.py), [runtime_data_cache.py](../../runtime_data_cache.py).
-
-Imported by: [S3_0_ds_linear_regional.py](../../S3_0_ds_linear_regional.py), [S4_0_main.py](../../S4_0_main.py).
-
-### `gle_emissions_module_fao_legacy.py`
-
-Deprecated livestock implementation retained for historical comparisons, including slaughter-stock regression and process functions; the main pipeline uses gle_emissions_complete.py.
-
-[Source](../../gle_emissions_module_fao_legacy.py) · 880 lines.
-
-Entry points / interfaces: [`load_params_wide`](../../gle_emissions_module_fao_legacy.py#L117), [`get_param_wide`](../../gle_emissions_module_fao_legacy.py#L173), [`prepare_regression_data_from_fao`](../../gle_emissions_module_fao_legacy.py#L243), [`fit_stock_from_slaughter`](../../gle_emissions_module_fao_legacy.py#L296), [`mc_animals_from_production`](../../gle_emissions_module_fao_legacy.py#L404), [`mc_predict_stock`](../../gle_emissions_module_fao_legacy.py#L491), [`compute_enteric_ch4`](../../gle_emissions_module_fao_legacy.py#L550), [`compute_prp_n2o`](../../gle_emissions_module_fao_legacy.py#L595). Additional interfaces are listed in the source inventory.
-
-### `gos_emissions_module_fao_legacy.py`
-
-Legacy drained-organic-soil CO2/N2O functions with climate classification and parameter fallback; separate from the current complete soil engine.
-
-[Source](../../gos_emissions_module_fao_legacy.py) · 332 lines.
-
-Entry points / interfaces: [`load_params_wide`](../../gos_emissions_module_fao_legacy.py#L50), [`get_param_wide`](../../gos_emissions_module_fao_legacy.py#L114), [`compute_gv_n2o`](../../gos_emissions_module_fao_legacy.py#L215), [`compute_gv_co2`](../../gos_emissions_module_fao_legacy.py#L263), [`run_gv`](../../gos_emissions_module_fao_legacy.py#L312).
-
-### `gsoil_emission_complete.py`
-
-Uses historical inventories for past years and cropland/pasture activity with soil parameters for future drained-organic-soil CO2 and N2O.
-
-[Source](../../gsoil_emission_complete.py) · 619 lines.
-
-Entry points / interfaces: [`normalize_m49`](../../gsoil_emission_complete.py#L20), [`DrainedOrganicSoilsEmissions`](../../gsoil_emission_complete.py#L173), [`run_drained_organic_soils_emissions`](../../gsoil_emission_complete.py#L594).
-
-Imported by: [S0_48_history_emission_summary.py](../../S0_48_history_emission_summary.py), [S4_0_main.py](../../S4_0_main.py).
-
-### `lme_manure_module_fao.py`
-
-Standalone livestock manure nitrogen-flow and treatment-system calculations from excretion, allocation, volatilization, and leaching parameters; the current S4 livestock chain principally uses GLE.
-
-[Source](../../lme_manure_module_fao.py) · 405 lines.
-
-Entry points / interfaces: [`load_parameters_wide`](../../lme_manure_module_fao.py#L96), [`get_param`](../../lme_manure_module_fao.py#L172), [`get_share`](../../lme_manure_module_fao.py#L246), [`get_loss_frac`](../../lme_manure_module_fao.py#L251), [`get_frac_scalar`](../../lme_manure_module_fao.py#L256), [`compute_record`](../../lme_manure_module_fao.py#L265), [`run_lme_from_wide`](../../lme_manure_module_fao.py#L348).
-
-### `luc_emission_module.py`
-
-Land-carbon bookkeeping for land transitions, wood harvest, shifting cultivation, biomass, soil, and harvested-wood pools; accepts spatial historical inputs and future aggregated solver land states.
-
-[Source](../../luc_emission_module.py) · 2,264 lines.
-
-Entry points / interfaces: [`load_params_from_excel`](../../luc_emission_module.py#L101), [`estimate_area_ha`](../../luc_emission_module.py#L492), [`discover_transitions`](../../luc_emission_module.py#L574), [`allocate_coarse_transitions_for_year`](../../luc_emission_module.py#L613), [`allocate_roundwood_for_year`](../../luc_emission_module.py#L667), [`aggregate_country_year`](../../luc_emission_module.py#L709), [`run_luc_bookkeeping`](../../luc_emission_module.py#L794), [`normalize_m49`](../../luc_emission_module.py#L1113). Additional interfaces are listed in the source inventory.
-
-Direct local imports: [config_paths.py](../../config_paths.py).
-
-Imported by: [S3_0_ds_linear_regional.py](../../S3_0_ds_linear_regional.py), [S4_0_main.py](../../S4_0_main.py).
-
-### `luc_historical_module.py`
-
-Loads and normalizes historical LULUCF processes, including forest, wood harvest, deforestation, and abandonment, for combination with future land-carbon results.
-
-[Source](../../luc_historical_module.py) · 177 lines.
-
-Entry points / interfaces: [`read_luc_historical_emissions`](../../luc_historical_module.py#L18).
-
-Imported by: [S4_0_main.py](../../S4_0_main.py).
-
-## Input preparation and historical processing
-
-### `S0_01_elasticity_processor.py`
-
-Maps raw elasticity observations to country-commodity tables, separating supply/demand, own/cross-price, temperature, and income responses.
-
-[Source](../../S0_01_elasticity_processor.py) · 439 lines.
-
-Entry points / interfaces: [`norm`](../../S0_01_elasticity_processor.py#L49), [`canon`](../../S0_01_elasticity_processor.py#L57), [`lc`](../../S0_01_elasticity_processor.py#L65), [`find_col`](../../S0_01_elasticity_processor.py#L69), [`build_maps_many_to_many`](../../S0_01_elasticity_processor.py#L81), [`classify_element_ds`](../../S0_01_elasticity_processor.py#L106), [`agg_stats`](../../S0_01_elasticity_processor.py#L240), [`fetch_non_cross`](../../S0_01_elasticity_processor.py#L257). Additional interfaces are listed in the source inventory.
-
-### `S0_02_elasticity_region_fill.py`
-
-Fills missing elasticities using regional and applicable commodity-category means; preserves other workbook sheets and treats cross-price responses separately.
-
-[Source](../../S0_02_elasticity_region_fill.py) · 238 lines.
-
-Entry points / interfaces: [`norm`](../../S0_02_elasticity_region_fill.py#L42), [`canon`](../../S0_02_elasticity_region_fill.py#L50), [`find_col`](../../S0_02_elasticity_region_fill.py#L54), [`load_mappings`](../../S0_02_elasticity_region_fill.py#L71), [`fill_non_cross_with_region_and_cat`](../../S0_02_elasticity_region_fill.py#L102), [`fill_cross_mean_with_region`](../../S0_02_elasticity_region_fill.py#L160).
-
-### `S0_03_feed_system_cal.py`
-
-Combines production, animal stocks, food balances, and GLEAM inputs into livestock feeding-system matrices, per-head requirements, and grass shares.
-
-[Source](../../S0_03_feed_system_cal.py) · 706 lines.
-
-Entry points / interfaces: [`to_head_df`](../../S0_03_feed_system_cal.py#L72), [`auto_region`](../../S0_03_feed_system_cal.py#L81), [`default_system_shares`](../../S0_03_feed_system_cal.py#L97), [`seed_rations`](../../S0_03_feed_system_cal.py#L139), [`aggregate_rations`](../../S0_03_feed_system_cal.py#L234), [`load_inputs`](../../S0_03_feed_system_cal.py#L254), [`prep_feed_matrices`](../../S0_03_feed_system_cal.py#L279), [`to_head_df_filter`](../../S0_03_feed_system_cal.py#L290). Additional interfaces are listed in the source inventory.
-
-Direct local imports: [config_paths.py](../../config_paths.py).
-
-### `S0_04_world_price_perUnit_cal.py`
-
-Divides unit-normalized global production value by production to estimate world unit values; includes historical test-named input paths that require configuration review before use.
-
-[Source](../../S0_04_world_price_perUnit_cal.py) · 139 lines.
-
-Entry points / interfaces: [`keep_and_numeric`](../../S0_04_world_price_perUnit_cal.py#L45), [`parse_value_unit`](../../S0_04_world_price_perUnit_cal.py#L72), [`build_output_unit`](../../S0_04_world_price_perUnit_cal.py#L100).
-
-### `S0_05_convert_price_to_usd.py`
-
-Converts local producer prices using exchange rates and combines them with world-price fallbacks; retains platform-specific /mnt/data paths.
-
-[Source](../../S0_05_convert_price_to_usd.py) · 243 lines.
-
-Entry points / interfaces: [`norm`](../../S0_05_convert_price_to_usd.py#L12), [`fx_direction`](../../S0_05_convert_price_to_usd.py#L15), [`to_usd`](../../S0_05_convert_price_to_usd.py#L22), [`is_usd_per_tonne`](../../S0_05_convert_price_to_usd.py#L26), [`is_lcu_per_tonne`](../../S0_05_convert_price_to_usd.py#L30), [`is_slc_per_tonne`](../../S0_05_convert_price_to_usd.py#L34), [`to_long`](../../S0_05_convert_price_to_usd.py#L107), [`pick`](../../S0_05_convert_price_to_usd.py#L127).
-
-### `S0_06_build_world_price_for_forestry.py`
-
-Calculates export, import, and mean world unit values for roundwood/fuelwood from trade quantities and values; provides input/output command-line options.
-
-[Source](../../S0_06_build_world_price_for_forestry.py) · 108 lines.
-
-Entry points / interfaces: [`load_wide_and_melt`](../../S0_06_build_world_price_for_forestry.py#L38), [`build_world_uv`](../../S0_06_build_world_price_for_forestry.py#L63), [`main`](../../S0_06_build_world_price_for_forestry.py#L89).
-
-### `S0_07_fill_fish_prices_with_regionAvg.py`
-
-Fills annual fish-price gaps with hierarchical regional means and historical moving averages, then appends world reference rows.
-
-[Source](../../S0_07_fill_fish_prices_with_regionAvg.py) · 157 lines.
-
-Entry points / interfaces: [`ensure_year_cols`](../../S0_07_fill_fish_prices_with_regionAvg.py#L28), [`region_mean_fill`](../../S0_07_fill_fish_prices_with_regionAvg.py#L36), [`backward_moving_average`](../../S0_07_fill_fish_prices_with_regionAvg.py#L47), [`add_world_row`](../../S0_07_fill_fish_prices_with_regionAvg.py#L60), [`main`](../../S0_07_fill_fish_prices_with_regionAvg.py#L83).
-
-### `S0_08_make_LUC_mask_WGS.py`
-
-Rasterizes country identifiers onto the LUH2 latitude-longitude grid and writes the country mask used for national aggregation.
-
-[Source](../../S0_08_make_LUC_mask_WGS.py) · 220 lines.
-
-Entry points / interfaces: [`get_lat_lon`](../../S0_08_make_LUC_mask_WGS.py#L60), [`geotransform_from_centers`](../../S0_08_make_LUC_mask_WGS.py#L71), [`main`](../../S0_08_make_LUC_mask_WGS.py#L91).
-
-Direct local imports: [config_paths.py](../../config_paths.py).
-
-### `S0_09_make_pasture_yield_mask_WGS.py`
-
-Rasterizes country boundaries to the pasture-yield raster's coordinate system and grid for national dry-matter-yield aggregation.
-
-[Source](../../S0_09_make_pasture_yield_mask_WGS.py) · 213 lines.
-
-Entry points / interfaces: [`main`](../../S0_09_make_pasture_yield_mask_WGS.py#L124).
-
-### `S0_10_recal_ef_livestock_country_item.py`
-
-Derives country-livestock process factors from historical emissions and stocks, fills temporal/regional/global gaps, and normalizes gases and units.
-
-[Source](../../S0_10_recal_ef_livestock_country_item.py) · 316 lines.
-
-Entry points / interfaces: [`pick_cols`](../../S0_10_recal_ef_livestock_country_item.py#L39), [`detect_year_cols`](../../S0_10_recal_ef_livestock_country_item.py#L43), [`mass_to_kg_factor`](../../S0_10_recal_ef_livestock_country_item.py#L47), [`n_to_kgN_factor`](../../S0_10_recal_ef_livestock_country_item.py#L62), [`stock_to_animal_factor`](../../S0_10_recal_ef_livestock_country_item.py#L65), [`convert_by_unit_groups`](../../S0_10_recal_ef_livestock_country_item.py#L76), [`build_wide_block`](../../S0_10_recal_ef_livestock_country_item.py#L89), [`ratio`](../../S0_10_recal_ef_livestock_country_item.py#L101). Additional interfaces are listed in the source inventory.
-
-### `S0_11_FAO_production_livestock_dairy_producingHeadRatio_prepare.py`
-
-Prepares dairy/non-dairy production and animal-stock records, producing-head counts and ratios, and missing country-species combinations.
-
-[Source](../../S0_11_FAO_production_livestock_dairy_producingHeadRatio_prepare.py) · 455 lines.
-
-Entry points / interfaces: [`detect_year_cols`](../../S0_11_FAO_production_livestock_dairy_producingHeadRatio_prepare.py#L45), [`normalize_m49`](../../S0_11_FAO_production_livestock_dairy_producingHeadRatio_prepare.py#L51), [`typical_unit`](../../S0_11_FAO_production_livestock_dairy_producingHeadRatio_prepare.py#L61), [`make_rows_from_wide`](../../S0_11_FAO_production_livestock_dairy_producingHeadRatio_prepare.py#L68), [`build_area_year_matrix`](../../S0_11_FAO_production_livestock_dairy_producingHeadRatio_prepare.py#L101), [`main`](../../S0_11_FAO_production_livestock_dairy_producingHeadRatio_prepare.py#L131).
-
-### `S0_12_compute_pasture_DMyield_by_country.py`
-
-Aggregates pasture biomass and area rasters with country masks to produce national pasture dry-matter yields.
-
-[Source](../../S0_12_compute_pasture_DMyield_by_country.py) · 152 lines.
-
-Entry points / interfaces: [`main`](../../S0_12_compute_pasture_DMyield_by_country.py#L141).
-
-Direct local imports: [config_paths.py](../../config_paths.py).
-
-### `S0_13_extract_crop_grass_feed_ratio.py`
-
-Extracts GLEAM feeding-system compositions and combines country mappings and herd weights into crop-feed and grass-feed shares.
-
-[Source](../../S0_13_extract_crop_grass_feed_ratio.py) · 423 lines.
-
-Entry points / interfaces: [`extract_text_range`](../../S0_13_extract_crop_grass_feed_ratio.py#L47), [`parse_table_s10`](../../S0_13_extract_crop_grass_feed_ratio.py#L56), [`fill_regions_with_wrd`](../../S0_13_extract_crop_grass_feed_ratio.py#L124), [`parse_table_s4_mapping`](../../S0_13_extract_crop_grass_feed_ratio.py#L143), [`parse_table_s11`](../../S0_13_extract_crop_grass_feed_ratio.py#L214), [`build_schema_codebook`](../../S0_13_extract_crop_grass_feed_ratio.py#L265), [`wavg`](../../S0_13_extract_crop_grass_feed_ratio.py#L324).
-
-### `S0_14_SSPDB_GDP_change_refill.py`
-
-Calculates GDP change relative to 2020 and maps scenario-region trajectories to countries using dictionary and income-group fallbacks.
-
-[Source](../../S0_14_SSPDB_GDP_change_refill.py) · 274 lines.
-
-Entry points / interfaces: [`is_year_col`](../../S0_14_SSPDB_GDP_change_refill.py#L31), [`year_to_int`](../../S0_14_SSPDB_GDP_change_refill.py#L45).
-
-### `S0_15_manure_treatment_ratio_refill.py`
-
-Fills and reconciles manure-management, soil-application, and pasture-deposition shares using temporal, regional, and global information.
-
-[Source](../../S0_15_manure_treatment_ratio_refill.py) · 170 lines.
-
-Entry points / interfaces: [`sel`](../../S0_15_manure_treatment_ratio_refill.py#L33), [`safe_div`](../../S0_15_manure_treatment_ratio_refill.py#L47), [`fill_all_nan_rows`](../../S0_15_manure_treatment_ratio_refill.py#L68), [`to_rows`](../../S0_15_manure_treatment_ratio_refill.py#L131).
-
-### `S0_15_manure_treatment_ratio_refill_2.py`
-
-Alternative manure-share filling and normalization utility targeting Environment_LivestockManure_with_ratio.csv; not an obligatory second processing pass.
-
-[Source](../../S0_15_manure_treatment_ratio_refill_2.py) · 263 lines.
-
-Entry points / interfaces: [`main`](../../S0_15_manure_treatment_ratio_refill_2.py#L113).
-
-### `S0_16_gce_crop_parameters.py`
-
-Back-calculates residue nitrogen/dry matter, rice, and fertilizer parameters from historical crop emissions and production.
-
-[Source](../../S0_16_gce_crop_parameters.py) · 573 lines.
-
-Entry points / interfaces: [`ensure_exists`](../../S0_16_gce_crop_parameters.py#L55), [`main`](../../S0_16_gce_crop_parameters.py#L402).
-
-Direct local imports: [config_paths.py](../../config_paths.py).
-
-### `S0_17_LUH2_data_analysis.py`
-
-Aggregates LUH2 states and transitions to country cropland, pasture, forest, and coarse land-transition summaries for 2010-2020.
-
-[Source](../../S0_17_LUH2_data_analysis.py) · 301 lines.
-
-Entry points / interfaces: [`estimate_area_ha`](../../S0_17_LUH2_data_analysis.py#L72), [`ensure_year_dim`](../../S0_17_LUH2_data_analysis.py#L90), [`load_mask_array`](../../S0_17_LUH2_data_analysis.py#L107), [`load_mask_lookup`](../../S0_17_LUH2_data_analysis.py#L119), [`reindex_years`](../../S0_17_LUH2_data_analysis.py#L147), [`aggregate_by_mask`](../../S0_17_LUH2_data_analysis.py#L152), [`compute_land_cover_tables`](../../S0_17_LUH2_data_analysis.py#L174), [`compute_transition_tables`](../../S0_17_LUH2_data_analysis.py#L204). Additional interfaces are listed in the source inventory.
-
-Direct local imports: [config_paths.py](../../config_paths.py).
-
-### `S0_18_soil_drained_EF_refill.py`
-
-Derives and fills drained-organic-soil CO2/N2O factors and area ratios from historical emissions and land statistics.
-
-[Source](../../S0_18_soil_drained_EF_refill.py) · 213 lines.
-
-Entry points / interfaces: [`parse_args`](../../S0_18_soil_drained_EF_refill.py#L38), [`melt_years`](../../S0_18_soil_drained_EF_refill.py#L54), [`load_region_map`](../../S0_18_soil_drained_EF_refill.py#L65), [`load_emission_data`](../../S0_18_soil_drained_EF_refill.py#L72), [`compute_emission_factors`](../../S0_18_soil_drained_EF_refill.py#L82), [`compute_area_correlation`](../../S0_18_soil_drained_EF_refill.py#L115), [`fill_gaps`](../../S0_18_soil_drained_EF_refill.py#L155), [`trim_years`](../../S0_18_soil_drained_EF_refill.py#L174). Additional interfaces are listed in the source inventory.
-
-Direct local imports: [config_paths.py](../../config_paths.py).
-
-### `S0_19_historical_max_production.py`
-
-Extracts historical maximum production for valid country-commodity mappings; supplies capacity anchors rather than scenario forecasts.
-
-[Source](../../S0_19_historical_max_production.py) · 243 lines.
-
-Entry points / interfaces: [`main`](../../S0_19_historical_max_production.py#L140).
-
-Direct local imports: [config_paths.py](../../config_paths.py).
-
-### `S0_20_analysis_maskID_missing_country.py`
-
-Diagnoses country IDs and missing coverage in the LUH2 mask, with geographic lookup helpers; outside routine S4 solves.
-
-[Source](../../S0_20_analysis_maskID_missing_country.py) · 99 lines.
-
-Entry points / interfaces: [`get_location_name`](../../S0_20_analysis_maskID_missing_country.py#L29), [`main`](../../S0_20_analysis_maskID_missing_country.py#L44).
-
-### `S0_21_Landuse_historical_refill.py`
-
-Combines country LUH2 summaries and FAO land statistics into the harmonized historical/base-year land-cover workbook.
-
-[Source](../../S0_21_Landuse_historical_refill.py) · 123 lines.
-
-### `S0_22_Forest_EF_recal.py`
-
-Derives country forest emission/sink factors from historical forest emissions and forest area for parameter preparation.
-
-[Source](../../S0_22_Forest_EF_recal.py) · 142 lines.
-
-Entry points / interfaces: [`recal_forest_ef`](../../S0_22_Forest_EF_recal.py#L10).
-
-### `S0_23_MACC_build.py`
-
-Matches raw agricultural mitigation technologies to processes and prepares legacy MACC curves, tables, and diagnostic plots.
-
-[Source](../../S0_23_MACC_build.py) · 230 lines.
-
-Entry points / interfaces: [`match_ag_tech`](../../S0_23_MACC_build.py#L83).
-
-### `S0_24_Reduction_cost_2080.py`
-
-Fills technology costs for the 2080 target year using neighboring-year priorities and exports a cost-analysis workbook.
-
-[Source](../../S0_24_Reduction_cost_2080.py) · 188 lines.
-
-Entry points / interfaces: [`match_ag_tech`](../../S0_24_Reduction_cost_2080.py#L47), [`get_species`](../../S0_24_Reduction_cost_2080.py#L55), [`fill_data_with_priority`](../../S0_24_Reduction_cost_2080.py#L74).
-
-### `S0_24_Reduction_cost_allYear.py`
-
-Maps agricultural technologies to processes/livestock and calculates weighted mitigation costs across years.
-
-[Source](../../S0_24_Reduction_cost_allYear.py) · 159 lines.
-
-Entry points / interfaces: [`match_ag_tech`](../../S0_24_Reduction_cost_allYear.py#L37), [`get_species`](../../S0_24_Reduction_cost_allYear.py#L45).
-
-### `S0_24_Reduction_cost_country_process_2080.py`
-
-Maps and fills 2080 country-process costs for the legacy XLSX interface; it is not the strict v2 JSON runtime loader.
-
-[Source](../../S0_24_Reduction_cost_country_process_2080.py) · 311 lines.
-
-Entry points / interfaces: [`read_csv_robust`](../../S0_24_Reduction_cost_country_process_2080.py#L49), [`match_ag_tech`](../../S0_24_Reduction_cost_country_process_2080.py#L84), [`process_data`](../../S0_24_Reduction_cost_country_process_2080.py#L95).
-
-### `S0_25_Dairy_NonDairy_emis_split.py`
-
-Splits historical enteric/manure emissions into dairy and non-dairy livestock categories using stock relationships.
-
-[Source](../../S0_25_Dairy_NonDairy_emis_split.py) · 195 lines.
-
-Entry points / interfaces: [`split_emissions`](../../S0_25_Dairy_NonDairy_emis_split.py#L111).
-
-Direct local imports: [config_paths.py](../../config_paths.py).
-
-### `S0_26_feed_info_refill.py`
-
-Fills country-livestock per-head feed requirements with hierarchical regional mappings and exports the runtime feed workbook.
-
-[Source](../../S0_26_feed_info_refill.py) · 216 lines.
-
-Entry points / interfaces: [`clean_m49_code`](../../S0_26_feed_info_refill.py#L13), [`fill_hierarchy`](../../S0_26_feed_info_refill.py#L19), [`apply_proxies`](../../S0_26_feed_info_refill.py#L48).
-
-### `S0_27_grassfeed_ratio_refill.py`
-
-Fills livestock crop-feed and grass-feed shares while retaining country/species identities.
-
-[Source](../../S0_27_grassfeed_ratio_refill.py) · 154 lines.
-
-Entry points / interfaces: [`clean_m49_code`](../../S0_27_grassfeed_ratio_refill.py#L12), [`fill_crop_with_means`](../../S0_27_grassfeed_ratio_refill.py#L19), [`main`](../../S0_27_grassfeed_ratio_refill.py#L57).
-
-### `S0_28_dairy_yield_refill.py`
-
-Fills dairy yields for buffaloes, camels, goats, and sheep and exports the completed production input.
-
-[Source](../../S0_28_dairy_yield_refill.py) · 228 lines.
-
-Entry points / interfaces: [`clean_m49_to_string`](../../S0_28_dairy_yield_refill.py#L27), [`fill_with_means`](../../S0_28_dairy_yield_refill.py#L35), [`main`](../../S0_28_dairy_yield_refill.py#L67).
-
-### `S0_29_production_baseYear_fill_placeholder.py`
-
-Fills 2020 yield/carcass-weight gaps for target country-commodity pairs; despite its name, it is a baseline-data preparation utility.
-
-[Source](../../S0_29_production_baseYear_fill_placeholder.py) · 185 lines.
-
-Entry points / interfaces: [`format_m49`](../../S0_29_production_baseYear_fill_placeholder.py#L14), [`load_dict`](../../S0_29_production_baseYear_fill_placeholder.py#L28), [`build_combos`](../../S0_29_production_baseYear_fill_placeholder.py#L42), [`build_templates`](../../S0_29_production_baseYear_fill_placeholder.py#L54), [`create_row`](../../S0_29_production_baseYear_fill_placeholder.py#L64), [`ensure_production`](../../S0_29_production_baseYear_fill_placeholder.py#L73), [`fill_elements`](../../S0_29_production_baseYear_fill_placeholder.py#L102), [`main`](../../S0_29_production_baseYear_fill_placeholder.py#L165).
-
-### `S0_30_Nutrition_base_build.py`
-
-Builds country-commodity baseline nutrition profiles from food-balance and production statistics.
-
-[Source](../../S0_30_Nutrition_base_build.py) · 254 lines.
-
-Entry points / interfaces: [`run`](../../S0_30_Nutrition_base_build.py#L9).
-
-### `S0_31_Nutrition_base_supp.py`
-
-Adds targeted missing country/commodity nutrition records from a missing-data report; historical paths and intended inputs require review.
-
-[Source](../../S0_31_Nutrition_base_supp.py) · 65 lines.
-
-### `S0_32_Nutrition_base_rescale.py`
-
-Rescales nutrition profiles to intake constraints and exports diagnostics; the energy anchor uses the larger of baseline intake and minimum requirements.
-
-[Source](../../S0_32_Nutrition_base_rescale.py) · 236 lines.
-
-Entry points / interfaces: [`run`](../../S0_32_Nutrition_base_rescale.py#L104).
-
-### `S0_33_build_fish_seafood_country_panel.py`
-
-Builds country-year capture/aquaculture production, shares, yields, and emission factors from already downloaded fisheries statistics.
-
-[Source](../../S0_33_build_fish_seafood_country_panel.py) · 1,307 lines.
-
-Entry points / interfaces: [`build_panel`](../../S0_33_build_fish_seafood_country_panel.py#L988), [`write_outputs`](../../S0_33_build_fish_seafood_country_panel.py#L1180), [`main`](../../S0_33_build_fish_seafood_country_panel.py#L1270).
-
-### `S0_34_build_country_minimum_nutrition_requirement.py`
-
-Combines valid-country mappings and nutrition statistics into minimum-intake requirements; includes download helpers and regional fallbacks.
-
-[Source](../../S0_34_build_country_minimum_nutrition_requirement.py) · 503 lines.
-
-Entry points / interfaces: [`download`](../../S0_34_build_country_minimum_nutrition_requirement.py#L53), [`download_first_working`](../../S0_34_build_country_minimum_nutrition_requirement.py#L62), [`clean_m49`](../../S0_34_build_country_minimum_nutrition_requirement.py#L72), [`safe_mean`](../../S0_34_build_country_minimum_nutrition_requirement.py#L80), [`pick_latest_3yr_window`](../../S0_34_build_country_minimum_nutrition_requirement.py#L87), [`standardize_region_df`](../../S0_34_build_country_minimum_nutrition_requirement.py#L100), [`M49Membership`](../../S0_34_build_country_minimum_nutrition_requirement.py#L142), [`load_m49_membership`](../../S0_34_build_country_minimum_nutrition_requirement.py#L192). Additional interfaces are listed in the source inventory.
-
-### `S0_35_Elasticity_signs_revise.py`
-
-Applies cross-price sign matrices to supply and demand elasticity sheets; rows identify quantity responses and columns identify price changes.
-
-[Source](../../S0_35_Elasticity_signs_revise.py) · 295 lines.
-
-Entry points / interfaces: [`read_sign_matrix`](../../S0_35_Elasticity_signs_revise.py#L53), [`build_sign_dict`](../../S0_35_Elasticity_signs_revise.py#L90), [`find_header_row_and_col_map`](../../S0_35_Elasticity_signs_revise.py#L104), [`revise_sheet_inplace`](../../S0_35_Elasticity_signs_revise.py#L152), [`main`](../../S0_35_Elasticity_signs_revise.py#L238).
-
-### `S0_36_make_armington_from_gtap10.py`
-
-Extracts GTAP10 substitution elasticities and maps them to model commodities for the regional Armington trade path.
-
-[Source](../../S0_36_make_armington_from_gtap10.py) · 369 lines.
-
-Entry points / interfaces: [`load_gtap_esub`](../../S0_36_make_armington_from_gtap10.py#L160), [`item_to_gtap_code`](../../S0_36_make_armington_from_gtap10.py#L179), [`choose_sigma`](../../S0_36_make_armington_from_gtap10.py#L254), [`main`](../../S0_36_make_armington_from_gtap10.py#L265).
-
-### `S0_37_FBS_Demand_base_refill.py`
-
-Fills baseline food-balance domestic supply and use categories using dictionary and production coverage.
-
-[Source](../../S0_37_FBS_Demand_base_refill.py) · 195 lines.
-
-Entry points / interfaces: [`main`](../../S0_37_FBS_Demand_base_refill.py#L120).
-
-### `S0_38_Nutrition_profile_recalculated_fromD0.py`
-
-Reconstructs per-capita nutrition from S2 demand, food balances, and population; also supplies food-use extraction helpers.
-
-[Source](../../S0_38_Nutrition_profile_recalculated_fromD0.py) · 322 lines.
-
-Entry points / interfaces: [`run`](../../S0_38_Nutrition_profile_recalculated_fromD0.py#L132).
-
-Direct local imports: [S1_0_schema.py](../../S1_0_schema.py), [S2_0_load_data.py](../../S2_0_load_data.py).
-
-Imported by: [S0_38_Nutrition_profile_recalculated_fromD0_food.py](../../S0_38_Nutrition_profile_recalculated_fromD0_food.py).
-
-### `S0_38_Nutrition_profile_recalculated_fromD0_food.py`
-
-Reuses the D0 reconstruction helpers but derives nutrition from food use, producing the historical food_demand workbook used by the main pipeline.
-
-[Source](../../S0_38_Nutrition_profile_recalculated_fromD0_food.py) · 189 lines.
-
-Entry points / interfaces: [`run`](../../S0_38_Nutrition_profile_recalculated_fromD0_food.py#L20).
-
-Direct local imports: [S0_38_Nutrition_profile_recalculated_fromD0.py](../../S0_38_Nutrition_profile_recalculated_fromD0.py), [S1_0_schema.py](../../S1_0_schema.py), [S2_0_load_data.py](../../S2_0_load_data.py).
-
-### `S0_39_calibrate_gce_synthetic_fert_ef_2020.py`
-
-Calibrates selected Y2020 synthetic-fertilizer parameters against baseline fertilizer efficiency/emission intensity and writes a derived workbook.
-
-[Source](../../S0_39_calibrate_gce_synthetic_fert_ef_2020.py) · 327 lines.
-
-Entry points / interfaces: [`main`](../../S0_39_calibrate_gce_synthetic_fert_ef_2020.py#L185).
-
-### `S0_40_LUCE_parameter_gen.py`
-
-Matches countries to climate, ecological, soil, and crop classes to prepare Tier 1 land-carbon parameters; includes fixed paths and external lookup helpers.
-
-[Source](../../S0_40_LUCE_parameter_gen.py) · 638 lines.
-
-Entry points / interfaces: [`parse_idrisi_rdc`](../../S0_40_LUCE_parameter_gen.py#L82), [`load_adm0_geoms`](../../S0_40_LUCE_parameter_gen.py#L96), [`wdi_fetch_indicator`](../../S0_40_LUCE_parameter_gen.py#L134), [`wdi_latest_by_iso3`](../../S0_40_LUCE_parameter_gen.py#L156), [`DominantResult`](../../S0_40_LUCE_parameter_gen.py#L201), [`dominant_code_in_geom`](../../S0_40_LUCE_parameter_gen.py#L216), [`nearest_nonzero_code`](../../S0_40_LUCE_parameter_gen.py#L254), [`get_dominant_with_fallback`](../../S0_40_LUCE_parameter_gen.py#L292). Additional interfaces are listed in the source inventory.
-
-### `S0_41_Scenario_multiplier_bestHisValue_extract.py`
-
-Extracts historical ranges across production, demand, and emissions parameters for scenario bounds and Y2020-referenced interpretation.
-
-[Source](../../S0_41_Scenario_multiplier_bestHisValue_extract.py) · 812 lines.
-
-Entry points / interfaces: [`main`](../../S0_41_Scenario_multiplier_bestHisValue_extract.py#L699).
-
-Direct local imports: [S2_0_load_data.py](../../S2_0_load_data.py), [config_paths.py](../../config_paths.py).
-
-### `S0_42_Nutrition_scenario_gen.py`
-
-Builds ruminant-share caps and alternative dietary profiles/columns in the historical food-demand workbook, including low_land_new variants.
-
-[Source](../../S0_42_Nutrition_scenario_gen.py) · 918 lines.
-
-Entry points / interfaces: [`main`](../../S0_42_Nutrition_scenario_gen.py#L825).
-
-Direct local imports: [config_paths.py](../../config_paths.py).
-
-### `S0_43_EAT_LANCET_nutrition_profile_gen.py`
-
-Maps an EAT-Lancet 2,500 kcal/day dietary profile to model nutrition items and exports Excel, CSV, and JSON representations.
-
-[Source](../../S0_43_EAT_LANCET_nutrition_profile_gen.py) · 260 lines.
-
-Entry points / interfaces: [`main`](../../S0_43_EAT_LANCET_nutrition_profile_gen.py#L28).
-
-### `S0_44_AR6_harmonize_baseyear.py`
-
-Harmonizes scenario series to historical base-year targets and writes diagnostics; the configured dataset can be SCI despite the AR6 filename.
-
-[Source](../../S0_44_AR6_harmonize_baseyear.py) · 461 lines.
-
-Entry points / interfaces: [`harmonize_sheet`](../../S0_44_AR6_harmonize_baseyear.py#L236), [`main`](../../S0_44_AR6_harmonize_baseyear.py#L397).
-
-Direct local imports: [config_paths.py](../../config_paths.py).
-
-### `S0_45_slice_LUH2_subset.py`
-
-Extracts 2010-2020 states/transitions from larger LUH2 NetCDF datasets to reduce later I/O.
-
-[Source](../../S0_45_slice_LUH2_subset.py) · 82 lines.
-
-Entry points / interfaces: [`main`](../../S0_45_slice_LUH2_subset.py#L55).
-
-Direct local imports: [config_paths.py](../../config_paths.py).
-
-### `S0_46_AR6_SCI_scenario_combine.py`
-
-Compares harmonized AR6 and SCI scenario keys and exports AR6 rows missing from SCI, matching model, scenario, region, variable, and unit.
-
-[Source](../../S0_46_AR6_SCI_scenario_combine.py) · 117 lines.
-
-Entry points / interfaces: [`main`](../../S0_46_AR6_SCI_scenario_combine.py#L79).
-
-Direct local imports: [config_paths.py](../../config_paths.py).
-
-### `S0_47_SCI_harmonization_pooled_fallback_fix.py`
-
-Revises pooled historical targets for SCI rows that used fallback harmonization; writes corrected series and diagnostics.
-
-[Source](../../S0_47_SCI_harmonization_pooled_fallback_fix.py) · 262 lines.
-
-Entry points / interfaces: [`main`](../../S0_47_SCI_harmonization_pooled_fallback_fix.py#L223).
-
-Direct local imports: [config_paths.py](../../config_paths.py).
-
-### `S0_48_history_emission_summary.py`
-
-Combines historical agricultural, land, and fisheries emissions into a 1961-2020 summary used by structural figures and baseline comparisons.
-
-[Source](../../S0_48_history_emission_summary.py) · 2,260 lines.
-
-Entry points / interfaces: [`build_history_emission_summary`](../../S0_48_history_emission_summary.py#L2109), [`main`](../../S0_48_history_emission_summary.py#L2254).
-
-Direct local imports: [S1_0_schema.py](../../S1_0_schema.py), [S2_0_load_data.py](../../S2_0_load_data.py), [S3_2_feed_demand.py](../../S3_2_feed_demand.py), [S4_1_results.py](../../S4_1_results.py), [config_paths.py](../../config_paths.py), [gsoil_emission_complete.py](../../gsoil_emission_complete.py).
-
-### `S0_49_emission_result_summary.py`
-
-Combines a run's detailed emissions, production, and nutrition/market results into 2080 emission and commodity indicators for decomposition figures.
-
-[Source](../../S0_49_emission_result_summary.py) · 435 lines.
-
-Entry points / interfaces: [`build_emission_result_summary`](../../S0_49_emission_result_summary.py#L389), [`main`](../../S0_49_emission_result_summary.py#L418).
-
-Direct local imports: [S2_0_load_data.py](../../S2_0_load_data.py), [SP_M1a_Figure_pie_structure_pre.py](../../SP_M1a_Figure_pie_structure_pre.py), [config_paths.py](../../config_paths.py).
-
-### `S0_50_prepare_bioenergy_history.py`
-
-Standardizes historical bioenergy by country and carrier and exports allocation shares and coverage diagnostics.
-
-[Source](../../S0_50_prepare_bioenergy_history.py) · 186 lines.
-
-Entry points / interfaces: [`prepare_history`](../../S0_50_prepare_bioenergy_history.py#L43), [`build_country_profiles`](../../S0_50_prepare_bioenergy_history.py#L121), [`main`](../../S0_50_prepare_bioenergy_history.py#L151).
-
-Direct local imports: [S2_0_load_data.py](../../S2_0_load_data.py), [S3_3_bioenergy.py](../../S3_3_bioenergy.py), [config_paths.py](../../config_paths.py), [runtime_data_cache.py](../../runtime_data_cache.py).
-
-### `S0_51_prepare_bioenergy_feedstock_bridge.py`
-
-Converts energy-carrier history into physical feedstock demand using carrier-feedstock shares, heating values, and conversion parameters.
-
-[Source](../../S0_51_prepare_bioenergy_feedstock_bridge.py) · 364 lines.
-
-Entry points / interfaces: [`prepare_historical_feedstocks`](../../S0_51_prepare_bioenergy_feedstock_bridge.py#L177), [`main`](../../S0_51_prepare_bioenergy_feedstock_bridge.py#L306).
-
-Direct local imports: [S0_53_prepare_bioenergy_scenarios.py](../../S0_53_prepare_bioenergy_scenarios.py), [S2_0_load_data.py](../../S2_0_load_data.py), [S3_3_bioenergy.py](../../S3_3_bioenergy.py), [config_paths.py](../../config_paths.py), [runtime_data_cache.py](../../runtime_data_cache.py).
-
-Imported by: [ST_bioenergy_mvp_test.py](../../ST_bioenergy_mvp_test.py).
-
-### `S0_52_prepare_bioenergy_resource_constraints.py`
-
-Combines residues, non-crop potentials, energy-crop yields, and eligible land into resource constraints and derived bioenergy parameters.
-
-[Source](../../S0_52_prepare_bioenergy_resource_constraints.py) · 1,169 lines.
-
-Entry points / interfaces: [`build_residue_quality_lookup`](../../S0_52_prepare_bioenergy_resource_constraints.py#L326), [`build_crop_residue_constraints`](../../S0_52_prepare_bioenergy_resource_constraints.py#L378), [`build_li2020_country_yields`](../../S0_52_prepare_bioenergy_resource_constraints.py#L508), [`build_energy_crop_constraints`](../../S0_52_prepare_bioenergy_resource_constraints.py#L653), [`build_noncrop_feedstock_constraints`](../../S0_52_prepare_bioenergy_resource_constraints.py#L780), [`write_outputs`](../../S0_52_prepare_bioenergy_resource_constraints.py#L972), [`main`](../../S0_52_prepare_bioenergy_resource_constraints.py#L1007).
-
-Direct local imports: [S2_0_load_data.py](../../S2_0_load_data.py), [config_paths.py](../../config_paths.py).
-
-Imported by: [S0_54_prepare_bioenergy_eligible_land_mask.py](../../S0_54_prepare_bioenergy_eligible_land_mask.py).
-
-### `S0_53_prepare_bioenergy_scenarios.py`
-
-Constructs low/medium/high bioenergy demand from scenario quantiles, historical national shares, and resource constraints; exports target and allocation audits.
-
-[Source](../../S0_53_prepare_bioenergy_scenarios.py) · 1,599 lines.
-
-Entry points / interfaces: [`FeedstockSpec`](../../S0_53_prepare_bioenergy_scenarios.py#L362), [`normalize_m49`](../../S0_53_prepare_bioenergy_scenarios.py#L547), [`parse_years`](../../S0_53_prepare_bioenergy_scenarios.py#L566), [`ramp_to_target`](../../S0_53_prepare_bioenergy_scenarios.py#L577), [`trajectory_value`](../../S0_53_prepare_bioenergy_scenarios.py#L593), [`trajectory_from_points`](../../S0_53_prepare_bioenergy_scenarios.py#L616), [`native_feedstock_split_targets`](../../S0_53_prepare_bioenergy_scenarios.py#L635), [`agricultural_bioenergy_demand_value`](../../S0_53_prepare_bioenergy_scenarios.py#L655). Additional interfaces are listed in the source inventory.
-
-Imported by: [S0_51_prepare_bioenergy_feedstock_bridge.py](../../S0_51_prepare_bioenergy_feedstock_bridge.py), [S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves.py](../../S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves.py).
-
-### `S0_54_prepare_bioenergy_eligible_land_mask.py`
-
-Aligns WorldCover and optional protected/suitable-land data to LUH2 and derives eligible energy-crop land masks and national areas for S0.52.
-
-[Source](../../S0_54_prepare_bioenergy_eligible_land_mask.py) · 508 lines.
-
-Entry points / interfaces: [`build_mask`](../../S0_54_prepare_bioenergy_eligible_land_mask.py#L356), [`parse_args`](../../S0_54_prepare_bioenergy_eligible_land_mask.py#L474), [`main`](../../S0_54_prepare_bioenergy_eligible_land_mask.py#L499).
-
-Direct local imports: [S0_52_prepare_bioenergy_resource_constraints.py](../../S0_52_prepare_bioenergy_resource_constraints.py), [S2_0_load_data.py](../../S2_0_load_data.py), [config_paths.py](../../config_paths.py).
-
-### `S0_55_prepare_bioenergy_noncrop_availability.py`
-
-Aggregates OMD non-crop residues/byproducts to national technical potential and conservative availability for S0.52 resource limits.
-
-[Source](../../S0_55_prepare_bioenergy_noncrop_availability.py) · 499 lines.
-
-Entry points / interfaces: [`build_availability`](../../S0_55_prepare_bioenergy_noncrop_availability.py#L375), [`parse_args`](../../S0_55_prepare_bioenergy_noncrop_availability.py#L473), [`main`](../../S0_55_prepare_bioenergy_noncrop_availability.py#L485).
-
-Direct local imports: [config_paths.py](../../config_paths.py).
-
-## Core model and single-run outputs
-
-### `S1_0_schema.py`
-
-Defines Node, Universe, ScenarioConfig, and ScenarioData: country-commodity-year state, mappings, model scope, and the default historical/future timeline.
-
-[Source](../../S1_0_schema.py) · 101 lines.
-
-Entry points / interfaces: [`Node`](../../S1_0_schema.py#L10), [`Universe`](../../S1_0_schema.py#L39), [`ScenarioConfig`](../../S1_0_schema.py#L89), [`ScenarioData`](../../S1_0_schema.py#L98).
-
-Imported by: [S0_38_Nutrition_profile_recalculated_fromD0.py](../../S0_38_Nutrition_profile_recalculated_fromD0.py), [S0_38_Nutrition_profile_recalculated_fromD0_food.py](../../S0_38_Nutrition_profile_recalculated_fromD0_food.py), [S0_48_history_emission_summary.py](../../S0_48_history_emission_summary.py), [S2_0_load_data.py](../../S2_0_load_data.py), [S3_0_ds_linear_regional.py](../../S3_0_ds_linear_regional.py), [S3_2_feed_demand.py](../../S3_2_feed_demand.py), [S3_3_bioenergy.py](../../S3_3_bioenergy.py), [S3_6_scenarios.py](../../S3_6_scenarios.py), [S4_0_main.py](../../S4_0_main.py), [S5_3_1_sensitivity_panel_yield_ef.py](../../S5_3_1_sensitivity_panel_yield_ef.py), [S5_4_1_monte_carlo_full_variables.py](../../S5_4_1_monte_carlo_full_variables.py), [S5_6_1_max_emission_reduction_potential.py](../../S5_6_1_max_emission_reduction_potential.py); further references are in the inventory.
-
-### `S2_0_load_data.py`
-
-Central input layer: DataPaths, dictionaries, production, food balances, drivers, prices, trade, nutrition, land, feed, and legacy cost readers; constructs model nodes and parameter maps.
-
-[Source](../../S2_0_load_data.py) · 4,559 lines.
-
-Entry points / interfaces: [`DataPaths`](../../S2_0_load_data.py#L68), [`load_process_cost_mapping`](../../S2_0_load_data.py#L446), [`load_unit_cost_data`](../../S2_0_load_data.py#L477), [`load_luh2_land_cover`](../../S2_0_load_data.py#L568), [`load_land_cover_from_excel`](../../S2_0_load_data.py#L707), [`load_forest_ef_from_excel`](../../S2_0_load_data.py#L856), [`load_roundwood_supply`](../../S2_0_load_data.py#L933), [`build_universe_from_dict_v3`](../../S2_0_load_data.py#L1014). Additional interfaces are listed in the source inventory.
-
-Direct local imports: [S1_0_schema.py](../../S1_0_schema.py), [S3_0_ds_linear_regional.py](../../S3_0_ds_linear_regional.py), [config_paths.py](../../config_paths.py), [runtime_data_cache.py](../../runtime_data_cache.py).
-
-Imported by: [cost_database_comparison_analysis.py](../../cost_database_comparison_analysis.py), [S0_38_Nutrition_profile_recalculated_fromD0.py](../../S0_38_Nutrition_profile_recalculated_fromD0.py), [S0_38_Nutrition_profile_recalculated_fromD0_food.py](../../S0_38_Nutrition_profile_recalculated_fromD0_food.py), [S0_41_Scenario_multiplier_bestHisValue_extract.py](../../S0_41_Scenario_multiplier_bestHisValue_extract.py), [S0_48_history_emission_summary.py](../../S0_48_history_emission_summary.py), [S0_49_emission_result_summary.py](../../S0_49_emission_result_summary.py), [S0_50_prepare_bioenergy_history.py](../../S0_50_prepare_bioenergy_history.py), [S0_51_prepare_bioenergy_feedstock_bridge.py](../../S0_51_prepare_bioenergy_feedstock_bridge.py), [S0_52_prepare_bioenergy_resource_constraints.py](../../S0_52_prepare_bioenergy_resource_constraints.py), [S0_54_prepare_bioenergy_eligible_land_mask.py](../../S0_54_prepare_bioenergy_eligible_land_mask.py), [S3_0_ds_linear_regional.py](../../S3_0_ds_linear_regional.py), [S3_2_feed_demand.py](../../S3_2_feed_demand.py); further references are in the inventory.
-
-### `S3_0_ds_emis_mc_full.py`
-
-Alternative logarithmic/PWL formulation with emissions, MACC, and model-cache interfaces; rejects the unit_cost path and is not a feature-equivalent replacement for the linear solver.
-
-[Source](../../S3_0_ds_emis_mc_full.py) · 1,250 lines.
-
-Entry points / interfaces: [`build_model`](../../S3_0_ds_emis_mc_full.py#L174), [`SolveOpt`](../../S3_0_ds_emis_mc_full.py#L938), [`ModelCache`](../../S3_0_ds_emis_mc_full.py#L947), [`build_model_cache`](../../S3_0_ds_emis_mc_full.py#L980), [`apply_sample_updates`](../../S3_0_ds_emis_mc_full.py#L1026), [`run_mc`](../../S3_0_ds_emis_mc_full.py#L1157).
-
-Direct local imports: [S3_0_ds_linear_regional.py](../../S3_0_ds_linear_regional.py), [config_paths.py](../../config_paths.py), [mc_bound_utils.py](../../mc_bound_utils.py), [mc_sample_utils.py](../../mc_sample_utils.py).
-
-Imported by: [S4_0_main.py](../../S4_0_main.py).
-
-### `S3_0_ds_linear_regional.py`
-
-Default linear solver for demand, production, trade, feed, land conversion, emissions approximations, and costs; includes iterative and cached-MC interfaces. Nutrition mode makes future supply demand/resource driven.
-
-[Source](../../S3_0_ds_linear_regional.py) · 14,751 lines.
-
-Entry points / interfaces: [`solve_with_luc_iteration`](../../S3_0_ds_linear_regional.py#L820), [`build_nutrition_demand_map`](../../S3_0_ds_linear_regional.py#L1865), [`LinearModelCache`](../../S3_0_ds_linear_regional.py#L2312), [`get_region`](../../S3_0_ds_linear_regional.py#L2470), [`get_all_regions`](../../S3_0_ds_linear_regional.py#L2501), [`reset_region_cache`](../../S3_0_ds_linear_regional.py#L2510), [`set_region_aggregation`](../../S3_0_ds_linear_regional.py#L2518), [`is_region_aggregation_enabled`](../../S3_0_ds_linear_regional.py#L2524). Additional interfaces are listed in the source inventory.
-
-Direct local imports: [S1_0_schema.py](../../S1_0_schema.py), [S2_0_load_data.py](../../S2_0_load_data.py), [S3_2_feed_demand.py](../../S3_2_feed_demand.py), [S3_5_land_use_change.py](../../S3_5_land_use_change.py), [config_paths.py](../../config_paths.py), [gle_emissions_complete.py](../../gle_emissions_complete.py), [luc_emission_module.py](../../luc_emission_module.py), [market_balance_diagnostics.py](../../market_balance_diagnostics.py), [mc_bound_utils.py](../../mc_bound_utils.py), [mc_sample_utils.py](../../mc_sample_utils.py), [model_run_status.py](../../model_run_status.py), [runtime_data_cache.py](../../runtime_data_cache.py).
-
-Imported by: [S2_0_load_data.py](../../S2_0_load_data.py), [S3_0_ds_emis_mc_full.py](../../S3_0_ds_emis_mc_full.py), [S4_0_main.py](../../S4_0_main.py), [S5_0_1_sensitivity_mc_levels.py](../../S5_0_1_sensitivity_mc_levels.py), [S5_1_1_sensitivity_mc_variable_effect.py](../../S5_1_1_sensitivity_mc_variable_effect.py), [ST_bioenergy_mvp_test.py](../../ST_bioenergy_mvp_test.py).
-
-### `S3_1_emissions_orchestrator_fao.py`
-
-Legacy FAO orchestration interface and output adapter, including placeholder outputs; cannot replace the complete physical emissions engines.
-
-[Source](../../S3_1_emissions_orchestrator_fao.py) · 52 lines.
-
-Entry points / interfaces: [`FAOPaths`](../../S3_1_emissions_orchestrator_fao.py#L12), [`EmissionsFAO`](../../S3_1_emissions_orchestrator_fao.py#L19).
-
-Imported by: [S4_0_main.py](../../S4_0_main.py).
-
-### `S3_2_feed_demand.py`
-
-Converts animal stocks to per-head dry matter, grass/crop-feed requirements, commodity tonnes, and grassland demand; returns totals and species-level detail.
-
-[Source](../../S3_2_feed_demand.py) · 609 lines.
-
-Entry points / interfaces: [`FeedDemandOutputs`](../../S3_2_feed_demand.py#L42), [`build_feed_demand_from_stock`](../../S3_2_feed_demand.py#L48).
-
-Direct local imports: [S1_0_schema.py](../../S1_0_schema.py), [S2_0_load_data.py](../../S2_0_load_data.py), [runtime_data_cache.py](../../runtime_data_cache.py).
-
-Imported by: [S0_48_history_emission_summary.py](../../S0_48_history_emission_summary.py), [S3_0_ds_linear_regional.py](../../S3_0_ds_linear_regional.py), [S4_0_main.py](../../S4_0_main.py).
-
-### `S3_3_bioenergy.py`
-
-Builds BioenergyBundle: energy/feedstock conversion, historical reconciliation, market uses, resource and dedicated-land limits, feed coproduct credits, residue interfaces, and feasibility diagnostics.
-
-[Source](../../S3_3_bioenergy.py) · 2,497 lines.
-
-Entry points / interfaces: [`BioenergyBundle`](../../S3_3_bioenergy.py#L240), [`normalize_m49`](../../S3_3_bioenergy.py#L267), [`load_feedstock_parameters`](../../S3_3_bioenergy.py#L421), [`build_bioenergy_postsolve_assessment`](../../S3_3_bioenergy.py#L1546), [`build_bioenergy_bundle`](../../S3_3_bioenergy.py#L2167), [`build_baseline_reconciliation`](../../S3_3_bioenergy.py#L2292), [`write_bioenergy_bundle`](../../S3_3_bioenergy.py#L2417).
-
-Direct local imports: [S1_0_schema.py](../../S1_0_schema.py), [model_run_status.py](../../model_run_status.py), [runtime_data_cache.py](../../runtime_data_cache.py).
-
-Imported by: [S0_50_prepare_bioenergy_history.py](../../S0_50_prepare_bioenergy_history.py), [S0_51_prepare_bioenergy_feedstock_bridge.py](../../S0_51_prepare_bioenergy_feedstock_bridge.py), [S4_0_main.py](../../S4_0_main.py), [ST_bioenergy_full_run_smoke.py](../../ST_bioenergy_full_run_smoke.py), [ST_bioenergy_mvp_test.py](../../ST_bioenergy_mvp_test.py).
-
-### `S3_5_land_use_change.py`
-
-Derives land demand and changes from production, yields, grass needs, and baseline area; provides the compatibility/post-solve land path, while luc_emission_module handles carbon pools.
-
-[Source](../../S3_5_land_use_change.py) · 400 lines.
-
-Entry points / interfaces: [`LUCConfig`](../../S3_5_land_use_change.py#L16), [`compute_luc_areas`](../../S3_5_land_use_change.py#L32), [`get_luc_emis`](../../S3_5_land_use_change.py#L396).
-
-Imported by: [S3_0_ds_linear_regional.py](../../S3_0_ds_linear_regional.py), [S4_0_main.py](../../S4_0_main.py).
-
-### `S3_6_scenarios.py`
-
-Parses scenario and MC sheets, selectors, rates, multipliers, absolute values, and Y2020 references; creates ScenarioEffect objects and applies year-specific parameter changes.
-
-[Source](../../S3_6_scenarios.py) · 1,090 lines.
-
-Entry points / interfaces: [`ScenarioEffect`](../../S3_6_scenarios.py#L127), [`load_scenario_config`](../../S3_6_scenarios.py#L250), [`apply_scenario_to_data`](../../S3_6_scenarios.py#L290), [`load_scenarios`](../../S3_6_scenarios.py#L821), [`load_mc_specs`](../../S3_6_scenarios.py#L856), [`draw_mc_to_params`](../../S3_6_scenarios.py#L871), [`draw_mc_effects`](../../S3_6_scenarios.py#L1025).
-
-Direct local imports: [S1_0_schema.py](../../S1_0_schema.py), [config_paths.py](../../config_paths.py), [mc_bound_utils.py](../../mc_bound_utils.py).
-
-Imported by: [S4_0_main.py](../../S4_0_main.py), [S5_1_1_sensitivity_mc_variable_effect.py](../../S5_1_1_sensitivity_mc_variable_effect.py), [S5_3_1_sensitivity_panel_yield_ef.py](../../S5_3_1_sensitivity_panel_yield_ef.py), [S5_3_1_sensitivity_panel_yield_ef_v2.py](../../S5_3_1_sensitivity_panel_yield_ef_v2.py), [ST_bioenergy_mvp_test.py](../../ST_bioenergy_mvp_test.py).
+Start with the S4 entry point. Follow a country and item from the dictionary through the market model and into the output tables.
 
 ### `S4_0_main.py`
 
-Full-model coordinator: baseline loading, scenarios, feed/land/bioenergy coupling, optimization, activity reconstruction, physical emissions, costs, diagnostics, and terminal status. S5 primarily reuses run_one_pipeline.
+Run BASE, scenarios or the main Monte Carlo experiment. Assemble each case, solve it, reconcile accounts and write the status and results.
 
-[Source](../../S4_0_main.py) · 22,553 lines.
+[Source](S4_0_main.py) (23,597 lines) · [`main`](S4_0_main.py#L23438) · [`run_one_pipeline`](S4_0_main.py#L23296) · [`_run_one_pipeline_impl`](S4_0_main.py#L9918) · [`build_run_baseline_cache`](S4_0_main.py#L9702) · [`_apply_cli_run_mode`](S4_0_main.py#L23552)
 
-Entry points / interfaces: [`MCPrecheckFailed`](../../S4_0_main.py#L823), [`refresh_runtime_caches`](../../S4_0_main.py#L1071), [`build_detailed_outputs`](../../S4_0_main.py#L6531), [`build_production_summary`](../../S4_0_main.py#L7313), [`apply_trade_baseline_to_nodes`](../../S4_0_main.py#L8881), [`fill_zero_trade_with_supply_demand`](../../S4_0_main.py#L8929), [`build_trade_base_by_region`](../../S4_0_main.py#L8985), [`build_trade_base_volume_by_market_region`](../../S4_0_main.py#L9063). Additional interfaces are listed in the source inventory.
+- Imports [`S0_42_Nutrition_scenario_gen.py`](S0_42_Nutrition_scenario_gen.py), [`S1_0_schema.py`](S1_0_schema.py), [`S2_0_load_data.py`](S2_0_load_data.py) and 75 more
+- Imported by [`S5_0_1_sensitivity_mc_levels.py`](S5_0_1_sensitivity_mc_levels.py), [`S5_1_1_sensitivity_mc_variable_effect.py`](S5_1_1_sensitivity_mc_variable_effect.py), [`S5_3_1_sensitivity_panel_yield_ef.py`](S5_3_1_sensitivity_panel_yield_ef.py) and 5 more
+- File names include `emissions_fast_summary.csv`, `realized_ruminant_intake_share.csv`, `model.log`
 
-Direct local imports: [S1_0_schema.py](../../S1_0_schema.py), [S2_0_load_data.py](../../S2_0_load_data.py), [S3_0_ds_emis_mc_full.py](../../S3_0_ds_emis_mc_full.py), [S3_0_ds_linear_regional.py](../../S3_0_ds_linear_regional.py), [S3_1_emissions_orchestrator_fao.py](../../S3_1_emissions_orchestrator_fao.py), [S3_2_feed_demand.py](../../S3_2_feed_demand.py), [S3_3_bioenergy.py](../../S3_3_bioenergy.py), [S3_5_land_use_change.py](../../S3_5_land_use_change.py), [S3_6_scenarios.py](../../S3_6_scenarios.py), [S4_1_results.py](../../S4_1_results.py), [config_paths.py](../../config_paths.py), [cost_database_v2.py](../../cost_database_v2.py); further references are in the inventory.
+### `response_pair.py`
 
-Imported by: [S5_0_1_sensitivity_mc_levels.py](../../S5_0_1_sensitivity_mc_levels.py), [S5_1_1_sensitivity_mc_variable_effect.py](../../S5_1_1_sensitivity_mc_variable_effect.py), [S5_3_1_sensitivity_panel_yield_ef.py](../../S5_3_1_sensitivity_panel_yield_ef.py), [S5_4_1_monte_carlo_full_variables.py](../../S5_4_1_monte_carlo_full_variables.py), [S5_6_1_max_emission_reduction_potential.py](../../S5_6_1_max_emission_reduction_potential.py), [S5_6_4_max_reduction_impend.py](../../S5_6_4_max_reduction_impend.py), [ST_bioenergy_full_run_smoke.py](../../ST_bioenergy_full_run_smoke.py).
+Run paired response cases through the ordinary S4 workflow using common BASE and intervention settings.
+
+[Source](response_pair.py) (129 lines) · [`resolve_profile_path`](response_pair.py#L19) · [`load_pair_profile`](response_pair.py#L36) · [`run_response_pair`](response_pair.py#L49)
+
+- Imports [`S1_0_schema.py`](S1_0_schema.py), [`S2_0_load_data.py`](S2_0_load_data.py), [`S5_7_1_strategy_endpoint_rerun_max_reduction_potential.py`](S5_7_1_strategy_endpoint_rerun_max_reduction_potential.py) and 7 more
+- Imported by [`S4_0_main.py`](S4_0_main.py)
+- File names include `response_pair_summary.json`, `luc_response_profiles.json`, `emissions_fast_summary.csv`
+
+### `S1_0_schema.py`
+
+Define the model universe, node records and scenario settings. The dictionary supplies the process list.
+
+[Source](S1_0_schema.py) (103 lines) · [`Node`](S1_0_schema.py#L11) · [`Universe`](S1_0_schema.py#L40) · [`ScenarioConfig`](S1_0_schema.py#L92)
+
+- Imports [`run_settings.py`](run_settings.py)
+- Imported by [`S0_38_Nutrition_profile_recalculated_fromD0.py`](S0_38_Nutrition_profile_recalculated_fromD0.py), [`S0_38_Nutrition_profile_recalculated_fromD0_food.py`](S0_38_Nutrition_profile_recalculated_fromD0_food.py), [`S0_41_Scenario_multiplier_bestHisValue_extract.py`](S0_41_Scenario_multiplier_bestHisValue_extract.py) and 18 more
+
+### `S2_0_load_data.py`
+
+Load and align production, prices, yields, emissions and drivers against the model dictionary.
+
+[Source](S2_0_load_data.py) (4,692 lines) · [`DataPaths`](S2_0_load_data.py#L70) · [`build_universe_from_dict_v3`](S2_0_load_data.py#L1095) · [`load_production_statistics`](S2_0_load_data.py#L1756) · [`make_nodes_skeleton`](S2_0_load_data.py#L1196)
+
+- Imports [`S1_0_schema.py`](S1_0_schema.py), [`S3_0_ds_linear_regional.py`](S3_0_ds_linear_regional.py), [`broiler_annual_flows.py`](broiler_annual_flows.py) and 13 more
+- Imported by [`S0_37_FBS_Demand_base_refill.py`](S0_37_FBS_Demand_base_refill.py), [`S0_38_Nutrition_profile_recalculated_fromD0.py`](S0_38_Nutrition_profile_recalculated_fromD0.py), [`S0_38_Nutrition_profile_recalculated_fromD0_food.py`](S0_38_Nutrition_profile_recalculated_fromD0_food.py) and 26 more
+- File names include `Demand_composition.xlsx`, `Trade_CropsLivestock_E_All_Data_NOFLAG_filtered.xlsx`, `Forestry_E_All_Data_NOFLAG.csv`
+
+### `item_dictionary.py`
+
+Read the product definitions and scope rules from the Emis_item dictionary sheet.
+
+[Source](item_dictionary.py) (89 lines) · [`clean`](item_dictionary.py#L23) · [`key`](item_dictionary.py#L29) · [`ItemDictionary`](item_dictionary.py#L35)
+
+- Imports [`oilcrop_accounts.py`](oilcrop_accounts.py), [`runtime_data_cache.py`](runtime_data_cache.py)
+- Imported by [`S0_37_FBS_Demand_base_refill.py`](S0_37_FBS_Demand_base_refill.py), [`S0_38_Nutrition_profile_recalculated_fromD0.py`](S0_38_Nutrition_profile_recalculated_fromD0.py), [`S0_42_Nutrition_scenario_gen.py`](S0_42_Nutrition_scenario_gen.py) and 8 more
+
+### `S3_6_scenarios.py`
+
+Read the scenario workbook and apply the selected parameter changes to the model data.
+
+[Source](S3_6_scenarios.py) (1,314 lines) · [`load_scenario_config`](S3_6_scenarios.py#L446) · [`apply_scenario_to_data`](S3_6_scenarios.py#L486) · [`load_mc_specs`](S3_6_scenarios.py#L1069) · [`draw_mc_effects`](S3_6_scenarios.py#L1249)
+
+- Imports [`S1_0_schema.py`](S1_0_schema.py), [`config_paths.py`](config_paths.py), [`mc_bound_utils.py`](mc_bound_utils.py) and 2 more
+- Imported by [`S4_0_main.py`](S4_0_main.py), [`S5_1_1_sensitivity_mc_variable_effect.py`](S5_1_1_sensitivity_mc_variable_effect.py), [`S5_3_1_sensitivity_panel_yield_ef.py`](S5_3_1_sensitivity_panel_yield_ef.py) and 3 more
+
+### `S3_0_ds_linear_regional.py`
+
+Construct and solve the regional market model. The selected response determines whether it uses nonlinear market equations.
+
+[Source](S3_0_ds_linear_regional.py) (16,908 lines) · [Script entry](S3_0_ds_linear_regional.py#L16855) · [`build_linear_regional_model`](S3_0_ds_linear_regional.py#L5134) · [`solve_linear_regional`](S3_0_ds_linear_regional.py#L13100) · [`solve_with_luc_iteration`](S3_0_ds_linear_regional.py#L745) · [`build_nutrition_demand_map`](S3_0_ds_linear_regional.py#L1818)
+
+- Imports [`S1_0_schema.py`](S1_0_schema.py), [`S2_0_load_data.py`](S2_0_load_data.py), [`S3_2_feed_demand.py`](S3_2_feed_demand.py) and 45 more
+- Imported by [`S2_0_load_data.py`](S2_0_load_data.py), [`S3_0_ds_emis_mc_full.py`](S3_0_ds_emis_mc_full.py), [`S4_0_main.py`](S4_0_main.py) and 4 more
+- File names include `nutrition_missing_report.csv`, `eps_d_distribution.log`, `pc_range_diagnosis.csv`
+
+### `S3_0_ds_emis_mc_full.py`
+
+Implement the combined supply, demand, emissions and mitigation-cost formulation used by the full-model branch.
+
+[Source](S3_0_ds_emis_mc_full.py) (1,255 lines) · [`build_model`](S3_0_ds_emis_mc_full.py#L175) · [`SolveOpt`](S3_0_ds_emis_mc_full.py#L940) · [`ModelCache`](S3_0_ds_emis_mc_full.py#L949)
+
+- Imports [`S3_0_ds_linear_regional.py`](S3_0_ds_linear_regional.py), [`config_paths.py`](config_paths.py), [`mc_bound_utils.py`](mc_bound_utils.py) and 1 more
+- Imported by [`S4_0_main.py`](S4_0_main.py)
+
+### `S3_1_emissions_orchestrator_fao.py`
+
+Route FAO activities to the corresponding emission calculations and collect their results.
+
+[Source](S3_1_emissions_orchestrator_fao.py) (52 lines) · [`FAOPaths`](S3_1_emissions_orchestrator_fao.py#L12) · [`EmissionsFAO`](S3_1_emissions_orchestrator_fao.py#L19)
+
+- Imported by [`S4_0_main.py`](S4_0_main.py)
+
+### `S3_2_feed_demand.py`
+
+Convert livestock activity and feed coefficients into demand for feed products.
+
+[Source](S3_2_feed_demand.py) (628 lines) · [`FeedDemandOutputs`](S3_2_feed_demand.py#L42) · [`build_feed_demand_from_stock`](S3_2_feed_demand.py#L50)
+
+- Imports [`S1_0_schema.py`](S1_0_schema.py), [`S2_0_load_data.py`](S2_0_load_data.py), [`pasture_feed_contract.py`](pasture_feed_contract.py) and 1 more
+- Imported by [`S0_48_history_emission_summary.py`](S0_48_history_emission_summary.py), [`S3_0_ds_linear_regional.py`](S3_0_ds_linear_regional.py), [`S4_0_main.py`](S4_0_main.py) and 1 more
+
+### `S3_3_bioenergy.py`
+
+Prepare bioenergy demand and feedstocks for the linked food and land model.
+
+[Source](S3_3_bioenergy.py) (2,823 lines) · [`BioenergyBundle`](S3_3_bioenergy.py#L252) · [`normalize_m49`](S3_3_bioenergy.py#L295) · [`load_feedstock_parameters`](S3_3_bioenergy.py#L449)
+
+- Imports [`S1_0_schema.py`](S1_0_schema.py), [`bioenergy_carbon_accounting.py`](bioenergy_carbon_accounting.py), [`bioenergy_coproduct_accounting.py`](bioenergy_coproduct_accounting.py) and 8 more
+- Imported by [`S0_50_prepare_bioenergy_history.py`](S0_50_prepare_bioenergy_history.py), [`S0_51_prepare_bioenergy_feedstock_bridge.py`](S0_51_prepare_bioenergy_feedstock_bridge.py), [`S4_0_main.py`](S4_0_main.py) and 3 more
+- File names include `bioenergy_historical_feedstock_use.csv`, `bioenergy_quantity_basis_audit.csv`, `bioenergy_joint_residue_input_ledger.csv`
+
+### `S3_5_land_use_change.py`
+
+Calculate land transitions and their carbon consequences, including land-price feedbacks.
+
+[Source](S3_5_land_use_change.py) (400 lines) · [`LUCConfig`](S3_5_land_use_change.py#L16) · [`compute_luc_areas`](S3_5_land_use_change.py#L32) · [`get_luc_emis`](S3_5_land_use_change.py#L396)
+
+- Imported by [`S3_0_ds_linear_regional.py`](S3_0_ds_linear_regional.py), [`S4_0_main.py`](S4_0_main.py)
 
 ### `S4_1_results.py`
 
-Normalizes market and emission outputs, mappings, gases, and units; produces detailed/aggregated results and physical versus priced abatement cost summaries.
+Aggregate scenario emissions and export the summary workbook and disaggregated tables.
 
-[Source](../../S4_1_results.py) · 3,301 lines.
+[Source](S4_1_results.py) (3,446 lines) · [`EmissionsAggregator`](S4_1_results.py#L170) · [`summarize_emissions`](S4_1_results.py#L1814) · [`summarize_market`](S4_1_results.py#L2341) · [`generate_cost_summary`](S4_1_results.py#L3005)
 
-Entry points / interfaces: [`print`](../../S4_1_results.py#L87), [`filter_years_for_aggregation`](../../S4_1_results.py#L140), [`EmissionsAggregator`](../../S4_1_results.py#L167), [`summarize_emissions_from_detail`](../../S4_1_results.py#L781), [`summarize_saved_detail_long`](../../S4_1_results.py#L1623), [`write_summary_tables_from_detail_long`](../../S4_1_results.py#L1648), [`summarize_emissions`](../../S4_1_results.py#L1682), [`summarize_market`](../../S4_1_results.py#L2209). Additional interfaces are listed in the source inventory.
+- Imports [`config_paths.py`](config_paths.py), [`processing_output_reference.py`](processing_output_reference.py), [`runtime_data_cache.py`](runtime_data_cache.py)
+- Imported by [`S0_48_history_emission_summary.py`](S0_48_history_emission_summary.py), [`S4_0_main.py`](S4_0_main.py), [`S5_cost_summary_outputs.py`](S5_cost_summary_outputs.py)
+- File names include `cost_summary_by_country_measure.csv`, `cost_summary_by_global_measure.csv`, `s4_1_debug_sample.log`
 
-Direct local imports: [config_paths.py](../../config_paths.py), [runtime_data_cache.py](../../runtime_data_cache.py).
+### `emission_module_manifest.py`
 
-Imported by: [S0_48_history_emission_summary.py](../../S0_48_history_emission_summary.py), [S4_0_main.py](../../S4_0_main.py), [S4_3_results_summary_only.py](../../S4_3_results_summary_only.py), [S5_cost_summary_outputs.py](../../S5_cost_summary_outputs.py), [ST_bioenergy_mvp_test.py](../../ST_bioenergy_mvp_test.py).
+Record which emission modules ran and what each module produced.
 
-### `S4_3_results_summary_only.py`
+[Source](emission_module_manifest.py) (167 lines) · [`count_result_rows`](emission_module_manifest.py#L26) · [`new_emission_module_records`](emission_module_manifest.py#L37) · [`mark_emission_module`](emission_module_manifest.py#L55)
 
-Rebuilds summary and fast-emission tables from saved emission detail without solving supply and demand again.
+- Imported by [`S4_0_main.py`](S4_0_main.py)
+- File names include `emission_module_manifest.csv`
 
-[Source](../../S4_3_results_summary_only.py) · 176 lines.
+## Market response and trade
 
-Entry points / interfaces: [`main`](../../S4_3_results_summary_only.py#L77).
+Read the behavioral equations together with the calibration, allocation and residual checks. Several solver paths share the same underlying accounts.
 
-Direct local imports: [S4_1_results.py](../../S4_1_results.py), [config_paths.py](../../config_paths.py).
+### `model_response.py`
 
-## Experiments, batches, and attribution
+Resolve response options and evaluate supply and food demand relative to the reference.
 
-### `S5_0_1_diagnose_small_variable_importance.py`
+[Source](model_response.py) (509 lines) · [`ModelResponseOptions`](model_response.py#L44) · [`resolve_model_options`](model_response.py#L191) · [`food_income_multiplier`](model_response.py#L404) · [`price_response`](model_response.py#L447)
 
-Investigates small variable-importance values using sampled variation, activation, and regression diagnostics; writes diagnostic workbooks.
+- Imports [`bioenergy_activity_supply.py`](bioenergy_activity_supply.py), [`bioenergy_carbon_accounting.py`](bioenergy_carbon_accounting.py), [`bioenergy_coproduct_accounting.py`](bioenergy_coproduct_accounting.py) and 6 more
+- Imported by [`S2_0_load_data.py`](S2_0_load_data.py), [`S3_0_ds_linear_regional.py`](S3_0_ds_linear_regional.py), [`S4_0_main.py`](S4_0_main.py) and 15 more
 
-[Source](../../S5_0_1_diagnose_small_variable_importance.py) · 500 lines.
+### `baseline_productivity.py`
 
-Entry points / interfaces: [`main`](../../S5_0_1_diagnose_small_variable_importance.py#L451).
+Apply the same future productivity calibration to BASE and the scenarios that use it.
 
-Direct local imports: [config_paths.py](../../config_paths.py).
+[Source](baseline_productivity.py) (122 lines) · [`BaselineProductivity`](baseline_productivity.py#L16) · [`load_baseline_productivity`](baseline_productivity.py#L26) · [`apply_shared_crop_yields`](baseline_productivity.py#L73)
 
-### `S5_0_1_sensitivity_mc_levels.py`
+- Imports [`pasture_luc_accounts.py`](pasture_luc_accounts.py)
+- Imported by [`S4_0_main.py`](S4_0_main.py)
 
-Samples multiple scenario variables and repeatedly runs S4 to estimate importance around emission levels/targets; the current configured sample count is 20,000.
+### `cross_price_categories.py`
 
-[Source](../../S5_0_1_sensitivity_mc_levels.py) · 2,279 lines.
+Distribute cross-price effects over products while conserving the source category elasticity.
 
-Entry points / interfaces: [`SampleResult`](../../S5_0_1_sensitivity_mc_levels.py#L75), [`main`](../../S5_0_1_sensitivity_mc_levels.py#L1826).
+[Source](cross_price_categories.py) (241 lines) · [`CrossPriceCategory`](cross_price_categories.py#L21) · [`trace_cross_price_sources`](cross_price_categories.py#L30) · [`build_price_categories`](cross_price_categories.py#L127)
 
-Direct local imports: [S2_0_load_data.py](../../S2_0_load_data.py), [S3_0_ds_linear_regional.py](../../S3_0_ds_linear_regional.py), [S4_0_main.py](../../S4_0_main.py), [S5_1_1_sensitivity_mc_variable_effect.py](../../S5_1_1_sensitivity_mc_variable_effect.py), [S5_cost_summary_outputs.py](../../S5_cost_summary_outputs.py), [config_paths.py](../../config_paths.py), [model_run_status.py](../../model_run_status.py).
+- Imported by [`S2_0_load_data.py`](S2_0_load_data.py), [`S4_0_main.py`](S4_0_main.py)
 
-Imported by: [S5_0_1_sensitivity_mc_levels_batches.py](../../S5_0_1_sensitivity_mc_levels_batches.py), [S5_0_2_merge_sensitivity_mc_levels_batches.py](../../S5_0_2_merge_sensitivity_mc_levels_batches.py).
+### `linear_demand_cache.py`
 
-### `S5_0_1_sensitivity_mc_levels_batches.py`
+Update supported first-order demand rows relative to the cached baseline.
 
-Assigns a deterministic subset of S5.0 samples to one batch using batch environment settings while preserving global sample identities.
+[Source](linear_demand_cache.py) (203 lines) · [`DemandRebuildRequired`](linear_demand_cache.py#L10) · [`plan_demand_updates`](linear_demand_cache.py#L14) · [`apply_demand_updates`](linear_demand_cache.py#L69)
 
-[Source](../../S5_0_1_sensitivity_mc_levels_batches.py) · 103 lines.
+- Imports [`S3_0_ds_linear_regional.py`](S3_0_ds_linear_regional.py), [`model_response.py`](model_response.py), [`response_data_provenance.py`](response_data_provenance.py)
+- Imported by [`S3_0_ds_linear_regional.py`](S3_0_ds_linear_regional.py), [`response_mc.py`](response_mc.py)
 
-Entry points / interfaces: [`main`](../../S5_0_1_sensitivity_mc_levels_batches.py#L75).
+### `response_excluded.py`
 
-Direct local imports: [S5_0_1_sensitivity_mc_levels.py](../../S5_0_1_sensitivity_mc_levels.py).
+Clear eligible commodities outside the main system using independent own-price responses.
 
-### `S5_0_2_merge_sensitivity_mc_levels_batches.py`
+[Source](response_excluded.py) (176 lines) · [`IndependentDemandPartition`](response_excluded.py#L18) · [`clear_bounded_processing_market`](response_excluded.py#L28) · [`clear_excluded_ce`](response_excluded.py#L79)
 
-Merges S5.0 samples and rebuilds full-ensemble importance statistics using the core statistical routines.
+- Imports [`model_response.py`](model_response.py)
+- Imported by [`S3_0_ds_linear_regional.py`](S3_0_ds_linear_regional.py), [`bioenergy_wood_supply.py`](bioenergy_wood_supply.py)
 
-[Source](../../S5_0_2_merge_sensitivity_mc_levels_batches.py) · 144 lines.
+### `response_nonlinear.py`
 
-Entry points / interfaces: [`main`](../../S5_0_2_merge_sensitivity_mc_levels_batches.py#L104).
+Construct native nonlinear equations, run the staged solve and check residuals independently.
 
-Direct local imports: [S5_0_1_sensitivity_mc_levels.py](../../S5_0_1_sensitivity_mc_levels.py), [config_paths.py](../../config_paths.py).
+[Source](response_nonlinear.py) (513 lines) · [`NativeResponseEquations`](response_nonlinear.py#L26) · [`optimize_native`](response_nonlinear.py#L412) · [`audit_nonlinear_solution`](response_nonlinear.py#L342)
 
-### `S5_1_1_sensitivity_mc_variable_effect.py`
+- Imports [`joint_product_surplus.py`](joint_product_surplus.py), [`land_selection_solver.py`](land_selection_solver.py), [`market_initialization.py`](market_initialization.py) and 6 more
+- Imported by [`S3_0_ds_linear_regional.py`](S3_0_ds_linear_regional.py), [`land_selection_solver.py`](land_selection_solver.py), [`market_initialization.py`](market_initialization.py) and 1 more
+- File names include `response_equation_residuals.csv`, `ces_nonlinear_residuals.csv`, `physical_equation_residuals.csv`
 
-Runs conditional Monte Carlo experiments at specified yield, EF, ruminant-share, and other variable levels; also supplies sampling and bound helpers reused by other S5 workflows.
+### `response_diagnostics.py`
 
-[Source](../../S5_1_1_sensitivity_mc_variable_effect.py) · 3,668 lines.
+Export reference values, equations and diagnostics specific to the selected market response.
 
-Entry points / interfaces: [`resolve_mc_effect_sheet`](../../S5_1_1_sensitivity_mc_variable_effect.py#L79), [`main`](../../S5_1_1_sensitivity_mc_variable_effect.py#L3267).
+[Source](response_diagnostics.py) (435 lines) · [`export_response_inputs`](response_diagnostics.py#L44) · [`first_order_equation_residuals`](response_diagnostics.py#L95) · [`export_response_diagnostics`](response_diagnostics.py#L143)
 
-Direct local imports: [S2_0_load_data.py](../../S2_0_load_data.py), [S3_0_ds_linear_regional.py](../../S3_0_ds_linear_regional.py), [S3_6_scenarios.py](../../S3_6_scenarios.py), [S4_0_main.py](../../S4_0_main.py), [S5_cost_summary_outputs.py](../../S5_cost_summary_outputs.py), [config_paths.py](../../config_paths.py), [market_balance_diagnostics.py](../../market_balance_diagnostics.py), [model_run_status.py](../../model_run_status.py).
+- Imports [`model_response.py`](model_response.py), [`nutrition_shortfall.py`](nutrition_shortfall.py), [`response_nonlinear.py`](response_nonlinear.py) and 1 more
+- Imported by [`S3_0_ds_linear_regional.py`](S3_0_ds_linear_regional.py), [`S4_0_main.py`](S4_0_main.py), [`residue_feed_matching.py`](residue_feed_matching.py) and 2 more
+- File names include `response_equation_residuals.csv`, `ces_nonlinear_residuals.csv`, `physical_equation_residuals.csv`
 
-Imported by: [S5_0_1_sensitivity_mc_levels.py](../../S5_0_1_sensitivity_mc_levels.py), [S5_1_1_sensitivity_mc_variable_effect_batches.py](../../S5_1_1_sensitivity_mc_variable_effect_batches.py), [S5_1_3_merge_variable_effect_batches.py](../../S5_1_3_merge_variable_effect_batches.py), [S5_3_1_sensitivity_panel_yield_ef.py](../../S5_3_1_sensitivity_panel_yield_ef.py), [S5_4_1_monte_carlo_full_variables.py](../../S5_4_1_monte_carlo_full_variables.py).
+### `market_balance_diagnostics.py`
 
-### `S5_1_1_sensitivity_mc_variable_effect_batches.py`
+Reconstruct market balances consistently for solver, scenario and experiment reports.
 
-Wraps one S5.1 conditional-MC batch, handling batch indices, total batch count, and resume configuration.
+[Source](market_balance_diagnostics.py) (469 lines) · [`build_market_balance_diagnostics`](market_balance_diagnostics.py#L132) · [`summarize_market_balance_frame`](market_balance_diagnostics.py#L253) · [`read_market_balance_summary`](market_balance_diagnostics.py#L423)
 
-[Source](../../S5_1_1_sensitivity_mc_variable_effect_batches.py) · 107 lines.
+- Imported by [`S3_0_ds_linear_regional.py`](S3_0_ds_linear_regional.py), [`S4_0_main.py`](S4_0_main.py), [`S5_1_1_sensitivity_mc_variable_effect.py`](S5_1_1_sensitivity_mc_variable_effect.py) and 2 more
+- File names include `commodity_balance_by_commodity.csv`
 
-Entry points / interfaces: [`main`](../../S5_1_1_sensitivity_mc_variable_effect_batches.py#L78).
+### `market_feed_prices.py`
 
-Direct local imports: [S5_1_1_sensitivity_mc_variable_effect.py](../../S5_1_1_sensitivity_mc_variable_effect.py).
+Feed purchased feed price changes back into livestock costs relative to the calibration.
 
-### `S5_1_2_rebuild_fig_effect_sensivity_data.py`
+[Source](market_feed_prices.py) (100 lines) · [`attach_market_feed_prices`](market_feed_prices.py#L20) · [`audit_market_feed_prices`](market_feed_prices.py#L88)
 
-Rebuilds legacy Fig5 sample, histogram, summary, target, and audit tables from existing S5.1 outputs without new model solves.
+- Imports [`model_response.py`](model_response.py)
+- Imported by [`S3_0_ds_linear_regional.py`](S3_0_ds_linear_regional.py), [`market_resource_prices.py`](market_resource_prices.py)
+- File names include `market_feed_price_links.csv`, `market_feed_price_unresponsive_accounts.csv`
 
-[Source](../../S5_1_2_rebuild_fig_effect_sensivity_data.py) · 483 lines.
+### `market_resource_prices.py`
 
-Entry points / interfaces: [`main`](../../S5_1_2_rebuild_fig_effect_sensivity_data.py#L274).
+Propagate resource and net-trade scarcity prices to native constant-elasticity scenarios.
 
-Direct local imports: [config_paths.py](../../config_paths.py).
+[Source](market_resource_prices.py) (343 lines) · [`resource_quote_units`](market_resource_prices.py#L17) · [`initialize_market_prices`](market_resource_prices.py#L33) · [`attach_crop_residue_prices`](market_resource_prices.py#L82)
 
-### `S5_1_3_merge_variable_effect_batches.py`
+- Imports [`linear_resource_kkt.py`](linear_resource_kkt.py), [`market_feed_prices.py`](market_feed_prices.py), [`model_response.py`](model_response.py)
+- Imported by [`S3_0_ds_linear_regional.py`](S3_0_ds_linear_regional.py), [`residue_feed_matching.py`](residue_feed_matching.py), [`response_nonlinear.py`](response_nonlinear.py)
+- File names include `feed_resource_price_units.csv`, `crop_residue_price_units.csv`, `physical_resource_price_units.csv`
 
-Validates and merges S5.1 samples, statuses, and metadata, then rebuilds grouped outputs and experiment-level cost summaries.
+### `armington_ces.py`
 
-[Source](../../S5_1_3_merge_variable_effect_batches.py) · 485 lines.
+Calibrate the domestic and imported CES quantities and integrate them with the sequential linear solver.
 
-Entry points / interfaces: [`main`](../../S5_1_3_merge_variable_effect_batches.py#L203).
+[Source](armington_ces.py) (757 lines) · [`CESAccount`](armington_ces.py#L18) · [`balance_reference_accounts`](armington_ces.py#L93) · [`attach_ces_sources`](armington_ces.py#L99)
 
-Direct local imports: [S5_1_1_sensitivity_mc_variable_effect.py](../../S5_1_1_sensitivity_mc_variable_effect.py), [S5_cost_summary_outputs.py](../../S5_cost_summary_outputs.py), [config_paths.py](../../config_paths.py).
+- Imports [`trade_export_entry.py`](trade_export_entry.py), [`trade_reference.py`](trade_reference.py), [`trade_source_model.py`](trade_source_model.py)
+- Imported by [`S3_0_ds_linear_regional.py`](S3_0_ds_linear_regional.py), [`ces_proximal_solver.py`](ces_proximal_solver.py), [`trade_source_model.py`](trade_source_model.py)
+- File names include `armington_reference_accounts.csv`, `armington_import_entry_parameters.csv`, `armington_future_import_share_audit.csv`
 
-### `S5_3_1_forest_area_fixed_sensitivity.py`
+### `ces_proximal_solver.py`
 
-Scans forest targets with yield, EF, and ruminant caps fixed, reusing the panel engine and exporting forest-sensitivity/process-emission results.
+Check the residuals of a local CES solution when the sequential linear iteration stalls.
 
-[Source](../../S5_3_1_forest_area_fixed_sensitivity.py) · 105 lines.
+[Source](ces_proximal_solver.py) (681 lines) · [`ces_error`](ces_proximal_solver.py#L39) · [`linearize_at`](ces_proximal_solver.py#L62) · [`clean_fixed_objective`](ces_proximal_solver.py#L104)
 
-Entry points / interfaces: [`parse_args`](../../S5_3_1_forest_area_fixed_sensitivity.py#L34), [`main`](../../S5_3_1_forest_area_fixed_sensitivity.py#L77).
+- Imports [`armington_ces.py`](armington_ces.py), [`ces_tangent_reduction.py`](ces_tangent_reduction.py), [`solver_budget.py`](solver_budget.py) and 1 more
+- Imported by [`S3_0_ds_linear_regional.py`](S3_0_ds_linear_regional.py), [`land_selection_solver.py`](land_selection_solver.py), [`trade_source_model.py`](trade_source_model.py)
+- File names include `ces_proximal_solver.json`
 
-Direct local imports: [S5_3_1_sensitivity_panel_yield_ef.py](../../S5_3_1_sensitivity_panel_yield_ef.py).
+### `ces_tangent_reduction.py`
 
-### `S5_3_1_sensitivity_panel_yield_ef.py`
+Reduce the CES tangent linear program and replay its original constraints for verification.
 
-Runs yield-by-EF grids under forest and ruminant-share settings, recording emissions, realized nutrition/land indicators, and feasibility diagnostics for contour plots.
+[Source](ces_tangent_reduction.py) (207 lines) · [`solve_reduced_tangent`](ces_tangent_reduction.py#L20)
 
-[Source](../../S5_3_1_sensitivity_panel_yield_ef.py) · 2,044 lines.
+- Imports [`solver_budget.py`](solver_budget.py)
+- Imported by [`ces_proximal_solver.py`](ces_proximal_solver.py), [`land_selection_solver.py`](land_selection_solver.py)
 
-Entry points / interfaces: [`main`](../../S5_3_1_sensitivity_panel_yield_ef.py#L1344).
+### `joint_product_surplus.py`
 
-Direct local imports: [S1_0_schema.py](../../S1_0_schema.py), [S2_0_load_data.py](../../S2_0_load_data.py), [S3_6_scenarios.py](../../S3_6_scenarios.py), [S4_0_main.py](../../S4_0_main.py), [S5_1_1_sensitivity_mc_variable_effect.py](../../S5_1_1_sensitivity_mc_variable_effect.py), [S5_cost_summary_outputs.py](../../S5_cost_summary_outputs.py), [config_paths.py](../../config_paths.py), [market_balance_diagnostics.py](../../market_balance_diagnostics.py), [model_run_status.py](../../model_run_status.py).
+Allow unsold nonfood coproducts and enforce the corresponding disposal price conditions.
 
-Imported by: [S5_3_1_forest_area_fixed_sensitivity.py](../../S5_3_1_forest_area_fixed_sensitivity.py), [S5_3_1_sensitivity_panel_yield_ef_batches.py](../../S5_3_1_sensitivity_panel_yield_ef_batches.py), [S5_3_1_sensitivity_panel_yield_ef_v2.py](../../S5_3_1_sensitivity_panel_yield_ef_v2.py), [S5_3_3_merge_panel_yield_ef_batches.py](../../S5_3_3_merge_panel_yield_ef_batches.py).
+[Source](joint_product_surplus.py) (112 lines) · [`attach_primary_surplus`](joint_product_surplus.py#L15) · [`marketed_sales_residuals`](joint_product_surplus.py#L51) · [`audit_primary_surplus`](joint_product_surplus.py#L70)
 
-### `S5_3_1_sensitivity_panel_yield_ef_batches.py`
+- Imports [`model_response.py`](model_response.py)
+- Imported by [`S3_0_ds_linear_regional.py`](S3_0_ds_linear_regional.py), [`market_initialization.py`](market_initialization.py), [`response_nonlinear.py`](response_nonlinear.py)
+- File names include `primary_product_surplus.csv`, `primary_surplus_eligibility.csv`
 
-Partitions the S5.3 scenario grid into batches and passes configuration overrides to the panel runner.
+### `linear_resource_kkt.py`
 
-[Source](../../S5_3_1_sensitivity_panel_yield_ef_batches.py) · 156 lines.
+Compute scarcity prices from the optimality conditions of the resource allocation network.
 
-Entry points / interfaces: [`main`](../../S5_3_1_sensitivity_panel_yield_ef_batches.py#L123).
+[Source](linear_resource_kkt.py) (149 lines) · [`ResourcePriceNetwork`](linear_resource_kkt.py#L17) · [`add_linear_resource_prices`](linear_resource_kkt.py#L27)
 
-Direct local imports: [S5_3_1_sensitivity_panel_yield_ef.py](../../S5_3_1_sensitivity_panel_yield_ef.py).
+- Imported by [`market_resource_prices.py`](market_resource_prices.py)
 
-Imported by: [S5_3_1_sensitivity_panel_yield_ef_batches_v2.py](../../S5_3_1_sensitivity_panel_yield_ef_batches_v2.py).
+### `nutrition_shortfall.py`
 
-### `S5_3_1_sensitivity_panel_yield_ef_batches_v2.py`
+Apply the configured proportional food top-up and document remaining nutrition gaps.
 
-Combines the original batch interface with the v2 linked-axis configuration and output layout.
+[Source](nutrition_shortfall.py) (136 lines) · [`attach_first_order_food_floor`](nutrition_shortfall.py#L14) · [`audit_first_order_food_floor`](nutrition_shortfall.py#L47) · [`attach_nutrition_topup`](nutrition_shortfall.py#L67)
 
-[Source](../../S5_3_1_sensitivity_panel_yield_ef_batches_v2.py) · 44 lines.
+- Imports [`model_response.py`](model_response.py)
+- Imported by [`S3_0_ds_linear_regional.py`](S3_0_ds_linear_regional.py), [`response_diagnostics.py`](response_diagnostics.py), [`response_nonlinear.py`](response_nonlinear.py)
 
-Entry points / interfaces: [`main`](../../S5_3_1_sensitivity_panel_yield_ef_batches_v2.py#L9).
+### `resource_cost_prices.py`
 
-Direct local imports: [S5_3_1_sensitivity_panel_yield_ef_batches.py](../../S5_3_1_sensitivity_panel_yield_ef_batches.py), [S5_3_1_sensitivity_panel_yield_ef_v2.py](../../S5_3_1_sensitivity_panel_yield_ef_v2.py).
+Convert costs denominated in 2017 USD to the commodity units used at calibration.
 
-### `S5_3_1_sensitivity_panel_yield_ef_v2.py`
+[Source](resource_cost_prices.py) (63 lines) · [`reference_sha256`](resource_cost_prices.py#L18) · [`load_resource_cost_price_reference`](resource_cost_prices.py#L22)
 
-Defines coupled panel axes: E/L coordinates move EF/fertilizer/crop-soil factors together and manure oppositely; the L/A-labelled axis links yield and inverse feed intensity. Axis meanings differ from v1.
+- Imports [`config_paths.py`](config_paths.py)
+- Imported by [`S4_0_main.py`](S4_0_main.py), [`model_response.py`](model_response.py)
 
-[Source](../../S5_3_1_sensitivity_panel_yield_ef_v2.py) · 372 lines.
+### `trade_export_capacity.py`
 
-Entry points / interfaces: [`apply_v2_axis_aliases`](../../S5_3_1_sensitivity_panel_yield_ef_v2.py#L228), [`postprocess_v2_outputs`](../../S5_3_1_sensitivity_panel_yield_ef_v2.py#L318), [`main`](../../S5_3_1_sensitivity_panel_yield_ef_v2.py#L339).
+Specify additions to future net-export capacity in physical tonnes per year.
 
-Direct local imports: [S3_6_scenarios.py](../../S3_6_scenarios.py), [S5_3_1_sensitivity_panel_yield_ef.py](../../S5_3_1_sensitivity_panel_yield_ef.py).
+[Source](trade_export_capacity.py) (31 lines) · [`normalize_export_capacity_additions`](trade_export_capacity.py#L5)
 
-Imported by: [S5_3_1_sensitivity_panel_yield_ef_batches_v2.py](../../S5_3_1_sensitivity_panel_yield_ef_batches_v2.py), [S5_3_2_panel_data_summary_v2.py](../../S5_3_2_panel_data_summary_v2.py), [S5_3_3_merge_panel_yield_ef_batches_v2.py](../../S5_3_3_merge_panel_yield_ef_batches_v2.py).
+- Imported by [`S3_0_ds_linear_regional.py`](S3_0_ds_linear_regional.py)
 
-### `S5_3_2_panel_data_summary.py`
+### `trade_export_entry.py`
 
-Reads merged panel tables, reconstructs plotting fields, and reports missing points and emission detail; does not copy individual run directories.
+Specify prospective trade origins independently of the historical accounts.
 
-[Source](../../S5_3_2_panel_data_summary.py) · 1,424 lines.
+[Source](trade_export_entry.py) (172 lines) · [`historical_export_entry_reference`](trade_export_entry.py#L8) · [`complete_observed_market_reference`](trade_export_entry.py#L62) · [`future_export_source_reference`](trade_export_entry.py#L92)
 
-Entry points / interfaces: [`main`](../../S5_3_2_panel_data_summary.py#L1153).
+- Imported by [`S4_0_main.py`](S4_0_main.py), [`armington_ces.py`](armington_ces.py)
 
-Direct local imports: [config_paths.py](../../config_paths.py).
+### `trade_reference.py`
 
-Imported by: [S5_3_2_panel_data_summary_v2.py](../../S5_3_2_panel_data_summary_v2.py).
+Reconcile uses and gross trade with observed production while minimizing changes to the reference.
 
-### `S5_3_2_panel_data_summary_v2.py`
+[Source](trade_reference.py) (85 lines) · [`calibrate_trade_accounts`](trade_reference.py#L11)
 
-Applies panel summarization to v2 outputs and axis definitions, producing plot-ready data and missing-point diagnostics.
+- Imported by [`armington_ces.py`](armington_ces.py), [`reference_reconciliation.py`](reference_reconciliation.py)
 
-[Source](../../S5_3_2_panel_data_summary_v2.py) · 202 lines.
+### `trade_source_ces.py`
 
-Entry points / interfaces: [`main`](../../S5_3_2_panel_data_summary_v2.py#L168).
+Calculate a cost-consistent mix of suppliers for the aggregate world import pool.
 
-Direct local imports: [S5_3_1_sensitivity_panel_yield_ef_v2.py](../../S5_3_1_sensitivity_panel_yield_ef_v2.py), [S5_3_2_panel_data_summary.py](../../S5_3_2_panel_data_summary.py).
+[Source](trade_source_ces.py) (86 lines) · [`SourceCES`](trade_source_ces.py#L18) · [`source_pools_from_ledger`](trade_source_ces.py#L46) · [`nested_physical_mix`](trade_source_ces.py#L76)
 
-### `S5_3_3_merge_panel_yield_ef_batches.py`
+- Imported by [`residue_feed_matching.py`](residue_feed_matching.py), [`trade_source_model.py`](trade_source_model.py)
 
-Checks expected batch/scenario coverage, unique IDs, and terminal statuses before merging panel CSVs and cost summaries; keeps original run directories in place.
+### `trade_source_model.py`
 
-[Source](../../S5_3_3_merge_panel_yield_ef_batches.py) · 729 lines.
+Impose and verify the equations governing the calibrated import pool.
 
-Entry points / interfaces: [`main`](../../S5_3_3_merge_panel_yield_ef_batches.py#L432).
+[Source](trade_source_model.py) (274 lines) · [`initialize_source_pools`](trade_source_model.py#L9) · [`attach_source_exports`](trade_source_model.py#L96) · [`pool_values`](trade_source_model.py#L130)
 
-Direct local imports: [S5_3_1_sensitivity_panel_yield_ef.py](../../S5_3_1_sensitivity_panel_yield_ef.py), [S5_cost_summary_outputs.py](../../S5_cost_summary_outputs.py).
+- Imports [`armington_ces.py`](armington_ces.py), [`ces_proximal_solver.py`](ces_proximal_solver.py), [`trade_source_ces.py`](trade_source_ces.py)
+- Imported by [`S3_0_ds_linear_regional.py`](S3_0_ds_linear_regional.py), [`armington_ces.py`](armington_ces.py), [`ces_proximal_solver.py`](ces_proximal_solver.py) and 2 more
+- File names include `import_only_supply_price_references.csv`
 
-Imported by: [S5_3_3_merge_panel_yield_ef_batches_v2.py](../../S5_3_3_merge_panel_yield_ef_batches_v2.py).
+## Initialization and solver controls
 
-### `S5_3_3_merge_panel_yield_ef_batches_v2.py`
+Locate starting coordinates, diagnose an unsuccessful stage and inspect a saved solver model.
 
-Reuses the strict panel merger with the v2 module and output-root settings.
+### `market_initialization.py`
 
-[Source](../../S5_3_3_merge_panel_yield_ef_batches_v2.py) · 47 lines.
+Construct and verify a starting point for the native nonlinear market and record the initialization stages.
 
-Entry points / interfaces: [`main`](../../S5_3_3_merge_panel_yield_ef_batches_v2.py#L24).
+[Source](market_initialization.py) (2,241 lines) · [`initialize_native_market`](market_initialization.py#L343) · [`_initialize_attempt`](market_initialization.py#L432)
 
-Direct local imports: [S5_3_1_sensitivity_panel_yield_ef_v2.py](../../S5_3_1_sensitivity_panel_yield_ef_v2.py), [S5_3_3_merge_panel_yield_ef_batches.py](../../S5_3_3_merge_panel_yield_ef_batches.py).
+- Imports [`bio_market_equilibrium.py`](bio_market_equilibrium.py), [`config_paths.py`](config_paths.py), [`joint_product_surplus.py`](joint_product_surplus.py) and 5 more
+- Imported by [`land_selection_solver.py`](land_selection_solver.py), [`response_nonlinear.py`](response_nonlinear.py)
+- File names include `primary_market_solution.csv`, `response_input_accounts.csv.gz`, `medium_2d_2080.npz`
 
-### `S5_4_1_monte_carlo_full_variables.py`
+### `priced_market_starts.py`
 
-Full-variable Monte Carlo through S4; records draws, statuses, fast totals, global process emissions, weighted parameters, realized diets, and land balance.
+Select exact or nearby audited land-market coordinates by model identity and variable order.
 
-[Source](../../S5_4_1_monte_carlo_full_variables.py) · 2,698 lines.
+[Source](priced_market_starts.py) (50 lines) · [`select_priced_start`](priced_market_starts.py#L12)
 
-Entry points / interfaces: [`main`](../../S5_4_1_monte_carlo_full_variables.py#L1825).
+- Imported by [`land_market_start.py`](land_market_start.py)
+- File names include `priced_starts.json`
 
-Direct local imports: [S1_0_schema.py](../../S1_0_schema.py), [S2_0_load_data.py](../../S2_0_load_data.py), [S4_0_main.py](../../S4_0_main.py), [S5_1_1_sensitivity_mc_variable_effect.py](../../S5_1_1_sensitivity_mc_variable_effect.py), [S5_cost_summary_outputs.py](../../S5_cost_summary_outputs.py), [config_paths.py](../../config_paths.py), [market_balance_diagnostics.py](../../market_balance_diagnostics.py), [model_run_status.py](../../model_run_status.py).
+### `land_market_start.py`
 
-Imported by: [S5_4_1_monte_carlo_full_variables_batches.py](../../S5_4_1_monte_carlo_full_variables_batches.py), [S5_4_3_extreme_robustness_test.py](../../S5_4_3_extreme_robustness_test.py), [S5_5_1_Region-Item-Process_Importance_Gen.py](../../S5_5_1_Region-Item-Process_Importance_Gen.py), [S5_6_1_max_emission_reduction_potential.py](../../S5_6_1_max_emission_reduction_potential.py), [S5_6_4_max_reduction_impend.py](../../S5_6_4_max_reduction_impend.py), [S5_7_1_strategy_endpoint_rerun_max_reduction_potential.py](../../S5_7_1_strategy_endpoint_rerun_max_reduction_potential.py).
+Construct land-market starting coordinates and conditional allocations.
 
-### `S5_4_1_monte_carlo_full_variables_batches.py`
+[Source](land_market_start.py) (208 lines) · [`MarketStart`](land_market_start.py#L18) · [`land_market_starts`](land_market_start.py#L31) · [`ResidueOriginAllocation`](land_market_start.py#L116)
 
-Deterministically divides S5.4 samples into batches and handles resume and run-directory cleanup settings.
+- Imports [`priced_market_starts.py`](priced_market_starts.py)
+- Imported by [`market_initialization.py`](market_initialization.py)
+- File names include `priced_starts.json`
 
-[Source](../../S5_4_1_monte_carlo_full_variables_batches.py) · 173 lines.
+### `land_market_equilibrium.py`
 
-Entry points / interfaces: [`main`](../../S5_4_1_monte_carlo_full_variables_batches.py#L140).
+Solve coupled national land and commodity complementarity conditions and clear the shared market.
 
-Direct local imports: [S5_4_1_monte_carlo_full_variables.py](../../S5_4_1_monte_carlo_full_variables.py).
+[Source](land_market_equilibrium.py) (366 lines) · [`land_path_runtime`](land_market_equilibrium.py#L23) · [`country_land_market`](land_market_equilibrium.py#L51)
 
-### `S5_4_2_merge_batches.py`
+- Imported by [`market_initialization.py`](market_initialization.py)
+- File names include `libraries.json`, `land_carbon_market_iterations.csv`
 
-Validates batches and sample provenance before merging successful emissions, variables, diets, land indicators, and costs; excludes failed runs from successful result tables.
+### `land_selection_solver.py`
 
-[Source](../../S5_4_2_merge_batches.py) · 592 lines.
+Select source land while holding the verified CES market conditions.
 
-Entry points / interfaces: [`main`](../../S5_4_2_merge_batches.py#L476).
+[Source](land_selection_solver.py) (478 lines) · [`reconcile_retirement_at_fixed_market`](land_selection_solver.py#L14) · [`select_verified_market_land`](land_selection_solver.py#L86)
 
-Direct local imports: [S5_cost_summary_outputs.py](../../S5_cost_summary_outputs.py), [config_paths.py](../../config_paths.py).
+- Imports [`ces_proximal_solver.py`](ces_proximal_solver.py), [`ces_tangent_reduction.py`](ces_tangent_reduction.py), [`market_initialization.py`](market_initialization.py) and 6 more
+- Imported by [`S3_0_ds_linear_regional.py`](S3_0_ds_linear_regional.py), [`market_initialization.py`](market_initialization.py), [`response_nonlinear.py`](response_nonlinear.py)
+- File names include `land_affine_selection.json`, `land_selection_audit.csv`, `land_materialization_failure.lp`
 
-### `S5_4_3_extreme_robustness_test.py`
+### `install_land_market_runtime.py`
 
-Replaces random draws with five fixed endpoint/stress configurations to examine extreme-case feasibility; retained as a scientific robustness-analysis entry point.
+Set up the optional PATH runtime used to initialize the land market.
 
-[Source](../../S5_4_3_extreme_robustness_test.py) · 343 lines.
+[Source](install_land_market_runtime.py) (33 lines) · [Script entry](install_land_market_runtime.py#L8)
 
-Entry points / interfaces: [`build_extreme_unit_matrix`](../../S5_4_3_extreme_robustness_test.py#L117), [`parse_args`](../../S5_4_3_extreme_robustness_test.py#L299), [`main`](../../S5_4_3_extreme_robustness_test.py#L317).
+- File names include `libraries.json`
 
-Direct local imports: [S5_4_1_monte_carlo_full_variables.py](../../S5_4_1_monte_carlo_full_variables.py), [config_paths.py](../../config_paths.py).
+### `native_solver_continuation.py`
 
-### `S5_5_0_Region-Item-Process_Importance_extract_previous.py`
+Decide when to continue the same native solve and save checkpoints for inspection.
 
-Audits older S5.1/S5.3/S5.4 outputs for sufficient detailed emissions and reconstructs structural data where possible; global totals cannot recover missing country detail.
+[Source](native_solver_continuation.py) (163 lines) · [`solve_with_progress`](native_solver_continuation.py#L42)
 
-[Source](../../S5_5_0_Region-Item-Process_Importance_extract_previous.py) · 1,378 lines.
+- Imports [`solver_model_export.py`](solver_model_export.py)
+- Imported by [`response_nonlinear.py`](response_nonlinear.py)
+- File names include `checkpoint.json`, `point.csv`, `status.json`
 
-Entry points / interfaces: [`build_region_item_process_importance`](../../S5_5_0_Region-Item-Process_Importance_extract_previous.py#L1263), [`main`](../../S5_5_0_Region-Item-Process_Importance_extract_previous.py#L1371).
+### `solver_budget.py`
 
-Direct local imports: [SP_M1a_Figure_pie_structure_pre.py](../../SP_M1a_Figure_pie_structure_pre.py), [config_paths.py](../../config_paths.py).
+Account for the shared elapsed-time budget across stages of a first-order solve.
 
-### `S5_5_1_Region-Item-Process_Importance_Gen.py`
+[Source](solver_budget.py) (75 lines) · [`SolveBudgetExceeded`](solver_budget.py#L14) · [`SolveBudget`](solver_budget.py#L19) · [`attach_budget`](solver_budget.py#L46)
 
-Reuses full-variable MC while retaining detailed emissions to build region/item/process totals, shares, and distribution tables for structural analysis.
+- Imported by [`S3_0_ds_linear_regional.py`](S3_0_ds_linear_regional.py), [`S4_0_main.py`](S4_0_main.py), [`ces_proximal_solver.py`](ces_proximal_solver.py) and 2 more
 
-[Source](../../S5_5_1_Region-Item-Process_Importance_Gen.py) · 1,496 lines.
+### `solver_model_export.py`
 
-Entry points / interfaces: [`main`](../../S5_5_1_Region-Item-Process_Importance_Gen.py#L1474).
+Export full-precision model snapshots with stable variable names for diagnosis.
 
-Direct local imports: [S5_4_1_monte_carlo_full_variables.py](../../S5_4_1_monte_carlo_full_variables.py), [S5_cost_summary_outputs.py](../../S5_cost_summary_outputs.py), [SP_M1a_Figure_pie_structure_pre.py](../../SP_M1a_Figure_pie_structure_pre.py), [config_paths.py](../../config_paths.py).
+[Source](solver_model_export.py) (58 lines) · [`replay_reported_conflict`](solver_model_export.py#L6) · [`export_failure_model`](solver_model_export.py#L29)
 
-### `S5_5_2_Region-Item-Process_Importance_Gen_batches.py`
+- Imported by [`S3_0_ds_linear_regional.py`](S3_0_ds_linear_regional.py), [`land_selection_solver.py`](land_selection_solver.py), [`native_solver_continuation.py`](native_solver_continuation.py) and 1 more
 
-Loads the hyphenated S5.5 script dynamically and runs one consistent MC/structural-processing batch.
+## Production and commodity accounts
 
-[Source](../../S5_5_2_Region-Item-Process_Importance_Gen_batches.py) · 157 lines.
+Follow commodity uses, measure conversion and joint outputs. Check which records have evidence for positive domestic production.
 
-Entry points / interfaces: [`main`](../../S5_5_2_Region-Item-Process_Importance_Gen_batches.py#L133).
+### `commodity_reference.py`
 
-### `S5_5_3_Region-Item-Process_Importance_merge_batches.py`
+Allocate the dictionary-mapped food balance among food, feed, seed and nonfood uses.
 
-Validates S5.5 batches and creates merged_structure tables from detailed batch results without copying the original output trees.
+[Source](commodity_reference.py) (280 lines) · [`split_scope_factors`](commodity_reference.py#L23) · [`components_from_long`](commodity_reference.py#L102) · [`reference_nonfood`](commodity_reference.py#L178)
 
-[Source](../../S5_5_3_Region-Item-Process_Importance_merge_batches.py) · 114 lines.
+- Imports [`item_dictionary.py`](item_dictionary.py), [`oilcrop_accounts.py`](oilcrop_accounts.py), [`pasture_luc_accounts.py`](pasture_luc_accounts.py) and 1 more
+- Imported by [`S0_37_FBS_Demand_base_refill.py`](S0_37_FBS_Demand_base_refill.py), [`S0_41_Scenario_multiplier_bestHisValue_extract.py`](S0_41_Scenario_multiplier_bestHisValue_extract.py), [`S2_0_load_data.py`](S2_0_load_data.py) and 2 more
 
-Entry points / interfaces: [`main`](../../S5_5_3_Region-Item-Process_Importance_merge_batches.py#L92).
+### `cotton_joint_accounts.py`
 
-### `S5_6_1_max_emission_reduction_potential.py`
+Reconcile seed cotton, ginning coproducts and traded lint in raw-equivalent units.
 
-Runs baseline, global packages/single measures, and country-action endpoints to compare tested reduction potentials; does not prove an optimum over all policy choices.
+[Source](cotton_joint_accounts.py) (138 lines) · [`CottonReference`](cotton_joint_accounts.py#L15) · [`load_cotton_reference`](cotton_joint_accounts.py#L21) · [`cotton_market_history`](cotton_joint_accounts.py#L39)
 
-[Source](../../S5_6_1_max_emission_reduction_potential.py) · 1,057 lines.
+- Imports [`config_paths.py`](config_paths.py)
+- Imported by [`S3_0_ds_linear_regional.py`](S3_0_ds_linear_regional.py), [`S4_0_main.py`](S4_0_main.py)
+- File names include `manifest.json`, `conversions.csv`, `base_joint_accounts.csv`
 
-Entry points / interfaces: [`ScenarioPlan`](../../S5_6_1_max_emission_reduction_potential.py#L183), [`parse_args`](../../S5_6_1_max_emission_reduction_potential.py#L918), [`main`](../../S5_6_1_max_emission_reduction_potential.py#L985).
+### `cotton_oilcrop_land.py`
 
-Direct local imports: [S1_0_schema.py](../../S1_0_schema.py), [S2_0_load_data.py](../../S2_0_load_data.py), [S4_0_main.py](../../S4_0_main.py), [S5_4_1_monte_carlo_full_variables.py](../../S5_4_1_monte_carlo_full_variables.py), [S5_cost_summary_outputs.py](../../S5_cost_summary_outputs.py), [config_paths.py](../../config_paths.py), [model_run_status.py](../../model_run_status.py).
+Share farm area between seed cotton and its cottonseed coproduct.
 
-Imported by: [S5_6_1_max_emission_reduction_potential_batches.py](../../S5_6_1_max_emission_reduction_potential_batches.py), [S5_6_2_merge_batches.py](../../S5_6_2_merge_batches.py), [S5_6_4_max_reduction_impend.py](../../S5_6_4_max_reduction_impend.py), [S5_7_1_strategy_endpoint_rerun_max_reduction_potential.py](../../S5_7_1_strategy_endpoint_rerun_max_reduction_potential.py), [S5_8_1_country_strategy_map_sensitivity.py](../../S5_8_1_country_strategy_map_sensitivity.py).
+[Source](cotton_oilcrop_land.py) (94 lines) · [`bind_oilcrop_land`](cotton_oilcrop_land.py#L7) · [`realized_joint_accounts`](cotton_oilcrop_land.py#L71)
 
-### `S5_6_1_max_emission_reduction_potential_batches.py`
+- Imported by [`S3_0_ds_linear_regional.py`](S3_0_ds_linear_regional.py)
 
-Partitions country endpoints; the first batch additionally runs shared reference/global scenarios.
+### `cotton_result_accounts.py`
 
-[Source](../../S5_6_1_max_emission_reduction_potential_batches.py) · 262 lines.
+Attribute cotton area and output once in S4 land and emission reports.
 
-Entry points / interfaces: [`main`](../../S5_6_1_max_emission_reduction_potential_batches.py#L233).
+[Source](cotton_result_accounts.py) (60 lines) · [`crop_fields`](cotton_result_accounts.py#L11) · [`covered_fields`](cotton_result_accounts.py#L41) · [`assert_fertilizer_coverage`](cotton_result_accounts.py#L46)
 
-Direct local imports: [S1_0_schema.py](../../S1_0_schema.py), [S2_0_load_data.py](../../S2_0_load_data.py), [S5_6_1_max_emission_reduction_potential.py](../../S5_6_1_max_emission_reduction_potential.py).
+- Imported by [`S4_0_main.py`](S4_0_main.py)
 
-### `S5_6_2_merge_batches.py`
+### `crop_production_recovery.py`
 
-Merges S5.6 designs and statuses and recalculates national/global reductions against the common merged reference.
+Recover missing crop observations from the specified original FAOSTAT records.
 
-[Source](../../S5_6_2_merge_batches.py) · 301 lines.
+[Source](crop_production_recovery.py) (148 lines) · [`recovery_source_files`](crop_production_recovery.py#L32) · [`load_crop_production_recovery`](crop_production_recovery.py#L44) · [`apply_crop_production_recovery`](crop_production_recovery.py#L102)
 
-Entry points / interfaces: [`main`](../../S5_6_2_merge_batches.py#L217).
+- Imports [`pasture_luc_accounts.py`](pasture_luc_accounts.py), [`provenance_paths.py`](provenance_paths.py)
+- Imported by [`S2_0_load_data.py`](S2_0_load_data.py), [`feed_bundle_release.py`](feed_bundle_release.py)
+- File names include `crop_production_recovery.csv`
 
-Direct local imports: [S1_0_schema.py](../../S1_0_schema.py), [S2_0_load_data.py](../../S2_0_load_data.py), [S5_6_1_max_emission_reduction_potential.py](../../S5_6_1_max_emission_reduction_potential.py).
+### `crop_yield_reference.py`
 
-### `S5_6_4_max_reduction_impend.py`
+Estimate missing reference crop yields using the selected source evidence.
 
-Relaxes measures in a prescribed order until a strong endpoint becomes feasible; records the first feasible combination as a greedy search result.
+[Source](crop_yield_reference.py) (243 lines) · [`yield_reference_source_files`](crop_yield_reference.py#L58) · [`load_crop_yield_reference`](crop_yield_reference.py#L129) · [`apply_crop_yield_reference`](crop_yield_reference.py#L200)
 
-[Source](../../S5_6_4_max_reduction_impend.py) · 921 lines.
+- Imports [`pasture_luc_accounts.py`](pasture_luc_accounts.py), [`provenance_paths.py`](provenance_paths.py)
+- Imported by [`S2_0_load_data.py`](S2_0_load_data.py), [`feed_bundle_release.py`](feed_bundle_release.py), [`pasture_luc_accounts.py`](pasture_luc_accounts.py)
+- File names include `crop_yield_reference.csv`, `crop_yield_reference_donors.csv`, `crop_yield_reference_provenance.json`
 
-Entry points / interfaces: [`parse_args`](../../S5_6_4_max_reduction_impend.py#L737), [`main`](../../S5_6_4_max_reduction_impend.py#L778).
+### `human_food_reporting.py`
 
-Direct local imports: [S1_0_schema.py](../../S1_0_schema.py), [S2_0_load_data.py](../../S2_0_load_data.py), [S4_0_main.py](../../S4_0_main.py), [S5_4_1_monte_carlo_full_variables.py](../../S5_4_1_monte_carlo_full_variables.py), [S5_6_1_max_emission_reduction_potential.py](../../S5_6_1_max_emission_reduction_potential.py), [S5_cost_summary_outputs.py](../../S5_cost_summary_outputs.py).
+Report physical human food separately from feed, seed and other commodity uses.
 
-### `S5_7_1_strategy_endpoint_rerun_max_reduction_potential.py`
+[Source](human_food_reporting.py) (48 lines) · [`MissingHumanFoodAccount`](human_food_reporting.py#L5) · [`human_food_quantity`](human_food_reporting.py#L16) · [`country_seed_demand`](human_food_reporting.py#L36)
 
-Maps nine strategy groups through the strategy JSON, reruns single/combined measures, and constructs normalized or exact Shapley contributions and MACC outputs.
+- Imported by [`S4_0_main.py`](S4_0_main.py)
 
-[Source](../../S5_7_1_strategy_endpoint_rerun_max_reduction_potential.py) · 2,527 lines.
+### `model_scaffold_scope.py`
 
-Entry points / interfaces: [`parse_args`](../../S5_7_1_strategy_endpoint_rerun_max_reduction_potential.py#L1302), [`main`](../../S5_7_1_strategy_endpoint_rerun_max_reduction_potential.py#L2409).
+Exclude reviewed placeholder products that lack observations and preserve the reason for exclusion.
 
-Direct local imports: [S5_4_1_monte_carlo_full_variables.py](../../S5_4_1_monte_carlo_full_variables.py), [S5_6_1_max_emission_reduction_potential.py](../../S5_6_1_max_emission_reduction_potential.py), [config_paths.py](../../config_paths.py), [cost_database_v2.py](../../cost_database_v2.py).
+[Source](model_scaffold_scope.py) (386 lines) · [`audit_scaffold_proof`](model_scaffold_scope.py#L195) · [`withdraw_unverified_model_scaffolds`](model_scaffold_scope.py#L270) · [`validated_model_scaffold_keys`](model_scaffold_scope.py#L344)
 
-Imported by: [S5_7_1_strategy_endpoint_rerun_max_reduction_potential_batches.py](../../S5_7_1_strategy_endpoint_rerun_max_reduction_potential_batches.py), [S5_7_2_strategy_endpoint_rerun_merge_batches.py](../../S5_7_2_strategy_endpoint_rerun_merge_batches.py), [S5_7_3_strategy_macc_cdr_price.py](../../S5_7_3_strategy_macc_cdr_price.py), [S5_8_1_country_strategy_map_sensitivity.py](../../S5_8_1_country_strategy_map_sensitivity.py), [S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves.py](../../S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves.py), [S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves_batches.py](../../S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves_batches.py).
+- Imports [`pasture_luc_accounts.py`](pasture_luc_accounts.py), [`product_source_scope.py`](product_source_scope.py), [`provenance_paths.py`](provenance_paths.py)
+- Imported by [`S0_61_prepare_dmi_2020.py`](S0_61_prepare_dmi_2020.py), [`dmi_reference.py`](dmi_reference.py), [`product_source_scope.py`](product_source_scope.py)
 
-### `S5_7_1_strategy_endpoint_rerun_max_reduction_potential_batches.py`
+### `oilcrop_accounts.py`
 
-Batches strategy coalitions with reference alignment; nine measures imply 512 unique subsets, not a country-based partition.
+Reconcile the model's Oilpalm group with the primary oilcrop mass ledger and excluded crops.
 
-[Source](../../S5_7_1_strategy_endpoint_rerun_max_reduction_potential_batches.py) · 260 lines.
+[Source](oilcrop_accounts.py) (214 lines) · [`residual_diet_targets`](oilcrop_accounts.py#L21) · [`fill_missing_oilseed_production`](oilcrop_accounts.py#L66) · [`effective_dictionary`](oilcrop_accounts.py#L104)
 
-Entry points / interfaces: [`main`](../../S5_7_1_strategy_endpoint_rerun_max_reduction_potential_batches.py#L229).
+- Imported by [`S0_41_Scenario_multiplier_bestHisValue_extract.py`](S0_41_Scenario_multiplier_bestHisValue_extract.py), [`S0_42_Nutrition_scenario_gen.py`](S0_42_Nutrition_scenario_gen.py), [`S2_0_load_data.py`](S2_0_load_data.py) and 2 more
+- File names include `FoodBalanceSheets_E_All_Data_NOFLAG.csv`
 
-Direct local imports: [S5_7_1_strategy_endpoint_rerun_max_reduction_potential.py](../../S5_7_1_strategy_endpoint_rerun_max_reduction_potential.py).
+### `processing_output_reference.py`
 
-### `S5_7_2_strategy_endpoint_rerun_merge_batches.py`
+Bound slaughter-processing throughput using historical observations.
 
-Merges and deduplicates coalition results, costs, and provenance, then reconstructs normalized or exact Shapley attribution and MACC tables.
+[Source](processing_output_reference.py) (67 lines) · [`processing_output_reference`](processing_output_reference.py#L22) · [`validated_processing_output_t`](processing_output_reference.py#L50)
 
-[Source](../../S5_7_2_strategy_endpoint_rerun_merge_batches.py) · 518 lines.
+- Imports [`nonresident_livestock.py`](nonresident_livestock.py), [`pasture_luc_accounts.py`](pasture_luc_accounts.py), [`resident_parent_activity.py`](resident_parent_activity.py)
+- Imported by [`S3_0_ds_linear_regional.py`](S3_0_ds_linear_regional.py), [`S4_0_main.py`](S4_0_main.py), [`S4_1_results.py`](S4_1_results.py)
 
-Entry points / interfaces: [`run_merge`](../../S5_7_2_strategy_endpoint_rerun_merge_batches.py#L367), [`main`](../../S5_7_2_strategy_endpoint_rerun_merge_batches.py#L512).
+### `product_scope_adapter.py`
 
-Direct local imports: [S5_7_1_strategy_endpoint_rerun_max_reduction_potential.py](../../S5_7_1_strategy_endpoint_rerun_max_reduction_potential.py).
+Apply reviewed decisions about missing products to market nodes while preserving modeled demand.
 
-Imported by: [S5_9_2_bioenergy_scenario_marginal_abatement_cost_curves_merge_batches.py](../../S5_9_2_bioenergy_scenario_marginal_abatement_cost_curves_merge_batches.py).
+[Source](product_scope_adapter.py) (68 lines) · [`fill_future_reference_quantities`](product_scope_adapter.py#L7) · [`apply_reviewed_production_scopes`](product_scope_adapter.py#L36)
 
-### `S5_7_3_strategy_macc_cdr_price.py`
+- Imports [`pasture_luc_accounts.py`](pasture_luc_accounts.py), [`product_source_scope.py`](product_source_scope.py), [`production_scope.py`](production_scope.py)
+- Imported by [`S4_0_main.py`](S4_0_main.py)
 
-Reruns measure portfolios at specified implementation levels and scans/refines land-carbon prices to approach an emission target.
+### `product_source_scope.py`
 
-[Source](../../S5_7_3_strategy_macc_cdr_price.py) · 619 lines.
+Exclude reviewed product estimates whose supporting source could not be verified across vintages.
 
-Entry points / interfaces: [`parse_args`](../../S5_7_3_strategy_macc_cdr_price.py#L476), [`main`](../../S5_7_3_strategy_macc_cdr_price.py#L517).
+[Source](product_source_scope.py) (279 lines) · [`source_flag`](product_source_scope.py#L57) · [`withdraw_unverified_product_estimates`](product_source_scope.py#L102) · [`validated_excluded_product_keys`](product_source_scope.py#L239)
 
-Direct local imports: [S5_7_1_strategy_endpoint_rerun_max_reduction_potential.py](../../S5_7_1_strategy_endpoint_rerun_max_reduction_potential.py), [S5_cost_summary_outputs.py](../../S5_cost_summary_outputs.py).
+- Imports [`dmi_inventory.py`](dmi_preparation_20261021/dmi_inventory.py), [`model_scaffold_scope.py`](model_scaffold_scope.py), [`pasture_luc_accounts.py`](pasture_luc_accounts.py)
+- Imported by [`S0_61_prepare_dmi_2020.py`](S0_61_prepare_dmi_2020.py), [`commodity_reference.py`](commodity_reference.py), [`dmi_reference.py`](dmi_reference.py) and 3 more
 
-Imported by: [S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves.py](../../S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves.py).
+### `production_scope.py`
 
-### `S5_8_1_country_strategy_map_sensitivity.py`
+Apply the documented list of resident products excluded from production accounts.
 
-Applies each of nine measures independently in each country while other countries remain at reference settings; records national/global effects and priced costs.
+[Source](production_scope.py) (26 lines) · [`resident_production_excluded`](production_scope.py#L6) · [`closed_diet_sales`](production_scope.py#L19)
 
-[Source](../../S5_8_1_country_strategy_map_sensitivity.py) · 1,138 lines.
+- Imported by [`S3_0_ds_linear_regional.py`](S3_0_ds_linear_regional.py), [`product_scope_adapter.py`](product_scope_adapter.py)
 
-Entry points / interfaces: [`ensure_output_child`](../../S5_8_1_country_strategy_map_sensitivity.py#L61), [`main`](../../S5_8_1_country_strategy_map_sensitivity.py#L991).
+### `red_meat_trade_reference.py`
 
-Direct local imports: [S5_6_1_max_emission_reduction_potential.py](../../S5_6_1_max_emission_reduction_potential.py), [S5_7_1_strategy_endpoint_rerun_max_reduction_potential.py](../../S5_7_1_strategy_endpoint_rerun_max_reduction_potential.py), [S5_8_3_prepare_country_dominant_mitigation_intervention.py](../../S5_8_3_prepare_country_dominant_mitigation_intervention.py), [S5_cost_summary_outputs.py](../../S5_cost_summary_outputs.py), [config_paths.py](../../config_paths.py).
+Express red-meat trade and food balances in compatible carcass-equivalent units.
 
-Imported by: [S5_8_1_country_strategy_map_sensitivity_batches.py](../../S5_8_1_country_strategy_map_sensitivity_batches.py), [S5_8_2_country_strategy_map_merge_batches.py](../../S5_8_2_country_strategy_map_merge_batches.py).
+[Source](red_meat_trade_reference.py) (93 lines) · [`align_red_meat_trade_reference`](red_meat_trade_reference.py#L20)
 
-### `S5_8_1_country_strategy_map_sensitivity_batches.py`
+- Imports [`item_dictionary.py`](item_dictionary.py)
+- Imported by [`S4_0_main.py`](S4_0_main.py)
 
-Partitions countries and builds an independent detailed reference in each batch for matched national intervention comparisons.
+### `reference_reconciliation.py`
 
-[Source](../../S5_8_1_country_strategy_map_sensitivity_batches.py) · 239 lines.
+Reconcile 2020 uses with protected seed demand and verified feed quantities.
 
-Entry points / interfaces: [`main`](../../S5_8_1_country_strategy_map_sensitivity_batches.py#L213).
+[Source](reference_reconciliation.py) (212 lines) · [`ensure_reference_markets`](reference_reconciliation.py#L13) · [`complete_reference_coverage`](reference_reconciliation.py#L41) · [`reconcile_base_accounts`](reference_reconciliation.py#L120)
 
-Direct local imports: [S5_8_1_country_strategy_map_sensitivity.py](../../S5_8_1_country_strategy_map_sensitivity.py).
+- Imports [`S1_0_schema.py`](S1_0_schema.py), [`commodity_reference.py`](commodity_reference.py), [`item_dictionary.py`](item_dictionary.py) and 1 more
+- Imported by [`S4_0_main.py`](S4_0_main.py)
 
-### `S5_8_2_country_strategy_map_merge_batches.py`
+### `seed_demand.py`
 
-Checks country-measure coverage, statuses, and reference consistency, then merges results, rankings, and countries without valid candidates.
+Calculate country and crop seed coefficients from the unscaled reference-year uses.
 
-[Source](../../S5_8_2_country_strategy_map_merge_batches.py) · 700 lines.
+[Source](seed_demand.py) (87 lines) · [`load_seed_reference_components`](seed_demand.py#L9) · [`calibrate_seed_coefficients`](seed_demand.py#L22) · [`assign_seed_coefficients`](seed_demand.py#L69)
 
-Entry points / interfaces: [`main`](../../S5_8_2_country_strategy_map_merge_batches.py#L373).
+- Imports [`S2_0_load_data.py`](S2_0_load_data.py), [`item_dictionary.py`](item_dictionary.py)
+- Imported by [`S4_0_main.py`](S4_0_main.py)
 
-Direct local imports: [S5_8_1_country_strategy_map_sensitivity.py](../../S5_8_1_country_strategy_map_sensitivity.py), [S5_8_3_prepare_country_dominant_mitigation_intervention.py](../../S5_8_3_prepare_country_dominant_mitigation_intervention.py), [S5_cost_summary_outputs.py](../../S5_cost_summary_outputs.py).
+### `yield_peer_reference.py`
 
-### `S5_8_3_prepare_country_dominant_mitigation_intervention.py`
+Estimate a positive reference yield using other producers of the same commodity.
 
-Converts S5.8 results into traceable Figure 3d categories with explicit ranking metrics, tie/near-tie handling, and coverage audits.
+[Source](yield_peer_reference.py) (56 lines) · [`yield_peers`](yield_peer_reference.py#L6) · [`repair_base_yields`](yield_peer_reference.py#L22)
 
-[Source](../../S5_8_3_prepare_country_dominant_mitigation_intervention.py) · 974 lines.
+- Imported by [`S0_41_Scenario_multiplier_bestHisValue_extract.py`](S0_41_Scenario_multiplier_bestHisValue_extract.py), [`S2_0_load_data.py`](S2_0_load_data.py), [`broiler_annual_flows.py`](broiler_annual_flows.py)
 
-Entry points / interfaces: [`Figure3dSettings`](../../S5_8_3_prepare_country_dominant_mitigation_intervention.py#L102), [`ensure_output_child`](../../S5_8_3_prepare_country_dominant_mitigation_intervention.py#L148), [`rank_country_interventions`](../../S5_8_3_prepare_country_dominant_mitigation_intervention.py#L271), [`build_validation_table`](../../S5_8_3_prepare_country_dominant_mitigation_intervention.py#L508), [`write_figure3d_outputs`](../../S5_8_3_prepare_country_dominant_mitigation_intervention.py#L692), [`main`](../../S5_8_3_prepare_country_dominant_mitigation_intervention.py#L923).
+## Livestock and nutrition
 
-Direct local imports: [SP_M3d_Figure_country_dominant_mitigation_intervention.py](../../SP_M3d_Figure_country_dominant_mitigation_intervention.py).
+Track animal populations, products, intake and nutrient requirements across species.
 
-Imported by: [S5_8_1_country_strategy_map_sensitivity.py](../../S5_8_1_country_strategy_map_sensitivity.py), [S5_8_2_country_strategy_map_merge_batches.py](../../S5_8_2_country_strategy_map_merge_batches.py), [SP_M3d_Figure_country_dominant_mitigation_intervention.py](../../SP_M3d_Figure_country_dominant_mitigation_intervention.py).
+### `broiler_annual_flows.py`
 
-### `S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves.py`
+Derive annual broiler slaughter and carcass yields from the archived production series.
 
-Coordinates low/medium/high bioenergy MACCs using S5.7; supports preflight, quick, and exact modes, cost-database hash checks, feasibility checks, and figure outputs.
+[Source](broiler_annual_flows.py) (132 lines) · [Script entry](broiler_annual_flows.py#L112) · [`annual_observations`](broiler_annual_flows.py#L20) · [`correct_broiler_accounts`](broiler_annual_flows.py#L42)
 
-[Source](../../S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves.py) · 992 lines.
+- Imports [`config_paths.py`](config_paths.py), [`yield_peer_reference.py`](yield_peer_reference.py)
+- Imported by [`S0_41_Scenario_multiplier_bestHisValue_extract.py`](S0_41_Scenario_multiplier_bestHisValue_extract.py), [`S2_0_load_data.py`](S2_0_load_data.py)
+- File names include `Production_Crops_Livestock_annual_slaughter.csv`, `Production_Crops_Livestock_E_All_Data_NOFLAG.csv`, `production_reference_2015_2020.csv`
 
-Entry points / interfaces: [`PanelCase`](../../S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves.py#L78), [`resolve_output_root`](../../S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves.py#L126), [`parse_cases`](../../S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves.py#L138), [`build_arg_parser`](../../S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves.py#L796), [`run_full_chain`](../../S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves.py#L828), [`main`](../../S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves.py#L986).
+### `chicken_flock_reference.py`
 
-Direct local imports: [S0_53_prepare_bioenergy_scenarios.py](../../S0_53_prepare_bioenergy_scenarios.py), [S5_7_1_strategy_endpoint_rerun_max_reduction_potential.py](../../S5_7_1_strategy_endpoint_rerun_max_reduction_potential.py), [S5_7_3_strategy_macc_cdr_price.py](../../S5_7_3_strategy_macc_cdr_price.py), [ST_bioenergy_full_run_smoke.py](../../ST_bioenergy_full_run_smoke.py).
+Construct alternative annual chicken flock and energy references independently of the market.
 
-Imported by: [S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves_batches.py](../../S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves_batches.py), [S5_9_2_bioenergy_scenario_marginal_abatement_cost_curves_merge_batches.py](../../S5_9_2_bioenergy_scenario_marginal_abatement_cost_curves_merge_batches.py).
+[Source](chicken_flock_reference.py) (216 lines) · [`broiler_flock_from_meat`](chicken_flock_reference.py#L53) · [`layer_flock_from_eggs`](chicken_flock_reference.py#L87) · [`backyard_flock_from_products_young_surplus`](chicken_flock_reference.py#L118)
 
-### `S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves_batches.py`
+- Imports [`monogastric_energy_reference.py`](monogastric_energy_reference.py)
+- Imported by [`poultry_egg_scope.py`](poultry_egg_scope.py)
 
-Runs the corresponding S5.7 batch within each bioenergy panel and enforces persistent output placement under Code/output.
+### `dmi_energy_calibration.py`
 
-[Source](../../S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves_batches.py) · 302 lines.
+Estimate intake from explicit herd energy requirements independently of available feed.
 
-Entry points / interfaces: [`BatchSettings`](../../S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves_batches.py#L39), [`build_arg_parser`](../../S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves_batches.py#L93), [`resolve_settings`](../../S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves_batches.py#L113), [`run_batch`](../../S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves_batches.py#L226), [`main`](../../S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves_batches.py#L284).
+[Source](dmi_energy_calibration.py) (112 lines) · [`energy_requirement`](dmi_energy_calibration.py#L16) · [`profile_intake`](dmi_energy_calibration.py#L39) · [`rescale_species_accounts`](dmi_energy_calibration.py#L77)
 
-Direct local imports: [S5_7_1_strategy_endpoint_rerun_max_reduction_potential.py](../../S5_7_1_strategy_endpoint_rerun_max_reduction_potential.py), [S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves.py](../../S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves.py).
+- Imported by [`physiological_feed_reference.py`](physiological_feed_reference.py), [`ruminant_joint_energy.py`](ruminant_joint_energy.py), [`small_ruminant_energy_reference.py`](small_ruminant_energy_reference.py)
 
-Imported by: [S5_9_2_bioenergy_scenario_marginal_abatement_cost_curves_merge_batches.py](../../S5_9_2_bioenergy_scenario_marginal_abatement_cost_curves_merge_batches.py).
+### `dmi_herd_completion.py`
 
-### `S5_9_2_bioenergy_scenario_marginal_abatement_cost_curves_merge_batches.py`
+Reconcile feed demand with independently estimated resident herds.
 
-Strictly merges each bioenergy panel through S5.7, checks cost provenance, combines panel workbooks, and regenerates PNG/SVG figures.
+[Source](dmi_herd_completion.py) (295 lines) · [`validate_dated_population_partition`](dmi_herd_completion.py#L18) · [`extend_inventory_activity_template`](dmi_herd_completion.py#L59) · [`extend_inventory_template`](dmi_herd_completion.py#L116)
 
-[Source](../../S5_9_2_bioenergy_scenario_marginal_abatement_cost_curves_merge_batches.py) · 345 lines.
+- Imports [`dmi_inventory.py`](dmi_preparation_20261021/dmi_inventory.py)
+- Imported by [`S0_61_prepare_dmi_2020.py`](S0_61_prepare_dmi_2020.py)
 
-Entry points / interfaces: [`build_arg_parser`](../../S5_9_2_bioenergy_scenario_marginal_abatement_cost_curves_merge_batches.py#L48), [`run_merge`](../../S5_9_2_bioenergy_scenario_marginal_abatement_cost_curves_merge_batches.py#L207), [`main`](../../S5_9_2_bioenergy_scenario_marginal_abatement_cost_curves_merge_batches.py#L339).
+### `dmi_reference.py`
 
-Direct local imports: [S5_7_2_strategy_endpoint_rerun_merge_batches.py](../../S5_7_2_strategy_endpoint_rerun_merge_batches.py), [S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves.py](../../S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves.py), [S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves_batches.py](../../S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves_batches.py).
+Load the frozen product and dry matter accounts and verify their links to livestock production and stocks.
+
+[Source](dmi_reference.py) (535 lines) · [`file_hash`](dmi_reference.py#L36) · [`reference_fingerprint`](dmi_reference.py#L44) · [`validate_excluded_account_scope`](dmi_reference.py#L80)
+
+- Imports [`config_paths.py`](config_paths.py), [`feed_product_accounts.py`](feed_product_accounts.py), [`model_scaffold_scope.py`](model_scaffold_scope.py) and 5 more
+- Imported by [`S0_68_resolve_feed_land_inputs.py`](S0_68_resolve_feed_land_inputs.py), [`S0_70_calibrate_feed_land_reference.py`](S0_70_calibrate_feed_land_reference.py), [`S2_0_load_data.py`](S2_0_load_data.py) and 9 more
+- File names include `intake_accounts_2020.csv`, `product_feed_coefficients_2020.csv`, `stock_reference_2015_2020.csv`
+
+### `livestock_reference.py`
+
+Reconcile the animal stock and flow reference with the supporting observations.
+
+[Source](livestock_reference.py) (114 lines) · [`reconcile_livestock_reference`](livestock_reference.py#L9)
+
+- Imports [`config_paths.py`](config_paths.py), [`gle_emissions_complete.py`](gle_emissions_complete.py), [`nonresident_livestock.py`](nonresident_livestock.py) and 1 more
+- Imported by [`S4_0_main.py`](S4_0_main.py)
+
+### `monogastric_energy_reference.py`
+
+Calculate poultry maintenance, growth and egg energy from animal-days.
+
+[Source](monogastric_energy_reference.py) (67 lines) · [`poultry_energy_budget`](monogastric_energy_reference.py#L14)
+
+- Imported by [`chicken_flock_reference.py`](chicken_flock_reference.py), [`poultry_stage_nutrients.py`](poultry_stage_nutrients.py)
+
+### `nonresident_livestock.py`
+
+Separate imported slaughter animals from the feed requirements of resident livestock.
+
+[Source](nonresident_livestock.py) (121 lines) · [`nonresident_scope_mask`](nonresident_livestock.py#L32) · [`apply_nonresident_slaughter_scope`](nonresident_livestock.py#L42) · [`nonresident_stock_reference`](nonresident_livestock.py#L89)
+
+- Imports [`pasture_luc_accounts.py`](pasture_luc_accounts.py)
+- Imported by [`S0_61_prepare_dmi_2020.py`](S0_61_prepare_dmi_2020.py), [`S4_0_main.py`](S4_0_main.py), [`dmi_reference.py`](dmi_reference.py) and 5 more
+
+### `physiological_feed_reference.py`
+
+Specify nutrient requirements from physical herd data for ration calibration.
+
+[Source](physiological_feed_reference.py) (135 lines) · [`profile_energy_budget`](physiological_feed_reference.py#L16) · [`combine_energy_budgets`](physiological_feed_reference.py#L76) · [`nutrient_constraints`](physiological_feed_reference.py#L87)
+
+- Imports [`dmi_energy_calibration.py`](dmi_energy_calibration.py)
+
+### `porcine_energy_reference.py`
+
+Calculate annual metabolizable energy for disjoint pig cohorts using the GLEAM relationships.
+
+[Source](porcine_energy_reference.py) (116 lines) · [`pig_energy_budget`](porcine_energy_reference.py#L18) · [`sow_cycle_profile`](porcine_energy_reference.py#L86)
+
+- Imported by [`porcine_herd_activity.py`](porcine_herd_activity.py)
+
+### `porcine_herd_activity.py`
+
+Derive steady-state pig cohorts directly from source activity data.
+
+[Source](porcine_herd_activity.py) (187 lines) · [`product_bridge`](porcine_herd_activity.py#L22) · [`steady_pig_herd`](porcine_herd_activity.py#L111)
+
+- Imports [`porcine_energy_reference.py`](porcine_energy_reference.py)
+
+### `poultry_egg_scope.py`
+
+Reconcile gross FAO egg output with net GLEAM egg output for whole flocks.
+
+[Source](poultry_egg_scope.py) (327 lines) · [`egg_use_ledger`](poultry_egg_scope.py#L29) · [`layer_cull_carcass_kg`](poultry_egg_scope.py#L53) · [`layer_flock_from_reported_eggs`](poultry_egg_scope.py#L64)
+
+- Imports [`chicken_flock_reference.py`](chicken_flock_reference.py)
+
+### `poultry_inventory_scope.py`
+
+Set the poultry inventory boundary and estimate annual feed budgets independently.
+
+[Source](poultry_inventory_scope.py) (249 lines) · [`reconcile_population_components`](poultry_inventory_scope.py#L28) · [`annual_placement_budget`](poultry_inventory_scope.py#L53) · [`whole_flock_product_budget`](poultry_inventory_scope.py#L106)
+
+### `poultry_product_activity.py`
+
+Track physical egg activity separately from eggs counted in the food-product ledger.
+
+[Source](poultry_product_activity.py) (88 lines) · [`audit_egg_activity`](poultry_product_activity.py#L11) · [`egg_only_absolute_bounds`](poultry_product_activity.py#L63)
+
+### `poultry_stage_nutrients.py`
+
+Build stage-specific crude protein budgets consistent with independent poultry energy estimates.
+
+[Source](poultry_stage_nutrients.py) (197 lines) · [`reference_ration_catalog`](poultry_stage_nutrients.py#L34) · [`stage_protein_budget`](poultry_stage_nutrients.py#L78) · [`allocate_stage_protein_budget`](poultry_stage_nutrients.py#L134)
+
+- Imports [`monogastric_energy_reference.py`](monogastric_energy_reference.py)
+- Imported by [`feed_bundle_release.py`](feed_bundle_release.py)
+- File names include `i3531e.pdf`, `provenance.json`, `cohort_energy_and_animal_days.csv`
+
+### `resident_parent_activity.py`
+
+Allocate secondary meat output when a resident parent flock is already in the egg account.
+
+[Source](resident_parent_activity.py) (173 lines) · [`resident_parent_stock_reference`](resident_parent_activity.py#L38) · [`validated_resident_parent_keys`](resident_parent_activity.py#L75) · [`resident_parent_scope_mask`](resident_parent_activity.py#L93)
+
+- Imports [`pasture_luc_accounts.py`](pasture_luc_accounts.py)
+- Imported by [`S4_0_main.py`](S4_0_main.py), [`dmi_reference.py`](dmi_reference.py), [`feed_bundle_release.py`](feed_bundle_release.py) and 5 more
+
+### `ruminant_energy_ledger.py`
+
+Validate whole-herd external feed and energy assumptions used in ruminant sensitivity tests.
+
+[Source](ruminant_energy_ledger.py) (67 lines) · [`validate_energy_ledger`](ruminant_energy_ledger.py#L15) · [`energy_budget_for`](ruminant_energy_ledger.py#L49) · [`energy_implied_mass_upper`](ruminant_energy_ledger.py#L57)
+
+- Imports [`pasture_luc_accounts.py`](pasture_luc_accounts.py)
+
+### `ruminant_joint_energy.py`
+
+Bound feed requirements with linear constraints derived from the IPCC net energy curve.
+
+[Source](ruminant_joint_energy.py) (118 lines) · [`required_gross_energy`](ruminant_joint_energy.py#L23) · [`certify_curve_domain`](ruminant_joint_energy.py#L28) · [`joint_energy_constraints`](ruminant_joint_energy.py#L57)
+
+- Imports [`dmi_energy_calibration.py`](dmi_energy_calibration.py)
+- Imported by [`feed_bundle_release.py`](feed_bundle_release.py), [`future_feed_physical_policy.py`](future_feed_physical_policy.py)
+
+### `small_ruminant_energy_reference.py`
+
+Derive the annual sheep and goat energy ledger from the supplied herd parameters.
+
+[Source](small_ruminant_energy_reference.py) (219 lines) · [`maintenance_coefficient`](small_ruminant_energy_reference.py#L32) · [`growth_energy`](small_ruminant_energy_reference.py#L48) · [`nursing_milk_from_gain`](small_ruminant_energy_reference.py#L71)
+
+- Imports [`dmi_energy_calibration.py`](dmi_energy_calibration.py)
+
+## Feed resources and rations
+
+Use the reference accounts to trace a feed ingredient to its physical source and its effect on the market. The residue matching loop can request additional solves.
+
+### `donor_supplement_scope.py`
+
+Calibrate additive proportions available only from donor records while preserving total supply.
+
+[Source](donor_supplement_scope.py) (114 lines) · [`calibrate_unobserved_donor_additives`](donor_supplement_scope.py#L20)
+
+### `feed_bundle_release.py`
+
+Publish a verified feed bundle to a new directory after checking the source evidence.
+
+[Source](feed_bundle_release.py) (773 lines) · [`main`](feed_bundle_release.py#L756) · [`sha256`](feed_bundle_release.py#L43) · [`bundle_pins`](feed_bundle_release.py#L65)
+
+- Imports [`S1_0_schema.py`](S1_0_schema.py), [`S2_0_load_data.py`](S2_0_load_data.py), [`config_paths.py`](config_paths.py) and 13 more
+- File names include `recipe.csv`, `account_groups.csv`, `nutrient_coefficients.csv`
+
+### `feed_calibration_trade.py`
+
+Couple variable feed recipes to available import capacity by product group.
+
+[Source](feed_calibration_trade.py) (76 lines) · [`rebind_joint_trade_feed`](feed_calibration_trade.py#L10)
+
+### `feed_cereal_straw_trade.py`
+
+Bound the import and export of cereal straw remaining after domestic allocations.
+
+[Source](feed_cereal_straw_trade.py) (145 lines) · [`apply_cereal_straw_trade`](feed_cereal_straw_trade.py#L55) · [`load_imported_roughage_reference`](feed_cereal_straw_trade.py#L120)
+
+- Imports [`feed_extra_leaf_resources.py`](feed_extra_leaf_resources.py)
+
+### `feed_efficiency_benchmarks.py`
+
+Compare complete rations in kg dry matter per unit of product subject to national nutrition limits.
+
+[Source](feed_efficiency_benchmarks.py) (228 lines) · [Script entry](feed_efficiency_benchmarks.py#L224) · [`physical_intake_floors`](feed_efficiency_benchmarks.py#L17) · [`build_benchmarks`](feed_efficiency_benchmarks.py#L79)
+
+- File names include `accounts.csv`, `source_nutrition_requirements.csv`, `nutrient_coefficients.csv`
+
+### `feed_extra_leaf_resources.py`
+
+Add disjoint ingredients from supply and utilization accounts after checking quality and eligibility.
+
+[Source](feed_extra_leaf_resources.py) (140 lines) · [`read_extra_leaf_catalog`](feed_extra_leaf_resources.py#L75) · [`add_extra_country_leaves`](feed_extra_leaf_resources.py#L126)
+
+- Imported by [`feed_cereal_straw_trade.py`](feed_cereal_straw_trade.py)
+
+### `feed_land_pdf_sources.py`
+
+Extract reproducible feed tables from locally available IFEEDER and USDA documents.
+
+[Source](feed_land_pdf_sources.py) (128 lines) · [`main`](feed_land_pdf_sources.py#L120) · [`parse_ifeeder_page`](feed_land_pdf_sources.py#L21) · [`check_ifeeder`](feed_land_pdf_sources.py#L42)
+
+- Imports [`dmi_reference.py`](dmi_reference.py), [`feed_land_preparation.py`](feed_land_preparation.py)
+- Imported by [`S0_67_extract_feed_forage_pdf_tables.py`](S0_67_extract_feed_forage_pdf_tables.py)
+- File names include `Feed_Consumption_Report_2020_Data2019.pdf`, `ifeeder_2020_as_fed_estimates.csv`, `ifeeder_2020_rounding_checks.csv`
+
+### `feed_land_preparation.py`
+
+Build candidate feed accounts and diagnose gaps in the source and land data.
+
+[Source](feed_land_preparation.py) (656 lines) · [`main`](feed_land_preparation.py#L644) · [`read_csv`](feed_land_preparation.py#L27) · [`write_csv`](feed_land_preparation.py#L36)
+
+- Imports [`config_paths.py`](config_paths.py), [`dmi_reference.py`](dmi_reference.py), [`nonresident_livestock.py`](nonresident_livestock.py) and 4 more
+- Imported by [`S0_57_prepare_verified_pasture_luc.py`](S0_57_prepare_verified_pasture_luc.py), [`S0_61_prepare_dmi_2020.py`](S0_61_prepare_dmi_2020.py), [`S0_62_finalize_feed_sources.py`](S0_62_finalize_feed_sources.py) and 6 more
+- File names include `feed_category_accounts_2020.csv`, `gleam3_category_crosswalk.csv`, `feed_sources.csv`
+
+### `feed_market_balance.py`
+
+Pass primary crop feed requirements into the commodity balance.
+
+[Source](feed_market_balance.py) (58 lines) · [`primary_market_links`](feed_market_balance.py#L23) · [`validate_market_links`](feed_market_balance.py#L35) · [`market_demand_from_diet`](feed_market_balance.py#L48)
+
+- Imported by [`feed_bundle_release.py`](feed_bundle_release.py), [`physical_recipe_calibration.py`](physical_recipe_calibration.py)
+
+### `feed_material_identity.py`
+
+Match harvested residues to nutrition data for the same material.
+
+[Source](feed_material_identity.py) (270 lines) · [`MaterialTables`](feed_material_identity.py#L46) · [`verified_source`](feed_material_identity.py#L93) · [`read_exact_table`](feed_material_identity.py#L103)
+
+### `feed_material_pools.py`
+
+Split shared downstream pools into distinct capacities supported by observed material flows.
+
+[Source](feed_material_pools.py) (113 lines) · [`rescale_basal_recipe_preserving_supplements`](feed_material_pools.py#L16) · [`rescale_recipe_to_independent_activity`](feed_material_pools.py#L44) · [`split_downstream_resources`](feed_material_pools.py#L67)
+
+### `feed_origin_compatibility.py`
+
+Calibrate replacements between feed origins of equivalent quality.
+
+[Source](feed_origin_compatibility.py) (85 lines) · [`FeedOriginCompatibility`](feed_origin_compatibility.py#L11) · [`load_feed_origin_compatibility`](feed_origin_compatibility.py#L20) · [`apply_feed_origin_compatibility`](feed_origin_compatibility.py#L41)
+
+- Imported by [`S4_0_main.py`](S4_0_main.py)
+
+### `feed_origin_land.py`
+
+Charge territorial land for feed sources that lie outside the market crop nodes.
+
+[Source](feed_origin_land.py) (178 lines) · [`balance_land_reference`](feed_origin_land.py#L16) · [`prepare_origin_accounts`](feed_origin_land.py#L49) · [`validate_origin_accounts`](feed_origin_land.py#L110)
+
+- Imports [`pasture_luc_accounts.py`](pasture_luc_accounts.py)
+- Imported by [`S0_70_calibrate_feed_land_reference.py`](S0_70_calibrate_feed_land_reference.py), [`S3_0_ds_linear_regional.py`](S3_0_ds_linear_regional.py), [`feed_bundle_release.py`](feed_bundle_release.py) and 2 more
+
+### `feed_pool_coverage.py`
+
+Check that each physical feed pool is accounted for before calibrating a ration.
+
+[Source](feed_pool_coverage.py) (86 lines) · [`audit_pool_coverage`](feed_pool_coverage.py#L13)
+
+### `feed_product_accounts.py`
+
+Derive product-specific feed intensities and retain the source and unit of each coefficient.
+
+[Source](feed_product_accounts.py) (257 lines) · [`intensity_multiplier`](feed_product_accounts.py#L8) · [`parameter_value`](feed_product_accounts.py#L19) · [`stock_feed_multipliers`](feed_product_accounts.py#L29)
+
+- Imports [`dmi_reference.py`](dmi_reference.py)
+- Imported by [`S3_0_ds_linear_regional.py`](S3_0_ds_linear_regional.py), [`S4_0_main.py`](S4_0_main.py), [`dmi_reference.py`](dmi_reference.py) and 1 more
+
+### `feed_psd_reference.py`
+
+Align USDA production, supply and distribution feed data with the applicable marketing year.
+
+[Source](feed_psd_reference.py) (134 lines) · [`build_psd_references`](feed_psd_reference.py#L33) · [`add_missing_references`](feed_psd_reference.py#L123)
+
+### `feed_recipe_calibration.py`
+
+Fit estimated rations to finite feed supplies.
+
+[Source](feed_recipe_calibration.py) (159 lines) · [`calibrate_recipe`](feed_recipe_calibration.py#L13)
+
+### `feed_reference_calibration.py`
+
+Calibrate reference feed quantities and constrain changes in source composition.
+
+[Source](feed_reference_calibration.py) (221 lines) · [`allocate_grass_origins`](feed_reference_calibration.py#L16) · [`calibrate_grass_sources`](feed_reference_calibration.py#L41) · [`bounded_proxy_yields`](feed_reference_calibration.py#L79)
+
+- Imports [`pasture_luc_accounts.py`](pasture_luc_accounts.py)
+- Imported by [`S0_70_calibrate_feed_land_reference.py`](S0_70_calibrate_feed_land_reference.py)
+
+### `feed_residue_parameters.py`
+
+Fill residue parameters for crops with observed production.
+
+[Source](feed_residue_parameters.py) (58 lines) · [`complete_residue_parameters`](feed_residue_parameters.py#L27)
+
+- Imported by [`feed_resource_ledger.py`](feed_resource_ledger.py)
+
+### `feed_residue_production_link.py`
+
+Link domestic harvest to residue generation and remove duplicate fixed supply.
+
+[Source](feed_residue_production_link.py) (154 lines) · [`restore_residue_production_links`](feed_residue_production_link.py#L20) · [`restore_aggregate_residue_links`](feed_residue_production_link.py#L91)
+
+- Imports [`pasture_luc_accounts.py`](pasture_luc_accounts.py)
+- Imported by [`S4_0_main.py`](S4_0_main.py)
+
+### `feed_resource_ledger.py`
+
+Track available feed, its origin and the rules used in reference calibration.
+
+[Source](feed_resource_ledger.py) (530 lines) · [`historical_fixed_supply`](feed_resource_ledger.py#L21) · [`sua_balance`](feed_resource_ledger.py#L73) · [`pool_definitions`](feed_resource_ledger.py#L101)
+
+- Imports [`config_paths.py`](config_paths.py), [`dmi_reference.py`](dmi_reference.py), [`feed_residue_parameters.py`](feed_residue_parameters.py) and 2 more
+- Imported by [`S0_69_prepare_feed_resource_ledger.py`](S0_69_prepare_feed_resource_ledger.py), [`S0_70_calibrate_feed_land_reference.py`](S0_70_calibrate_feed_land_reference.py)
+- File names include `faostat_scl_utilization_2015_2020.csv`, `historical_fixed_supply_2020.csv`, `SUA_leaf_resource_balance_2020.csv`
+
+### `feed_source_resolution.py`
+
+Allocate total feed dry matter to identifiable ingredients while conserving source mass.
+
+[Source](feed_source_resolution.py) (241 lines) · [Script entry](feed_source_resolution.py#L238) · [`material_kind`](feed_source_resolution.py#L19) · [`category_materials`](feed_source_resolution.py#L34) · [`reference_diet`](feed_source_resolution.py#L53)
+
+- File names include `Data.zip`, `intake_accounts_2020.csv`, `feed_category_accounts_2020.csv`
+
+### `forage_origin_accounting.py`
+
+Reconcile cultivated forage origins, fixed trade and land used in production.
+
+[Source](forage_origin_accounting.py) (129 lines) · [`forage_pool_origins`](forage_origin_accounting.py#L28) · [`add_forage_origin_expressions`](forage_origin_accounting.py#L80)
+
+- Imported by [`pasture_feed_contract.py`](pasture_feed_contract.py)
+
+### `future_feed_physical_policy.py`
+
+Check the evidence for future changes in feed quality and intake before loading them.
+
+[Source](future_feed_physical_policy.py) (144 lines) · [`audit_physical_moments`](future_feed_physical_policy.py#L25)
+
+- Imports [`ruminant_joint_energy.py`](ruminant_joint_energy.py)
+- Imported by [`future_feed_recipe.py`](future_feed_recipe.py)
+- File names include `physical_energy_budgets.csv`, `source_nutrition_requirements.csv`, `physical_policy_sources.json`
+
+### `future_feed_recipe.py`
+
+Validate and load fixed future biological rations from the specified sources.
+
+[Source](future_feed_recipe.py) (285 lines) · [`load_future_recipe`](future_feed_recipe.py#L19)
+
+- Imports [`future_feed_physical_policy.py`](future_feed_physical_policy.py), [`pasture_feed_contract.py`](pasture_feed_contract.py), [`provenance_paths.py`](provenance_paths.py)
+- Imported by [`pasture_feed_contract.py`](pasture_feed_contract.py)
+- File names include `accounts.csv`, `future_recipe_materials.csv`, `nutrient_coefficients.csv`
+
+### `grazing_reference_sync.py`
+
+Reconcile grazing capacity, effective yield and the area charged to grazing.
+
+[Source](grazing_reference_sync.py) (108 lines) · [`synchronize_grazing_reference`](grazing_reference_sync.py#L19)
+
+- Imports [`feed_origin_land.py`](feed_origin_land.py)
+
+### `historical_supplement_reference.py`
+
+Recover historical additive quantities from the frozen feed accounts.
+
+[Source](historical_supplement_reference.py) (135 lines) · [`restore_historical_supplements`](historical_supplement_reference.py#L28)
+
+### `joint_residue_resources.py`
+
+Distinguish total removable residue from the portion suitable for feed.
+
+[Source](joint_residue_resources.py) (300 lines) · [`ResidueLimit`](joint_residue_resources.py#L14) · [`prepare_joint_residue_limits`](joint_residue_resources.py#L23) · [`add_joint_residue_resources`](joint_residue_resources.py#L46)
+
+- Imports [`S3_3_bioenergy.py`](S3_3_bioenergy.py), [`pasture_luc_accounts.py`](pasture_luc_accounts.py)
+- Imported by [`S3_0_ds_linear_regional.py`](S3_0_ds_linear_regional.py), [`S4_0_main.py`](S4_0_main.py), [`bioenergy_sci_residues.py`](bioenergy_sci_residues.py) and 1 more
+
+### `pasture_feed_contract.py`
+
+Validate the pasture and feed bundle shared by preprocessing and the model.
+
+[Source](pasture_feed_contract.py) (895 lines) · [`validate_external_capacity`](pasture_feed_contract.py#L36) · [`resolve_processing_supply`](pasture_feed_contract.py#L94) · [`load_bundle`](pasture_feed_contract.py#L137)
+
+- Imports [`S3_2_feed_demand.py`](S3_2_feed_demand.py), [`dmi_reference.py`](dmi_reference.py), [`feed_origin_land.py`](feed_origin_land.py) and 6 more
+- Imported by [`S0_57_prepare_verified_pasture_luc.py`](S0_57_prepare_verified_pasture_luc.py), [`S3_0_ds_linear_regional.py`](S3_0_ds_linear_regional.py), [`S3_2_feed_demand.py`](S3_2_feed_demand.py) and 5 more
+- File names include `intake.csv`, `feed_sources.csv`, `commodity_feed.csv`
+
+### `physical_recipe_calibration.py`
+
+Solve for intake and composition jointly under independent physiological constraints.
+
+[Source](physical_recipe_calibration.py) (171 lines) · [`calibrate_physical_recipe`](physical_recipe_calibration.py#L14)
+
+- Imports [`feed_market_balance.py`](feed_market_balance.py)
+
+### `prepare_residue_feed_matching.py`
+
+Prepare portable recipe inputs for substitution toward domestic harvest residues.
+
+[Source](prepare_residue_feed_matching.py) (96 lines) · [Script entry](prepare_residue_feed_matching.py#L91) · [`prepare`](prepare_residue_feed_matching.py#L18)
+
+- Imports [`config_paths.py`](config_paths.py)
+- File names include `feed_sources.csv`, `intake.csv`, `release_receipt.json`
+
+### `processing_feed_supply.py`
+
+Limit feed from processing to actual by-products and check the nutrients allocated to each use.
+
+[Source](processing_feed_supply.py) (434 lines) · [`static_reference_feed`](processing_feed_supply.py#L25) · [`allocation_recipe_inputs`](processing_feed_supply.py#L63) · [`ProcessingFeedSupply`](processing_feed_supply.py#L114)
+
+- Imports [`pasture_luc_accounts.py`](pasture_luc_accounts.py)
+- Imported by [`S3_0_ds_linear_regional.py`](S3_0_ds_linear_regional.py), [`S4_0_main.py`](S4_0_main.py)
+- File names include `routes.csv`, `pools.csv`, `nutrient_coefficients.csv`
+
+### `residue_feed_matching.py`
+
+Reconcile livestock rations with domestic harvest and available market crops, then request another market pass if needed.
+
+[Source](residue_feed_matching.py) (946 lines) · [`solve_with_feed_matching`](residue_feed_matching.py#L852)
+
+- Imports [`config_paths.py`](config_paths.py), [`market_resource_prices.py`](market_resource_prices.py), [`response_diagnostics.py`](response_diagnostics.py) and 1 more
+- Imported by [`S3_0_ds_linear_regional.py`](S3_0_ds_linear_regional.py), [`S4_0_main.py`](S4_0_main.py)
+- File names include `feed_checks.csv`, `unmatched_straw.csv`, `passes.json`
+
+### `source_feed_quality.py`
+
+Assign ingredient proxies when disaggregating the quality of grouped feed.
+
+[Source](source_feed_quality.py) (57 lines) · [`category_recipe_quality`](source_feed_quality.py#L11) · [`energy_intake_window`](source_feed_quality.py#L46)
+
+### `species_feed_quality.py`
+
+Check feed quality by species group against source-based bounds during calibration.
+
+[Source](species_feed_quality.py) (56 lines) · [`required_quality_nutrients`](species_feed_quality.py#L16) · [`material_is_compatible`](species_feed_quality.py#L22) · [`quality_bounds`](species_feed_quality.py#L29)
+
+- Imported by [`feed_bundle_release.py`](feed_bundle_release.py)
+
+## Land and carbon
+
+Trace each source area through the allocation problem, the land transition schedule and the carbon response of the affected pools.
+
+### `forest_retirement_cost.py`
+
+Allocate resources between mutually exclusive national land uses conditional on forest retirement.
+
+[Source](forest_retirement_cost.py) (309 lines) · [`RetirementOptimum`](forest_retirement_cost.py#L12) · [`minimize_retirement_allocation`](forest_retirement_cost.py#L19) · [`stationary_retirement_bound`](forest_retirement_cost.py#L54)
+
+- Imports [`bio_market_equilibrium.py`](bio_market_equilibrium.py)
+- Imported by [`bio_market_equilibrium.py`](bio_market_equilibrium.py), [`resource_land_selection.py`](resource_land_selection.py)
+
+### `forest_target_spatial.py`
+
+Intersect mapped pasture with the savanna and historical eligibility screens for forest targets.
+
+[Source](forest_target_spatial.py) (262 lines) · [`allocate_pasture`](forest_target_spatial.py#L25) · [`screen_maps`](forest_target_spatial.py#L38) · [`apply_reviewed_caps`](forest_target_spatial.py#L179)
+
+- Imports [`config_paths.py`](config_paths.py)
+- Imported by [`S0_66_prepare_forest_target_land.py`](S0_66_prepare_forest_target_land.py)
+- File names include `pastures_coi_Geospatial.tif`, `pastures_coi_pvC_stack.tif`, `pasture_candidates_5arcmin.tif`
+
+### `luc_carbon_response.py`
+
+Evaluate annual carbon responses by the conversion year of each land cohort.
+
+[Source](luc_carbon_response.py) (312 lines) · [`ResponseSpec`](luc_carbon_response.py#L88) · [`simulate_cohorts`](luc_carbon_response.py#L246)
+
+- Imported by [`luc_hwp_response.py`](luc_hwp_response.py), [`luc_response_adapter.py`](luc_response_adapter.py), [`luc_response_config.py`](luc_response_config.py)
+
+### `luc_conversion_schedule.py`
+
+Share the conversion timetable between optimization and carbon reporting.
+
+[Source](luc_conversion_schedule.py) (93 lines) · [`normalize_path_mode`](luc_conversion_schedule.py#L24) · [`integer_year`](luc_conversion_schedule.py#L43) · [`shape_power`](luc_conversion_schedule.py#L50)
+
+- Imported by [`S4_0_main.py`](S4_0_main.py), [`energy_plantations.py`](energy_plantations.py), [`luc_cost_coefficients.py`](luc_cost_coefficients.py) and 1 more
+
+### `luc_cost_coefficients.py`
+
+Convert dated gross transitions into endpoint fluxes and annual-equivalent coefficients for costing.
+
+[Source](luc_cost_coefficients.py) (238 lines) · [`annualize_gross`](luc_cost_coefficients.py#L15) · [`run_gross`](luc_cost_coefficients.py#L32) · [`price_knots`](luc_cost_coefficients.py#L49)
+
+- Imports [`luc_conversion_schedule.py`](luc_conversion_schedule.py), [`luc_emission_module.py`](luc_emission_module.py), [`luc_response_adapter.py`](luc_response_adapter.py) and 1 more
+- Imported by [`S3_0_ds_linear_regional.py`](S3_0_ds_linear_regional.py), [`S4_0_main.py`](S4_0_main.py)
+- File names include `luc_carbon_cost_checks.csv`, `land_carbon_price_schedule.csv`
+
+### `luc_country_response.py`
+
+Resolve the carbon response by country, transition and pool using the supplied tables.
+
+[Source](luc_country_response.py) (46 lines) · [`load_country_response_table`](luc_country_response.py#L15) · [`verify_country_response_table`](luc_country_response.py#L39)
+
+- Imports [`pasture_luc_accounts.py`](pasture_luc_accounts.py), [`provenance_paths.py`](provenance_paths.py)
+- Imported by [`luc_response_config.py`](luc_response_config.py)
+
+### `luc_emission_module.py`
+
+Run the OSCAR-style bookkeeping calculation over land-use changes.
+
+[Source](luc_emission_module.py) (2,418 lines) · [`load_params_from_excel`](luc_emission_module.py#L102) · [`estimate_area_ha`](luc_emission_module.py#L505) · [`discover_transitions`](luc_emission_module.py#L587)
+
+- Imports [`config_paths.py`](config_paths.py), [`luc_conversion_schedule.py`](luc_conversion_schedule.py), [`luc_hwp_response.py`](luc_hwp_response.py) and 2 more
+- Imported by [`S2_0_load_data.py`](S2_0_load_data.py), [`S3_0_ds_linear_regional.py`](S3_0_ds_linear_regional.py), [`S4_0_main.py`](S4_0_main.py) and 1 more
+- File names include `model.log`
+
+### `luc_historical_module.py`
+
+Load and process the historical land-use change emissions series.
+
+[Source](luc_historical_module.py) (193 lines) · [`read_luc_historical_emissions`](luc_historical_module.py#L19)
+
+- Imports [`luc_process_labels.py`](luc_process_labels.py)
+- Imported by [`S4_0_main.py`](S4_0_main.py)
+
+### `luc_hwp_response.py`
+
+Account for harvested wood product inflows and annual stock change.
+
+[Source](luc_hwp_response.py) (253 lines) · [`simulate_hwp`](luc_hwp_response.py#L87)
+
+- Imports [`luc_carbon_response.py`](luc_carbon_response.py)
+- Imported by [`luc_emission_module.py`](luc_emission_module.py)
+
+### `luc_process_labels.py`
+
+Check that each land transition and area label points in the direction required by the dictionary.
+
+[Source](luc_process_labels.py) (74 lines) · [`validate_luc_dictionary`](luc_process_labels.py#L39) · [`normalize_historical_labels`](luc_process_labels.py#L57)
+
+- Imports [`runtime_data_cache.py`](runtime_data_cache.py)
+- Imported by [`S0_48_history_emission_summary.py`](S0_48_history_emission_summary.py), [`S0_49_emission_result_summary.py`](S0_49_emission_result_summary.py), [`S4_0_main.py`](S4_0_main.py) and 3 more
+
+### `luc_response_adapter.py`
+
+Translate annual SEEDS land drivers into dated carbon cohorts.
+
+[Source](luc_response_adapter.py) (389 lines) · [`run_transition_response`](luc_response_adapter.py#L345)
+
+- Imports [`luc_carbon_response.py`](luc_carbon_response.py), [`luc_process_labels.py`](luc_process_labels.py), [`luc_response_config.py`](luc_response_config.py)
+- Imported by [`S4_0_main.py`](S4_0_main.py), [`energy_plantations.py`](energy_plantations.py), [`luc_cost_coefficients.py`](luc_cost_coefficients.py) and 1 more
+
+### `luc_response_config.py`
+
+Read the selected version of the land-carbon response assumptions.
+
+[Source](luc_response_config.py) (97 lines) · [`validate_response_config`](luc_response_config.py#L13) · [`load_response_config`](luc_response_config.py#L73)
+
+- Imports [`luc_carbon_response.py`](luc_carbon_response.py), [`luc_country_response.py`](luc_country_response.py), [`pasture_luc_accounts.py`](pasture_luc_accounts.py)
+- Imported by [`S4_0_main.py`](S4_0_main.py), [`luc_emission_module.py`](luc_emission_module.py), [`luc_response_adapter.py`](luc_response_adapter.py)
+
+### `luc_response_identity.py`
+
+Identify the land-carbon inputs and settings that must match when a previous run is reused.
+
+[Source](luc_response_identity.py) (139 lines) · [`canonical_luc_identity`](luc_response_identity.py#L62) · [`build_luc_response_identity`](luc_response_identity.py#L71) · [`validate_saved_luc_identity`](luc_response_identity.py#L121)
+
+- Imports [`config_paths.py`](config_paths.py)
+- Imported by [`S4_0_main.py`](S4_0_main.py), [`S5_0_1_sensitivity_mc_levels.py`](S5_0_1_sensitivity_mc_levels.py), [`S5_1_1_sensitivity_mc_variable_effect.py`](S5_1_1_sensitivity_mc_variable_effect.py) and 8 more
+- File names include `LUCE_parameter.xlsx`, `dict_v3.xlsx`
+
+### `national_retirement_faces.py`
+
+Compute country operating optima and continuous bounds for forest retirement decisions.
+
+[Source](national_retirement_faces.py) (216 lines) · [`RetirementFaces`](national_retirement_faces.py#L16) · [`country_retirement_faces`](national_retirement_faces.py#L90)
+
+- Imports [`retirement_dual_bounds.py`](retirement_dual_bounds.py)
+- Imported by [`resource_land_selection.py`](resource_land_selection.py)
+
+### `organic_soil_reference.py`
+
+Match drained-soil parameters to consistent country and year source records.
+
+[Source](organic_soil_reference.py) (105 lines) · [`source_receipt`](organic_soil_reference.py#L24) · [`reconcile_parameters`](organic_soil_reference.py#L37) · [`reconcile_from_files`](organic_soil_reference.py#L103)
+
+- Imports [`pasture_luc_accounts.py`](pasture_luc_accounts.py)
+- Imported by [`gsoil_emission_complete.py`](gsoil_emission_complete.py)
+
+### `pasture_luc_accounts.py`
+
+Conserve endpoint land stocks in hectares across pasture and land-use change accounts.
+
+[Source](pasture_luc_accounts.py) (388 lines) · [`gross_flows`](pasture_luc_accounts.py#L43) · [`number`](pasture_luc_accounts.py#L52) · [`tolerance`](pasture_luc_accounts.py#L64)
+
+- Imports [`crop_yield_reference.py`](crop_yield_reference.py), [`dmi_reference.py`](dmi_reference.py)
+- Imported by [`S0_57_prepare_verified_pasture_luc.py`](S0_57_prepare_verified_pasture_luc.py), [`S3_0_ds_linear_regional.py`](S3_0_ds_linear_regional.py), [`S3_6_scenarios.py`](S3_6_scenarios.py) and 33 more
+- File names include `intake.csv`, `feed_sources.csv`, `commodity_feed.csv`
+
+### `resource_cost_faces.py`
+
+Check which activities can remain optimal in small fixed-output resource markets.
+
+[Source](resource_cost_faces.py) (164 lines) · [`resource_cost_faces`](resource_cost_faces.py#L79)
+
+- Imported by [`resource_land_selection.py`](resource_land_selection.py)
+- File names include `cost_component_proofs.json.gz`
+
+### `resource_land_selection.py`
+
+Select secondary land allocations consistent with the primary resource optimum.
+
+[Source](resource_land_selection.py) (618 lines) · [`select_resource_land`](resource_land_selection.py#L27)
+
+- Imports [`forest_retirement_cost.py`](forest_retirement_cost.py), [`national_retirement_faces.py`](national_retirement_faces.py), [`resource_cost_faces.py`](resource_cost_faces.py) and 2 more
+- Imported by [`land_selection_solver.py`](land_selection_solver.py)
+- File names include `original_market.zip`, `physical_matrix.npz`, `domain.npz`
+
+### `retirement_dual_bounds.py`
+
+Construct finite-domain bounds for dual solutions in the land retirement calculation.
+
+[Source](retirement_dual_bounds.py) (72 lines) · [`finite_resource_bounds`](retirement_dual_bounds.py#L8) · [`finite_box_dual`](retirement_dual_bounds.py#L47)
+
+- Imported by [`national_retirement_faces.py`](national_retirement_faces.py)
+
+## Emissions and mitigation costs
+
+Check activity units, process coverage and cost assumptions before aggregating country results.
+
+### `gce_emissions_complete.py`
+
+Calculate crop emissions from activity, crop parameters and management inputs.
+
+[Source](gce_emissions_complete.py) (1,357 lines) · [`print`](gce_emissions_complete.py#L49) · [`CropEmissionsCalculator`](gce_emissions_complete.py#L211) · [`run_crop_emissions`](gce_emissions_complete.py#L1313)
+
+- Imports [`config_paths.py`](config_paths.py), [`runtime_data_cache.py`](runtime_data_cache.py)
+- Imported by [`S4_0_main.py`](S4_0_main.py)
+
+### `gfire_emission_fixed_module.py`
+
+Check fire source coverage and load the prescribed fire emissions.
+
+[Source](gfire_emission_fixed_module.py) (226 lines) · [`validate_fixed_gfire_coverage`](gfire_emission_fixed_module.py#L93) · [`load_fixed_gfire_emissions`](gfire_emission_fixed_module.py#L116)
+
+- Imported by [`S4_0_main.py`](S4_0_main.py)
+
+### `gfish_emission_module_complete.py`
+
+Calculate methane and nitrous oxide from the aquaculture activity panel.
+
+[Source](gfish_emission_module_complete.py) (584 lines) · [`run_fish_emissions`](gfish_emission_module_complete.py#L342)
+
+- Imported by [`S4_0_main.py`](S4_0_main.py)
+
+### `gle_emissions_complete.py`
+
+Translate livestock production into the activities and factors used for livestock emissions.
+
+[Source](gle_emissions_complete.py) (3,614 lines) · [`LivestockEmissionsCalculator`](gle_emissions_complete.py#L73) · [`calculate_stock_from_optimized_production`](gle_emissions_complete.py#L3346) · [`run_livestock_emissions`](gle_emissions_complete.py#L3545)
+
+- Imports [`config_paths.py`](config_paths.py), [`nonresident_livestock.py`](nonresident_livestock.py), [`resident_parent_activity.py`](resident_parent_activity.py) and 1 more
+- Imported by [`S3_0_ds_linear_regional.py`](S3_0_ds_linear_regional.py), [`S4_0_main.py`](S4_0_main.py), [`livestock_reference.py`](livestock_reference.py)
+
+### `gsoil_emission_complete.py`
+
+Calculate soil emissions and check the parameter coverage of the affected areas.
+
+[Source](gsoil_emission_complete.py) (684 lines) · [`normalize_m49`](gsoil_emission_complete.py#L21) · [`DrainedOrganicSoilsEmissions`](gsoil_emission_complete.py#L174) · [`run_drained_organic_soils_emissions`](gsoil_emission_complete.py#L626)
+
+- Imports [`config_paths.py`](config_paths.py), [`organic_soil_reference.py`](organic_soil_reference.py)
+- Imported by [`S0_48_history_emission_summary.py`](S0_48_history_emission_summary.py), [`S4_0_main.py`](S4_0_main.py)
+
+### `lme_manure_module_fao.py`
+
+Derive manure management emissions using the wide livestock parameter table.
+
+[Source](lme_manure_module_fao.py) (405 lines) · [`load_parameters_wide`](lme_manure_module_fao.py#L96) · [`get_param`](lme_manure_module_fao.py#L172) · [`get_share`](lme_manure_module_fao.py#L246)
+
+### `cost_database_v2.py`
+
+Read and validate the versioned mitigation-cost database used in simulations.
+
+[Source](cost_database_v2.py) (732 lines) · [`CostDatabaseValidationError`](cost_database_v2.py#L89) · [`MitigationCostDatabase`](cost_database_v2.py#L94) · [`file_sha256`](cost_database_v2.py#L140)
+
+- Imported by [`S4_0_main.py`](S4_0_main.py), [`S5_7_1_strategy_endpoint_rerun_max_reduction_potential.py`](S5_7_1_strategy_endpoint_rerun_max_reduction_potential.py)
+
+## Bioenergy
+
+Follow a pathway from regional energy demand to feedstock supply, coproduct use, land and carbon storage.
+
+### `bio_market_equilibrium.py`
+
+Clear country sales, world trade and resource constraints jointly for the bioenergy market.
+
+[Source](bio_market_equilibrium.py) (537 lines) · [`solve_bio_market`](bio_market_equilibrium.py#L249)
+
+- Imports [`forest_retirement_cost.py`](forest_retirement_cost.py)
+- Imported by [`forest_retirement_cost.py`](forest_retirement_cost.py), [`market_initialization.py`](market_initialization.py)
+
+### `bioenergy_activity_supply.py`
+
+Bound non-crop supply using historical energy use and current physical activity.
+
+[Source](bioenergy_activity_supply.py) (207 lines) · [`ActivitySupplyContract`](bioenergy_activity_supply.py#L23) · [`activity_supply_signature`](bioenergy_activity_supply.py#L27) · [`load_activity_supply_contract`](bioenergy_activity_supply.py#L30)
+
+- Imports [`S3_3_bioenergy.py`](S3_3_bioenergy.py), [`bioenergy_carbon_accounting.py`](bioenergy_carbon_accounting.py), [`bioenergy_physical_contract.py`](bioenergy_physical_contract.py) and 1 more
+- Imported by [`S3_0_ds_linear_regional.py`](S3_0_ds_linear_regional.py), [`S4_0_main.py`](S4_0_main.py), [`model_response.py`](model_response.py)
+
+### `bioenergy_carbon_accounting.py`
+
+Calculate annual carbon capture and storage from the specified BECCS assumptions.
+
+[Source](bioenergy_carbon_accounting.py) (198 lines) · [`load_storage_contract`](bioenergy_carbon_accounting.py#L56) · [`apply_annual_beccs_accounting`](bioenergy_carbon_accounting.py#L100) · [`storage_contract_signature`](bioenergy_carbon_accounting.py#L193)
+
+- Imports [`pasture_luc_accounts.py`](pasture_luc_accounts.py)
+- Imported by [`S3_3_bioenergy.py`](S3_3_bioenergy.py), [`S4_0_main.py`](S4_0_main.py), [`bioenergy_activity_supply.py`](bioenergy_activity_supply.py) and 4 more
+
+### `bioenergy_coproduct_accounting.py`
+
+Link coproducts to feasible biomass throughput and credit eligible feed substitution.
+
+[Source](bioenergy_coproduct_accounting.py) (230 lines) · [`load_coproduct_contract`](bioenergy_coproduct_accounting.py#L36) · [`coproduct_contract_signature`](bioenergy_coproduct_accounting.py#L124) · [`scale_legacy_coproducts`](bioenergy_coproduct_accounting.py#L129)
+
+- Imports [`bioenergy_carbon_accounting.py`](bioenergy_carbon_accounting.py)
+- Imported by [`S3_3_bioenergy.py`](S3_3_bioenergy.py), [`S4_0_main.py`](S4_0_main.py), [`model_response.py`](model_response.py)
+
+### `bioenergy_historical_reference.py`
+
+Identify historical energy uses of primary crops in the food-balance nonfood account.
+
+[Source](bioenergy_historical_reference.py) (113 lines) · [`load_historical_crop_reference`](bioenergy_historical_reference.py#L12) · [`reconcile_primary_uses`](bioenergy_historical_reference.py#L47)
+
+- Imported by [`S3_3_bioenergy.py`](S3_3_bioenergy.py)
+
+### `bioenergy_land_trade.py`
+
+Charge land for dedicated biomass to the producing country even when the biomass is traded.
+
+[Source](bioenergy_land_trade.py) (316 lines) · [`prepare_land_trade_contract`](bioenergy_land_trade.py#L19) · [`add_land_trade_network`](bioenergy_land_trade.py#L137) · [`extract_land_trade`](bioenergy_land_trade.py#L203)
+
+- Imports [`bioenergy_sci.py`](bioenergy_sci.py), [`energy_plantations.py`](energy_plantations.py)
+- Imported by [`S3_0_ds_linear_regional.py`](S3_0_ds_linear_regional.py), [`S4_0_main.py`](S4_0_main.py)
+
+### `bioenergy_physical_contract.py`
+
+Check the quantity and unit conventions used by energy conversion and its diagnostics.
+
+[Source](bioenergy_physical_contract.py) (97 lines) · [`normalize_energy_basis`](bioenergy_physical_contract.py#L12) · [`energy_basis_series`](bioenergy_physical_contract.py#L22) · [`validate_physical_parameters`](bioenergy_physical_contract.py#L38)
+
+- Imported by [`S3_3_bioenergy.py`](S3_3_bioenergy.py), [`bioenergy_activity_supply.py`](bioenergy_activity_supply.py), [`bioenergy_residue_boundary.py`](bioenergy_residue_boundary.py) and 1 more
+
+### `bioenergy_regional_processing.py`
+
+Allocate national processing activity to traded crops that serve regional energy demand.
+
+[Source](bioenergy_regional_processing.py) (121 lines) · [`ProcessingSite`](bioenergy_regional_processing.py#L10) · [`unit_coproduct_yields`](bioenergy_regional_processing.py#L17) · [`prepare_first_generation`](bioenergy_regional_processing.py#L23)
+
+- Imported by [`S3_0_ds_linear_regional.py`](S3_0_ds_linear_regional.py), [`S4_0_main.py`](S4_0_main.py)
+
+### `bioenergy_residue_boundary.py`
+
+Define the residue sources available for bioenergy and maintain a separate legacy control.
+
+[Source](bioenergy_residue_boundary.py) (121 lines) · [`ResidueBoundary`](bioenergy_residue_boundary.py#L15) · [`boundary_signature`](bioenergy_residue_boundary.py#L19) · [`load_residue_boundary`](bioenergy_residue_boundary.py#L22)
+
+- Imports [`bioenergy_physical_contract.py`](bioenergy_physical_contract.py), [`pasture_luc_accounts.py`](pasture_luc_accounts.py)
+- Imported by [`S3_3_bioenergy.py`](S3_3_bioenergy.py), [`model_response.py`](model_response.py)
+
+### `bioenergy_resource_contract.py`
+
+Consolidate competing uses of each country, year and fuel into one physical pool.
+
+[Source](bioenergy_resource_contract.py) (222 lines) · [`validate_unique_resource_rows`](bioenergy_resource_contract.py#L49) · [`collapse_resource_pool_rows`](bioenergy_resource_contract.py#L64) · [`allocate_shared_resource_limits`](bioenergy_resource_contract.py#L134)
+
+- Imported by [`S3_3_bioenergy.py`](S3_3_bioenergy.py)
+
+### `bioenergy_sci.py`
+
+Resolve SCI pathways and calibrate crop conversion and country biomass accounts.
+
+[Source](bioenergy_sci.py) (452 lines) · [`active`](bioenergy_sci.py#L27) · [`plantation_identity`](bioenergy_sci.py#L34) · [`physical_settings`](bioenergy_sci.py#L47)
+
+- Imports [`S0_53_prepare_bioenergy_scenarios.py`](S0_53_prepare_bioenergy_scenarios.py), [`config_paths.py`](config_paths.py), [`energy_plantations.py`](energy_plantations.py)
+- Imported by [`S4_0_main.py`](S4_0_main.py), [`bioenergy_land_trade.py`](bioenergy_land_trade.py), [`bioenergy_sci_residues.py`](bioenergy_sci_residues.py) and 2 more
+- File names include `candidates.csv`, `first_generation.csv`, `dedicated_crops.csv`
+
+### `bioenergy_sci_residues.py`
+
+Split regional residue energy targets by physical origin.
+
+[Source](bioenergy_sci_residues.py) (396 lines) · [`physical_offers`](bioenergy_sci_residues.py#L19) · [`set_tonnes`](bioenergy_sci_residues.py#L37) · [`prepare_dispatch`](bioenergy_sci_residues.py#L44)
+
+- Imports [`S3_0_ds_linear_regional.py`](S3_0_ds_linear_regional.py), [`bioenergy_sci.py`](bioenergy_sci.py), [`bioenergy_wood_supply.py`](bioenergy_wood_supply.py) and 1 more
+- Imported by [`S3_0_ds_linear_regional.py`](S3_0_ds_linear_regional.py), [`S4_0_main.py`](S4_0_main.py)
+- File names include `supplemental_residues.csv.gz`, `bioenergy_sci_first_generation_deliveries.csv`, `bioenergy_sci_residue_deliveries.csv`
+
+### `bioenergy_storage_dynamics.py`
+
+Track annual geological carbon stocks using specified injection and release flows.
+
+[Source](bioenergy_storage_dynamics.py) (252 lines) · [Script entry](bioenergy_storage_dynamics.py#L251) · [`GeologicalStorageAccounts`](bioenergy_storage_dynamics.py#L25) · [`build_geological_storage_accounts`](bioenergy_storage_dynamics.py#L55) · [`reconcile_snapshot_injections`](bioenergy_storage_dynamics.py#L170)
+
+- Imports [`bioenergy_carbon_accounting.py`](bioenergy_carbon_accounting.py)
+- Imported by [`S3_3_bioenergy.py`](S3_3_bioenergy.py), [`S4_0_main.py`](S4_0_main.py), [`model_response.py`](model_response.py)
+- File names include `bioenergy_geological_stock_by_site_year.csv`, `bioenergy_geological_stock_annual_summary.csv`, `bioenergy_geological_snapshot_reconciliation.csv`
+
+### `bioenergy_wood_supply.py`
+
+Reconcile primary wood demand and industrial coproducts with the historical fuelwood share.
+
+[Source](bioenergy_wood_supply.py) (272 lines) · [`WoodSupplyContract`](bioenergy_wood_supply.py#L24) · [`wood_supply_signature`](bioenergy_wood_supply.py#L32) · [`load_wood_supply_contract`](bioenergy_wood_supply.py#L35)
+
+- Imports [`S3_3_bioenergy.py`](S3_3_bioenergy.py), [`bioenergy_carbon_accounting.py`](bioenergy_carbon_accounting.py), [`bioenergy_physical_contract.py`](bioenergy_physical_contract.py) and 2 more
+- Imported by [`S3_0_ds_linear_regional.py`](S3_0_ds_linear_regional.py), [`S3_3_bioenergy.py`](S3_3_bioenergy.py), [`S4_0_main.py`](S4_0_main.py) and 2 more
+- File names include `wood_physical_iterations.csv`, `wood_physical_last_ledger.csv`
+
+### `energy_plantations.py`
+
+Track short-rotation forest stocks, wood harvests and rotation-average carbon in producer countries.
+
+[Source](energy_plantations.py) (113 lines) · [`plantation_sites`](energy_plantations.py#L24) · [`rotation_adjustments`](energy_plantations.py#L50) · [`rotation_rental`](energy_plantations.py#L98)
+
+- Imports [`config_paths.py`](config_paths.py), [`luc_conversion_schedule.py`](luc_conversion_schedule.py), [`luc_response_adapter.py`](luc_response_adapter.py)
+- Imported by [`S3_0_ds_linear_regional.py`](S3_0_ds_linear_regional.py), [`S4_0_main.py`](S4_0_main.py), [`bioenergy_land_trade.py`](bioenergy_land_trade.py) and 1 more
+
+## Sensitivity and Monte Carlo
+
+The unnumbered utilities are shared. Keep the runner, batch wrapper and merger from the same experiment together.
+
+### `response_mc.py`
+
+Prepare Monte Carlo settings, a compatible reference and a reusable data cache for fresh case models.
+
+[Source](response_mc.py) (298 lines) · [`mc_reference_settings`](response_mc.py#L61) · [`prepare_mc_runtime`](response_mc.py#L125) · [`run_pipeline_mc`](response_mc.py#L144)
+
+- Imports [`S1_0_schema.py`](S1_0_schema.py), [`S2_0_load_data.py`](S2_0_load_data.py), [`S3_6_scenarios.py`](S3_6_scenarios.py) and 13 more
+- Imported by [`S3_0_ds_linear_regional.py`](S3_0_ds_linear_regional.py), [`S4_0_main.py`](S4_0_main.py), [`S5_0_1_sensitivity_mc_levels.py`](S5_0_1_sensitivity_mc_levels.py) and 2 more
+- File names include `mc_response_manifest.json`, `mc_sample_status.csv`, `run_status.json`
+
+### `mc_batch_config.py`
+
+Bind a batch to its experiment settings, assigned samples and table layout for later merging.
+
+[Source](mc_batch_config.py) (61 lines) · [`record_batch`](mc_batch_config.py#L14) · [`check_batches`](mc_batch_config.py#L36)
+
+- Imported by [`S5_4_1_monte_carlo_full_variables.py`](S5_4_1_monte_carlo_full_variables.py), [`S5_4_2_merge_batches.py`](S5_4_2_merge_batches.py)
+- File names include `batch_configuration.json`
+
+### `mc_bound_utils.py`
+
+Interpret older Monte Carlo bounds including reference-year multipliers.
+
+[Source](mc_bound_utils.py) (57 lines) · [`draw_mc_multiplier`](mc_bound_utils.py#L35)
+
+- Imported by [`S3_0_ds_emis_mc_full.py`](S3_0_ds_emis_mc_full.py), [`S3_0_ds_linear_regional.py`](S3_0_ds_linear_regional.py), [`S3_6_scenarios.py`](S3_6_scenarios.py) and 1 more
+
+### `mc_sample_utils.py`
+
+Validate sampled changes before applying linear or logarithmic updates.
+
+[Source](mc_sample_utils.py) (27 lines) · [`validated_multipliers`](mc_sample_utils.py#L8)
+
+- Imported by [`S3_0_ds_emis_mc_full.py`](S3_0_ds_emis_mc_full.py), [`S3_0_ds_linear_regional.py`](S3_0_ds_linear_regional.py)
 
 ### `S5_cost_summary_outputs.py`
 
-Collects country/global measure costs across runs and emits experiment-level summaries and unpriced/missing-cost audits.
+Collect mitigation cost summaries in a common format across S5 experiments.
 
-[Source](../../S5_cost_summary_outputs.py) · 312 lines.
+[Source](S5_cost_summary_outputs.py) (313 lines) · [`write_sensitivity_cost_summaries`](S5_cost_summary_outputs.py#L182)
 
-Entry points / interfaces: [`write_sensitivity_cost_summaries`](../../S5_cost_summary_outputs.py#L181).
+- Imports [`S4_1_results.py`](S4_1_results.py)
+- Imported by [`S5_0_1_sensitivity_mc_levels.py`](S5_0_1_sensitivity_mc_levels.py), [`S5_1_1_sensitivity_mc_variable_effect.py`](S5_1_1_sensitivity_mc_variable_effect.py), [`S5_1_3_merge_variable_effect_batches.py`](S5_1_3_merge_variable_effect_batches.py) and 10 more
+- File names include `sensitivity_cost_summary_by_country_measure.csv`, `sensitivity_cost_summary_by_global_measure.csv`, `sensitivity_cost_summary_audit.csv`
 
-Direct local imports: [S4_1_results.py](../../S4_1_results.py).
+### `S5_csv_buffer.py`
 
-Imported by: [S5_0_1_sensitivity_mc_levels.py](../../S5_0_1_sensitivity_mc_levels.py), [S5_1_1_sensitivity_mc_variable_effect.py](../../S5_1_1_sensitivity_mc_variable_effect.py), [S5_1_3_merge_variable_effect_batches.py](../../S5_1_3_merge_variable_effect_batches.py), [S5_3_1_sensitivity_panel_yield_ef.py](../../S5_3_1_sensitivity_panel_yield_ef.py), [S5_3_3_merge_panel_yield_ef_batches.py](../../S5_3_3_merge_panel_yield_ef_batches.py), [S5_4_1_monte_carlo_full_variables.py](../../S5_4_1_monte_carlo_full_variables.py), [S5_4_2_merge_batches.py](../../S5_4_2_merge_batches.py), [S5_5_1_Region-Item-Process_Importance_Gen.py](../../S5_5_1_Region-Item-Process_Importance_Gen.py), [S5_6_1_max_emission_reduction_potential.py](../../S5_6_1_max_emission_reduction_potential.py), [S5_6_4_max_reduction_impend.py](../../S5_6_4_max_reduction_impend.py), [S5_7_3_strategy_macc_cdr_price.py](../../S5_7_3_strategy_macc_cdr_price.py), [S5_8_1_country_strategy_map_sensitivity.py](../../S5_8_1_country_strategy_map_sensitivity.py); further references are in the inventory.
+Buffer derived CSV tables for a single worker and flush bounded checkpoints.
 
-## Analysis and diagnostics
+[Source](S5_csv_buffer.py) (85 lines) · [`CsvRowBuffer`](S5_csv_buffer.py#L17)
 
-### `SA0_1_Population_analysis.py`
+- Imported by [`S5_0_1_sensitivity_mc_levels.py`](S5_0_1_sensitivity_mc_levels.py), [`S5_1_1_sensitivity_mc_variable_effect.py`](S5_1_1_sensitivity_mc_variable_effect.py)
 
-Maps population time series to model countries and regional groups for interpreting future demand drivers.
+### `S5_in_memory_summary.py`
 
-[Source](../../SA0_1_Population_analysis.py) · 143 lines.
+Read in-memory S4 summaries once the corresponding run has passed its on-disk checks.
 
-Entry points / interfaces: [`build_population_growth_table`](../../SA0_1_Population_analysis.py#L38), [`parse_args`](../../SA0_1_Population_analysis.py#L91), [`main`](../../SA0_1_Population_analysis.py#L123).
+[Source](S5_in_memory_summary.py) (26 lines) · [`validated_summary_frame`](S5_in_memory_summary.py#L6)
 
-Direct local imports: [S1_0_schema.py](../../S1_0_schema.py), [S2_0_load_data.py](../../S2_0_load_data.py), [config_paths.py](../../config_paths.py).
+- Imported by [`S5_0_1_sensitivity_mc_levels.py`](S5_0_1_sensitivity_mc_levels.py), [`S5_1_1_sensitivity_mc_variable_effect.py`](S5_1_1_sensitivity_mc_variable_effect.py), [`S5_4_1_monte_carlo_full_variables.py`](S5_4_1_monte_carlo_full_variables.py)
 
-### `SA1_1_GHG_emis_map.py`
+### `S5_0_1_sensitivity_mc_levels.py`
 
-Combines baseline emissions, population, and country geometry to map 2020 total and per-capita greenhouse gases.
+Sample scenario variables and estimate their importance for emission levels. The status reader accepts historical log labels.
 
-[Source](../../SA1_1_GHG_emis_map.py) · 194 lines.
+[Source](S5_0_1_sensitivity_mc_levels.py) (2,275 lines) · [`main`](S5_0_1_sensitivity_mc_levels.py#L1796) · [`_read_run_solver_status`](S5_0_1_sensitivity_mc_levels.py#L254)
 
-Entry points / interfaces: [`get_optimized_norm_cmap`](../../SA1_1_GHG_emis_map.py#L97), [`plot_map`](../../SA1_1_GHG_emis_map.py#L146).
+- Imports [`S2_0_load_data.py`](S2_0_load_data.py), [`S3_0_ds_linear_regional.py`](S3_0_ds_linear_regional.py), [`S4_0_main.py`](S4_0_main.py) and 13 more
+- Imported by [`S5_0_1_sensitivity_mc_levels_batches.py`](S5_0_1_sensitivity_mc_levels_batches.py), [`S5_0_2_merge_sensitivity_mc_levels_batches.py`](S5_0_2_merge_sensitivity_mc_levels_batches.py)
+- File names include `model.log`, `gurobi.log`, `importance_targets.csv`
 
-### `SC0_1_Nutrition_check.py`
+### `S5_0_1_sensitivity_mc_levels_batches.py`
 
-Compares model demand, nutrient factors, and minimum intake at country-year level to diagnose baseline coverage or unit differences.
+Assign and run one batch of the emissions-level sensitivity experiment.
 
-[Source](../../SC0_1_Nutrition_check.py) · 210 lines.
+[Source](S5_0_1_sensitivity_mc_levels_batches.py) (103 lines) · [`main`](S5_0_1_sensitivity_mc_levels_batches.py#L75)
 
-Entry points / interfaces: [`parse_args`](../../SC0_1_Nutrition_check.py#L128), [`main`](../../SC0_1_Nutrition_check.py#L154).
+- Imports [`S5_0_1_sensitivity_mc_levels.py`](S5_0_1_sensitivity_mc_levels.py)
 
-Direct local imports: [S1_0_schema.py](../../S1_0_schema.py), [S2_0_load_data.py](../../S2_0_load_data.py), [config_paths.py](../../config_paths.py).
+### `S5_0_2_merge_sensitivity_mc_levels_batches.py`
 
-### `SC0_2_Nutrition_production_check.py`
+Merge the emission-level batches and assemble their importance tables.
 
-Compares baseline production with nutrition-profile quantities and supply in 2020.
+[Source](S5_0_2_merge_sensitivity_mc_levels_batches.py) (149 lines) · [`main`](S5_0_2_merge_sensitivity_mc_levels_batches.py#L108)
 
-[Source](../../SC0_2_Nutrition_production_check.py) · 122 lines.
+- Imports [`S5_0_1_sensitivity_mc_levels.py`](S5_0_1_sensitivity_mc_levels.py), [`config_paths.py`](config_paths.py)
 
-Entry points / interfaces: [`main`](../../SC0_2_Nutrition_production_check.py#L74).
+### `S5_1_1_sensitivity_mc_variable_effect.py`
 
-Direct local imports: [config_paths.py](../../config_paths.py).
+Estimate effects of yield and feed intensity changes separately from emission factor changes.
 
-### `SC0_3_Item_Demand_Category.py`
+[Source](S5_1_1_sensitivity_mc_variable_effect.py) (3,422 lines) · [`main`](S5_1_1_sensitivity_mc_variable_effect.py#L2997) · [`resolve_mc_effect_sheet`](S5_1_1_sensitivity_mc_variable_effect.py#L82)
 
-Maps food-balance uses to model commodities and summarizes food, feed, seed, processing, losses, and residual shares.
+- Imports [`S2_0_load_data.py`](S2_0_load_data.py), [`S3_0_ds_linear_regional.py`](S3_0_ds_linear_regional.py), [`S3_6_scenarios.py`](S3_6_scenarios.py) and 12 more
+- Imported by [`S5_0_1_sensitivity_mc_levels.py`](S5_0_1_sensitivity_mc_levels.py), [`S5_1_1_sensitivity_mc_variable_effect_batches.py`](S5_1_1_sensitivity_mc_variable_effect_batches.py), [`S5_1_3_merge_variable_effect_batches.py`](S5_1_3_merge_variable_effect_batches.py) and 3 more
+- File names include `commodity_balance_by_commodity.csv`, `samples.csv`, `emissions_fast_summary.csv`
 
-[Source](../../SC0_3_Item_Demand_Category.py) · 254 lines.
+### `S5_1_1_sensitivity_mc_variable_effect_batches.py`
 
-Entry points / interfaces: [`main`](../../SC0_3_Item_Demand_Category.py#L118).
+Run one partition of the variable-effect experiment.
 
-Direct local imports: [config_paths.py](../../config_paths.py).
+[Source](S5_1_1_sensitivity_mc_variable_effect_batches.py) (107 lines) · [`main`](S5_1_1_sensitivity_mc_variable_effect_batches.py#L78)
 
-### `SC0_4_Item_Demand_Supply_Trade.py`
+- Imports [`S5_1_1_sensitivity_mc_variable_effect.py`](S5_1_1_sensitivity_mc_variable_effect.py)
 
-Aggregates 2010-2020 demand, supply, imports, exports, and use categories by M49 and commodity for trade/balance checks.
+### `S5_1_3_merge_variable_effect_batches.py`
 
-[Source](../../SC0_4_Item_Demand_Supply_Trade.py) · 253 lines.
+Combine variable-effect results with the corresponding status and run metadata.
 
-Entry points / interfaces: [`main`](../../SC0_4_Item_Demand_Supply_Trade.py#L179).
+[Source](S5_1_3_merge_variable_effect_batches.py) (482 lines) · [`main`](S5_1_3_merge_variable_effect_batches.py#L199)
 
-Direct local imports: [S1_0_schema.py](../../S1_0_schema.py), [S2_0_load_data.py](../../S2_0_load_data.py), [config_paths.py](../../config_paths.py).
+- Imports [`S5_1_1_sensitivity_mc_variable_effect.py`](S5_1_1_sensitivity_mc_variable_effect.py), [`S5_cost_summary_outputs.py`](S5_cost_summary_outputs.py), [`config_paths.py`](config_paths.py) and 2 more
+- File names include `samples.csv`, `run_status.csv`, `run_meta.csv`
 
-### `SC1_1_regression_output_compare.py`
+### `S5_3_1_forest_area_fixed_sensitivity.py`
 
-Compares tabular outputs from two scenario directories by keys and numerical tolerances, producing semantic differences rather than log-text comparisons.
+Vary the fixed forest-area target in isolation.
 
-[Source](../../SC1_1_regression_output_compare.py) · 348 lines.
+[Source](S5_3_1_forest_area_fixed_sensitivity.py) (105 lines) · [`main`](S5_3_1_forest_area_fixed_sensitivity.py#L77) · [`parse_args`](S5_3_1_forest_area_fixed_sensitivity.py#L34)
 
-Entry points / interfaces: [`TableCompareResult`](../../SC1_1_regression_output_compare.py#L31), [`main`](../../SC1_1_regression_output_compare.py#L261).
+- Imports [`S5_3_1_sensitivity_panel_yield_ef.py`](S5_3_1_sensitivity_panel_yield_ef.py)
+- File names include `forest_area_fixed_sensitivity.csv`, `forest_area_fixed_global_emissions_detail.csv`
 
-Direct local imports: [config_paths.py](../../config_paths.py).
+### `S5_3_1_sensitivity_panel_yield_ef.py`
 
-## Manuscript and supplementary figures
+Evaluate the original yield and emission factor grid across forest and ruminant assumptions.
 
-### `SP_M1a_Figure_pie_structure_plot.py`
+[Source](S5_3_1_sensitivity_panel_yield_ef.py) (1,989 lines) · [`main`](S5_3_1_sensitivity_panel_yield_ef.py#L1269)
 
-Plots baseline emission composition from the 2020 structure workbook and exports PNG/SVG figures.
+- Imports [`S1_0_schema.py`](S1_0_schema.py), [`S2_0_load_data.py`](S2_0_load_data.py), [`S3_6_scenarios.py`](S3_6_scenarios.py) and 11 more
+- Imported by [`S5_3_1_forest_area_fixed_sensitivity.py`](S5_3_1_forest_area_fixed_sensitivity.py), [`S5_3_1_sensitivity_panel_yield_ef_batches.py`](S5_3_1_sensitivity_panel_yield_ef_batches.py), [`S5_3_1_sensitivity_panel_yield_ef_v2.py`](S5_3_1_sensitivity_panel_yield_ef_v2.py) and 1 more
+- File names include `emissions_fast_global_detail.csv`, `forest_global_target_slack.csv`, `crop_pasture_land_balance.csv`
 
-[Source](../../SP_M1a_Figure_pie_structure_plot.py) · 296 lines.
+### `S5_3_1_sensitivity_panel_yield_ef_batches.py`
 
-Entry points / interfaces: [`save_process_legend_svg`](../../SP_M1a_Figure_pie_structure_plot.py#L203), [`plot_y2020_emis_structure`](../../SP_M1a_Figure_pie_structure_plot.py#L225), [`main`](../../SP_M1a_Figure_pie_structure_plot.py#L287).
+Dispatch a subset of the original panel grid.
 
-Direct local imports: [config_paths.py](../../config_paths.py).
+[Source](S5_3_1_sensitivity_panel_yield_ef_batches.py) (159 lines) · [`main`](S5_3_1_sensitivity_panel_yield_ef_batches.py#L126)
 
-### `SP_M1a_Figure_pie_structure_plot_v2.1.py`
+- Imports [`S5_3_1_sensitivity_panel_yield_ef.py`](S5_3_1_sensitivity_panel_yield_ef.py)
+- Imported by [`S5_3_1_sensitivity_panel_yield_ef_batches_v2.py`](S5_3_1_sensitivity_panel_yield_ef_batches_v2.py)
 
-Reuses v2 plotting with the v2 structure workbook for a particular layout; its dotted filename is commonly loaded through runpy.
+### `S5_3_1_sensitivity_panel_yield_ef_batches_v2.py`
 
-[Source](../../SP_M1a_Figure_pie_structure_plot_v2.1.py) · 198 lines.
+Dispatch a subset of the second panel design with its coupled parameter changes.
 
-Entry points / interfaces: [`plot_y2020_emis_structure_v2_1`](../../SP_M1a_Figure_pie_structure_plot_v2.1.py#L141), [`main`](../../SP_M1a_Figure_pie_structure_plot_v2.1.py#L191).
+[Source](S5_3_1_sensitivity_panel_yield_ef_batches_v2.py) (44 lines) · [`main`](S5_3_1_sensitivity_panel_yield_ef_batches_v2.py#L9)
 
-Direct local imports: [SP_M1a_Figure_pie_structure_plot_v2.py](../../SP_M1a_Figure_pie_structure_plot_v2.py).
+- Imports [`S5_3_1_sensitivity_panel_yield_ef_batches.py`](S5_3_1_sensitivity_panel_yield_ef_batches.py), [`S5_3_1_sensitivity_panel_yield_ef_v2.py`](S5_3_1_sensitivity_panel_yield_ef_v2.py)
 
-### `SP_M1a_Figure_pie_structure_plot_v2.py`
+### `S5_3_1_sensitivity_panel_yield_ef_v2.py`
 
-Alternative structure-figure layout and colors, also exposing plotting/configuration functions reused by later scripts.
+Generate the second panel, coupling yield to feed intensity and emission factors to fertilizer, crop soil and manure changes.
 
-[Source](../../SP_M1a_Figure_pie_structure_plot_v2.py) · 476 lines.
+[Source](S5_3_1_sensitivity_panel_yield_ef_v2.py) (361 lines) · [`main`](S5_3_1_sensitivity_panel_yield_ef_v2.py#L328) · [`apply_v2_axis_aliases`](S5_3_1_sensitivity_panel_yield_ef_v2.py#L217) · [`postprocess_v2_outputs`](S5_3_1_sensitivity_panel_yield_ef_v2.py#L307)
 
-Entry points / interfaces: [`plot_y2020_emis_structure_v2`](../../SP_M1a_Figure_pie_structure_plot_v2.py#L423), [`main`](../../SP_M1a_Figure_pie_structure_plot_v2.py#L469).
+- Imports [`S3_6_scenarios.py`](S3_6_scenarios.py), [`S5_3_1_sensitivity_panel_yield_ef.py`](S5_3_1_sensitivity_panel_yield_ef.py), [`run_settings.py`](run_settings.py)
+- Imported by [`S5_3_1_sensitivity_panel_yield_ef_batches_v2.py`](S5_3_1_sensitivity_panel_yield_ef_batches_v2.py), [`S5_3_2_panel_data_summary_v2.py`](S5_3_2_panel_data_summary_v2.py), [`S5_3_3_merge_panel_yield_ef_batches_v2.py`](S5_3_3_merge_panel_yield_ef_batches_v2.py)
+- File names include `run_meta.csv`, `figure_panel_dataset_long.csv`, `figure_panel_global_emissions_detail_long.csv`
 
-Direct local imports: [config_paths.py](../../config_paths.py).
+### `S5_3_2_panel_data_summary.py`
 
-Imported by: [SP_M1a_Figure_pie_structure_plot_v2.1.py](../../SP_M1a_Figure_pie_structure_plot_v2.1.py), [SP_SI3_Figure_emis_reduction_disaggregate.py](../../SP_SI3_Figure_emis_reduction_disaggregate.py), [SP_SI4_Figure_emission_per_kcal_item.py](../../SP_SI4_Figure_emission_per_kcal_item.py).
+Turn merged results from the original grid into panel plotting data.
+
+[Source](S5_3_2_panel_data_summary.py) (1,402 lines) · [`main`](S5_3_2_panel_data_summary.py#L1131)
+
+- Imports [`config_paths.py`](config_paths.py), [`run_settings.py`](run_settings.py)
+- Imported by [`S5_3_2_panel_data_summary_v2.py`](S5_3_2_panel_data_summary_v2.py)
+- File names include `figure_panel_dataset_long.csv`, `figure_panel_global_emissions_detail_long.csv`, `figure_panel_dataset_long_rebuilt.csv`
+
+### `S5_3_2_panel_data_summary_v2.py`
+
+Summarize the second panel design using its revised axes.
+
+[Source](S5_3_2_panel_data_summary_v2.py) (203 lines) · [`main`](S5_3_2_panel_data_summary_v2.py#L169)
+
+- Imports [`S5_3_1_sensitivity_panel_yield_ef_v2.py`](S5_3_1_sensitivity_panel_yield_ef_v2.py), [`S5_3_2_panel_data_summary.py`](S5_3_2_panel_data_summary.py), [`run_settings.py`](run_settings.py)
+- File names include `figure_panel_dataset_long.csv`, `figure_panel_global_emissions_detail_long.csv`, `figure_panel_dataset_long_rebuilt.csv`
+
+### `S5_3_3_merge_panel_yield_ef_batches.py`
+
+Combine the original panel CSV partitions.
+
+[Source](S5_3_3_merge_panel_yield_ef_batches.py) (706 lines) · [`main`](S5_3_3_merge_panel_yield_ef_batches.py#L423)
+
+- Imports [`S5_3_1_sensitivity_panel_yield_ef.py`](S5_3_1_sensitivity_panel_yield_ef.py), [`S5_cost_summary_outputs.py`](S5_cost_summary_outputs.py), [`response_identity.py`](response_identity.py) and 1 more
+- Imported by [`S5_3_3_merge_panel_yield_ef_batches_v2.py`](S5_3_3_merge_panel_yield_ef_batches_v2.py)
+- File names include `batch_completion_audit.csv`, `run_meta.csv`, `figure_panel_dataset_long.csv`
+
+### `S5_3_3_merge_panel_yield_ef_batches_v2.py`
+
+Merge the second panel design separately to retain its parameter definitions.
+
+[Source](S5_3_3_merge_panel_yield_ef_batches_v2.py) (46 lines) · [`main`](S5_3_3_merge_panel_yield_ef_batches_v2.py#L23)
+
+- Imports [`S5_3_1_sensitivity_panel_yield_ef_v2.py`](S5_3_1_sensitivity_panel_yield_ef_v2.py), [`S5_3_3_merge_panel_yield_ef_batches.py`](S5_3_3_merge_panel_yield_ef_batches.py), [`run_settings.py`](run_settings.py)
+
+### `S5_4_1_monte_carlo_full_variables.py`
+
+Draw the full set of uncertain parameters, run S4 for each assigned sample and record outcomes, emissions and costs.
+
+[Source](S5_4_1_monte_carlo_full_variables.py) (2,519 lines) · [`main`](S5_4_1_monte_carlo_full_variables.py#L1635) · [`_experiment_resume_fingerprint`](S5_4_1_monte_carlo_full_variables.py#L939) · [`_sample_resume_fingerprint`](S5_4_1_monte_carlo_full_variables.py#L921) · [`_append_fast_summary`](S5_4_1_monte_carlo_full_variables.py#L1427)
+
+- Imports [`S1_0_schema.py`](S1_0_schema.py), [`S2_0_load_data.py`](S2_0_load_data.py), [`S4_0_main.py`](S4_0_main.py) and 13 more
+- Imported by [`S5_4_1_monte_carlo_full_variables_batches.py`](S5_4_1_monte_carlo_full_variables_batches.py), [`S5_5_1_Region-Item-Process_Importance_Gen.py`](S5_5_1_Region-Item-Process_Importance_Gen.py), [`S5_6_1_max_emission_reduction_potential.py`](S5_6_1_max_emission_reduction_potential.py) and 3 more
+- File names include `emissions_summary_By_Country_Process_Item.csv`, `emissions_fast_summary.csv`, `emissions_fast_global_detail.csv`
+
+### `S5_4_1_monte_carlo_full_variables_batches.py`
+
+Load one S5.4 batch, report its Python environment and expose the Python and Excel preflight checks.
+
+[Source](S5_4_1_monte_carlo_full_variables_batches.py) (227 lines) · [`main`](S5_4_1_monte_carlo_full_variables_batches.py#L150) · [`_build_arg_parser`](S5_4_1_monte_carlo_full_variables_batches.py#L42) · [`_apply_overrides`](S5_4_1_monte_carlo_full_variables_batches.py#L68)
+
+- Imports [`S5_4_1_monte_carlo_full_variables.py`](S5_4_1_monte_carlo_full_variables.py), [`config_paths.py`](config_paths.py), [`dmi_reference.py`](dmi_reference.py)
+
+### `S5_4_2_merge_batches.py`
+
+Validate and combine the S5.4 batch tables. Use strict mode when assessing a production experiment.
+
+[Source](S5_4_2_merge_batches.py) (545 lines) · [`main`](S5_4_2_merge_batches.py#L426) · [`_validate_merged_experiment_identity`](S5_4_2_merge_batches.py#L346) · [`_merge_one_csv`](S5_4_2_merge_batches.py#L192)
+
+- Imports [`S5_cost_summary_outputs.py`](S5_cost_summary_outputs.py), [`config_paths.py`](config_paths.py), [`mc_batch_config.py`](mc_batch_config.py) and 2 more
+- Imported by [`S5_5_3_Region-Item-Process_Importance_merge_batches.py`](S5_5_3_Region-Item-Process_Importance_merge_batches.py)
+- File names include `mc_sample_status.csv`, `mc_draws_long.csv`, `mc_success_fast_summary.csv`
+
+### `S5_5_1_Region-Item-Process_Importance_Gen.py`
+
+Generate Monte Carlo runs with the disaggregation needed for region, item and process importance.
+
+[Source](S5_5_1_Region-Item-Process_Importance_Gen.py) (1,419 lines) · [`main`](S5_5_1_Region-Item-Process_Importance_Gen.py#L1397)
+
+- Imports [`S5_4_1_monte_carlo_full_variables.py`](S5_4_1_monte_carlo_full_variables.py), [`S5_cost_summary_outputs.py`](S5_cost_summary_outputs.py), [`SP_M1a_Figure_pie_structure_pre.py`](SP_M1a_Figure_pie_structure_pre.py) and 3 more
+- File names include `emissions_summary_By_Country_Process_Item.csv`, `emissions_summary_By_Country_Process_Item.xlsx`, `mc_sample_status.csv`
+
+### `S5_5_2_Region-Item-Process_Importance_Gen_batches.py`
+
+Execute one detailed structure-importance batch.
+
+[Source](S5_5_2_Region-Item-Process_Importance_Gen_batches.py) (157 lines) · [`main`](S5_5_2_Region-Item-Process_Importance_Gen_batches.py#L133)
+
+### `S5_5_3_Region-Item-Process_Importance_merge_batches.py`
+
+Aggregate the detailed Monte Carlo outputs along the three reporting dimensions.
+
+[Source](S5_5_3_Region-Item-Process_Importance_merge_batches.py) (137 lines) · [`main`](S5_5_3_Region-Item-Process_Importance_merge_batches.py#L96)
+
+- Imports [`S5_4_2_merge_batches.py`](S5_4_2_merge_batches.py)
+- File names include `mc_sample_status.csv`
+
+## Strategies and figures
+
+Trace each endpoint experiment to its merge step. The SP scripts consume selected tables and can require additional plotting inputs.
+
+### `S5_6_1_max_emission_reduction_potential.py`
+
+Build deterministic endpoints from uncertainty bounds and test their reduction potential through S4.
+
+[Source](S5_6_1_max_emission_reduction_potential.py) (1,100 lines) · [`main`](S5_6_1_max_emission_reduction_potential.py#L1028) · [`ScenarioPlan`](S5_6_1_max_emission_reduction_potential.py#L113) · [`parse_args`](S5_6_1_max_emission_reduction_potential.py#L961)
+
+- Imports [`S1_0_schema.py`](S1_0_schema.py), [`S2_0_load_data.py`](S2_0_load_data.py), [`S4_0_main.py`](S4_0_main.py) and 9 more
+- Imported by [`S5_6_1_max_emission_reduction_potential_batches.py`](S5_6_1_max_emission_reduction_potential_batches.py), [`S5_6_2_merge_batches.py`](S5_6_2_merge_batches.py), [`S5_6_4_max_reduction_impend.py`](S5_6_4_max_reduction_impend.py) and 2 more
+- File names include `emissions_summary_By_Country.csv`, `emissions_fast_summary.csv`, `global_max_strategy_long.csv`
+
+### `S5_6_1_max_emission_reduction_potential_batches.py`
+
+Run one partition of the maximum-reduction endpoint tests.
+
+[Source](S5_6_1_max_emission_reduction_potential_batches.py) (264 lines) · [`main`](S5_6_1_max_emission_reduction_potential_batches.py#L235)
+
+- Imports [`S1_0_schema.py`](S1_0_schema.py), [`S2_0_load_data.py`](S2_0_load_data.py), [`S5_6_1_max_emission_reduction_potential.py`](S5_6_1_max_emission_reduction_potential.py) and 1 more
+
+### `S5_6_2_merge_batches.py`
+
+Combine batch results for the endpoint experiment.
+
+[Source](S5_6_2_merge_batches.py) (335 lines) · [`main`](S5_6_2_merge_batches.py#L225)
+
+- Imports [`S1_0_schema.py`](S1_0_schema.py), [`S2_0_load_data.py`](S2_0_load_data.py), [`S5_6_1_max_emission_reduction_potential.py`](S5_6_1_max_emission_reduction_potential.py) and 3 more
+- File names include `scenario_status.csv`, `strategy_design_long.csv`, `batch_merge_manifest.csv`
+
+### `S5_6_4_max_reduction_impend.py`
+
+Search greedily for a feasible combination of changes near the maximum-reduction endpoint.
+
+[Source](S5_6_4_max_reduction_impend.py) (883 lines) · [`main`](S5_6_4_max_reduction_impend.py#L740) · [`parse_args`](S5_6_4_max_reduction_impend.py#L699)
+
+- Imports [`S1_0_schema.py`](S1_0_schema.py), [`S2_0_load_data.py`](S2_0_load_data.py), [`S4_0_main.py`](S4_0_main.py) and 6 more
+- File names include `emissions_fast_global_detail.csv`, `cost_summary.csv`, `first_feasible_emissions_top50.csv`
+
+### `S5_7_1_strategy_endpoint_rerun_max_reduction_potential.py`
+
+Rerun strategy endpoints with the full model to estimate the impact of each strategy.
+
+[Source](S5_7_1_strategy_endpoint_rerun_max_reduction_potential.py) (2,413 lines) · [`main`](S5_7_1_strategy_endpoint_rerun_max_reduction_potential.py#L2295) · [`parse_args`](S5_7_1_strategy_endpoint_rerun_max_reduction_potential.py#L1188)
+
+- Imports [`S5_4_1_monte_carlo_full_variables.py`](S5_4_1_monte_carlo_full_variables.py), [`S5_6_1_max_emission_reduction_potential.py`](S5_6_1_max_emission_reduction_potential.py), [`config_paths.py`](config_paths.py) and 4 more
+- Imported by [`S4_0_main.py`](S4_0_main.py), [`S5_7_1_strategy_endpoint_rerun_max_reduction_potential_batches.py`](S5_7_1_strategy_endpoint_rerun_max_reduction_potential_batches.py), [`S5_7_2_strategy_endpoint_rerun_merge_batches.py`](S5_7_2_strategy_endpoint_rerun_merge_batches.py) and 5 more
+- File names include `food_mitigation_cost_database_v2.0.json`, `cost_summary.csv`, `macc_singleton_cost_detail.csv`
+
+### `S5_7_1_strategy_endpoint_rerun_max_reduction_potential_batches.py`
+
+Execute the assigned strategy endpoint cases.
+
+[Source](S5_7_1_strategy_endpoint_rerun_max_reduction_potential_batches.py) (261 lines) · [`main`](S5_7_1_strategy_endpoint_rerun_max_reduction_potential_batches.py#L230)
+
+- Imports [`S5_7_1_strategy_endpoint_rerun_max_reduction_potential.py`](S5_7_1_strategy_endpoint_rerun_max_reduction_potential.py), [`run_settings.py`](run_settings.py)
+
+### `S5_7_2_strategy_endpoint_rerun_merge_batches.py`
+
+Merge the full strategy reruns for comparison with the common counterfactual.
+
+[Source](S5_7_2_strategy_endpoint_rerun_merge_batches.py) (513 lines) · [`main`](S5_7_2_strategy_endpoint_rerun_merge_batches.py#L507) · [`run_merge`](S5_7_2_strategy_endpoint_rerun_merge_batches.py#L361)
+
+- Imports [`S5_7_1_strategy_endpoint_rerun_max_reduction_potential.py`](S5_7_1_strategy_endpoint_rerun_max_reduction_potential.py), [`response_identity.py`](response_identity.py), [`run_settings.py`](run_settings.py)
+- Imported by [`S5_9_2_bioenergy_scenario_marginal_abatement_cost_curves_merge_batches.py`](S5_9_2_bioenergy_scenario_marginal_abatement_cost_curves_merge_batches.py)
+- File names include `cost_summary.csv`, `scenario_status.csv`, `strategy_design_long.csv`
+
+### `S5_7_3_strategy_macc_cdr_price.py`
+
+Estimate the land carbon prices required along the strategy marginal abatement cost curve.
+
+[Source](S5_7_3_strategy_macc_cdr_price.py) (589 lines) · [`main`](S5_7_3_strategy_macc_cdr_price.py#L487) · [`parse_args`](S5_7_3_strategy_macc_cdr_price.py#L446)
+
+- Imports [`S5_7_1_strategy_endpoint_rerun_max_reduction_potential.py`](S5_7_1_strategy_endpoint_rerun_max_reduction_potential.py), [`S5_cost_summary_outputs.py`](S5_cost_summary_outputs.py), [`run_settings.py`](run_settings.py)
+- Imported by [`S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves.py`](S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves.py)
+- File names include `macc_strategy_cost_profiles.csv`, `macc_strategy_curve_totals.csv`, `cdr_land_price_response.csv`
+
+### `S5_8_1_country_strategy_map_sensitivity.py`
+
+Apply a strategy in a selected country to estimate its effect for mapping.
+
+[Source](S5_8_1_country_strategy_map_sensitivity.py) (1,077 lines) · [`main`](S5_8_1_country_strategy_map_sensitivity.py#L930) · [`ensure_output_child`](S5_8_1_country_strategy_map_sensitivity.py#L54)
+
+- Imports [`S5_6_1_max_emission_reduction_potential.py`](S5_6_1_max_emission_reduction_potential.py), [`S5_7_1_strategy_endpoint_rerun_max_reduction_potential.py`](S5_7_1_strategy_endpoint_rerun_max_reduction_potential.py), [`S5_8_3_prepare_country_dominant_mitigation_intervention.py`](S5_8_3_prepare_country_dominant_mitigation_intervention.py) and 3 more
+- Imported by [`S5_8_1_country_strategy_map_sensitivity_batches.py`](S5_8_1_country_strategy_map_sensitivity_batches.py), [`S5_8_2_country_strategy_map_merge_batches.py`](S5_8_2_country_strategy_map_merge_batches.py)
+- File names include `cost_summary.csv`, `emissions_summary_By_Country.csv`, `emissions_summary_By_Country_Process_Item.csv`
+
+### `S5_8_1_country_strategy_map_sensitivity_batches.py`
+
+Run one partition of the country and strategy combinations.
+
+[Source](S5_8_1_country_strategy_map_sensitivity_batches.py) (241 lines) · [`main`](S5_8_1_country_strategy_map_sensitivity_batches.py#L215)
+
+- Imports [`S5_8_1_country_strategy_map_sensitivity.py`](S5_8_1_country_strategy_map_sensitivity.py), [`run_settings.py`](run_settings.py)
+
+### `S5_8_2_country_strategy_map_merge_batches.py`
+
+Combine the country-level strategy sensitivity batches.
+
+[Source](S5_8_2_country_strategy_map_merge_batches.py) (691 lines) · [`main`](S5_8_2_country_strategy_map_merge_batches.py#L363)
+
+- Imports [`S5_8_1_country_strategy_map_sensitivity.py`](S5_8_1_country_strategy_map_sensitivity.py), [`S5_8_3_prepare_country_dominant_mitigation_intervention.py`](S5_8_3_prepare_country_dominant_mitigation_intervention.py), [`S5_cost_summary_outputs.py`](S5_cost_summary_outputs.py) and 2 more
+- File names include `batch_merge_manifest.csv`, `scenario_status.csv`, `strategy_design_long.csv`
+
+### `S5_8_3_prepare_country_dominant_mitigation_intervention.py`
+
+Trace the dominant mitigation intervention selected for each country back to its source results.
+
+[Source](S5_8_3_prepare_country_dominant_mitigation_intervention.py) (962 lines) · [`main`](S5_8_3_prepare_country_dominant_mitigation_intervention.py#L911) · [`Figure3dSettings`](S5_8_3_prepare_country_dominant_mitigation_intervention.py#L105) · [`ensure_output_child`](S5_8_3_prepare_country_dominant_mitigation_intervention.py#L143)
+
+- Imports [`SP_M3d_Figure_country_dominant_mitigation_intervention.py`](SP_M3d_Figure_country_dominant_mitigation_intervention.py), [`config_paths.py`](config_paths.py)
+- Imported by [`S5_8_1_country_strategy_map_sensitivity.py`](S5_8_1_country_strategy_map_sensitivity.py), [`S5_8_2_country_strategy_map_merge_batches.py`](S5_8_2_country_strategy_map_merge_batches.py), [`SP_M3d_Figure_country_dominant_mitigation_intervention.py`](SP_M3d_Figure_country_dominant_mitigation_intervention.py)
+- File names include `figure3d_country_strategy_ranked.csv`, `figure3d_country_dominant_intervention.csv`, `figure3d_category_summary.csv`
+
+### `S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves.py`
+
+Evaluate marginal abatement cost curves under alternative bioenergy scenarios.
+
+[Source](S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves.py) (984 lines) · [`main`](S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves.py#L978) · [`PanelCase`](S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves.py#L82) · [`resolve_output_root`](S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves.py#L122)
+
+- Imports [`S0_53_prepare_bioenergy_scenarios.py`](S0_53_prepare_bioenergy_scenarios.py), [`S5_7_1_strategy_endpoint_rerun_max_reduction_potential.py`](S5_7_1_strategy_endpoint_rerun_max_reduction_potential.py), [`S5_7_3_strategy_macc_cdr_price.py`](S5_7_3_strategy_macc_cdr_price.py) and 2 more
+- Imported by [`S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves_batches.py`](S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves_batches.py), [`S5_9_2_bioenergy_scenario_marginal_abatement_cost_curves_merge_batches.py`](S5_9_2_bioenergy_scenario_marginal_abatement_cost_curves_merge_batches.py)
+- File names include `bioenergy_scenario_allocation_audit.csv`, `bioenergy_scenario_global_targets.csv`, `scenario_status.csv`
+
+### `S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves_batches.py`
+
+Execute the assigned bioenergy and abatement-cost cases.
+
+[Source](S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves_batches.py) (303 lines) · [`main`](S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves_batches.py#L285) · [`BatchSettings`](S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves_batches.py#L40) · [`build_arg_parser`](S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves_batches.py#L94)
+
+- Imports [`S5_7_1_strategy_endpoint_rerun_max_reduction_potential.py`](S5_7_1_strategy_endpoint_rerun_max_reduction_potential.py), [`S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves.py`](S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves.py), [`run_settings.py`](run_settings.py)
+- Imported by [`S5_9_2_bioenergy_scenario_marginal_abatement_cost_curves_merge_batches.py`](S5_9_2_bioenergy_scenario_marginal_abatement_cost_curves_merge_batches.py)
+- File names include `batch_plan_manifest.csv`, `scenario_status.csv`
+
+### `S5_9_2_bioenergy_scenario_marginal_abatement_cost_curves_merge_batches.py`
+
+Combine the bioenergy cost-curve partitions for downstream analysis.
+
+[Source](S5_9_2_bioenergy_scenario_marginal_abatement_cost_curves_merge_batches.py) (346 lines) · [`main`](S5_9_2_bioenergy_scenario_marginal_abatement_cost_curves_merge_batches.py#L340) · [`build_arg_parser`](S5_9_2_bioenergy_scenario_marginal_abatement_cost_curves_merge_batches.py#L49) · [`run_merge`](S5_9_2_bioenergy_scenario_marginal_abatement_cost_curves_merge_batches.py#L208)
+
+- Imports [`S5_7_2_strategy_endpoint_rerun_merge_batches.py`](S5_7_2_strategy_endpoint_rerun_merge_batches.py), [`S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves.py`](S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves.py), [`S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves_batches.py`](S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves_batches.py) and 1 more
+- File names include `batch_merge_manifest.json`
 
 ### `SP_M1a_Figure_pie_structure_pre.py`
 
-Maps historical emissions into figure-specific region/item/process groups and builds the shared 2020 structure workbook.
+Prepare the 2020 emissions composition table for the structure figure.
 
-[Source](../../SP_M1a_Figure_pie_structure_pre.py) · 462 lines.
+[Source](SP_M1a_Figure_pie_structure_pre.py) (472 lines) · [`main`](SP_M1a_Figure_pie_structure_pre.py#L466) · [`build_y2020_emis_structure_summary`](SP_M1a_Figure_pie_structure_pre.py#L444)
 
-Entry points / interfaces: [`build_y2020_emis_structure_summary`](../../SP_M1a_Figure_pie_structure_pre.py#L434), [`main`](../../SP_M1a_Figure_pie_structure_pre.py#L456).
-
-Direct local imports: [config_paths.py](../../config_paths.py).
-
-Imported by: [S0_49_emission_result_summary.py](../../S0_49_emission_result_summary.py), [S5_5_0_Region-Item-Process_Importance_extract_previous.py](../../S5_5_0_Region-Item-Process_Importance_extract_previous.py), [S5_5_1_Region-Item-Process_Importance_Gen.py](../../S5_5_1_Region-Item-Process_Importance_Gen.py), [SP_M1a_Figure_pie_structure_pre_v2.py](../../SP_M1a_Figure_pie_structure_pre_v2.py).
-
-### `SP_M1a_Figure_pie_structure_pre_v2.py`
-
-Reuses structure preparation with revised forest-net-process aggregation and writes the v2 workbook.
-
-[Source](../../SP_M1a_Figure_pie_structure_pre_v2.py) · 52 lines.
-
-Entry points / interfaces: [`build_y2020_emis_structure_summary_v2`](../../SP_M1a_Figure_pie_structure_pre_v2.py#L23), [`main`](../../SP_M1a_Figure_pie_structure_pre_v2.py#L46).
-
-Direct local imports: [SP_M1a_Figure_pie_structure_pre.py](../../SP_M1a_Figure_pie_structure_pre.py).
-
-### `SP_M1aSI_Figure_bar2_structure_plot.py`
-
-Second supplementary structure-bar layout with the same missing legacy color/process-module import.
-
-[Source](../../SP_M1aSI_Figure_bar2_structure_plot.py) · 263 lines.
-
-Entry points / interfaces: [`plot_y2020_emis_structure_bar2`](../../SP_M1aSI_Figure_bar2_structure_plot.py#L182), [`main`](../../SP_M1aSI_Figure_bar2_structure_plot.py#L256).
-
-Direct local imports: [config_paths.py](../../config_paths.py).
-
-### `SP_M1aSI_Figure_bar_structure_plot.py`
-
-Supplementary historical-structure bar plots; imports constants from the currently missing legacy module SP1_8_2_Figure_pie_structure_plot.
-
-[Source](../../SP_M1aSI_Figure_bar_structure_plot.py) · 218 lines.
-
-Entry points / interfaces: [`plot_y2020_emis_structure_bar`](../../SP_M1aSI_Figure_bar_structure_plot.py#L164), [`main`](../../SP_M1aSI_Figure_bar_structure_plot.py#L211).
-
-Direct local imports: [config_paths.py](../../config_paths.py).
-
-### `SP_M1b_Figure_AR6_scenario_plot.py`
-
-Plots prepared AR6 scenario trajectories using the original layout and configured comparison inputs.
-
-[Source](../../SP_M1b_Figure_AR6_scenario_plot.py) · 440 lines.
-
-Entry points / interfaces: [`main`](../../SP_M1b_Figure_AR6_scenario_plot.py#L424).
-
-Direct local imports: [config_paths.py](../../config_paths.py).
-
-### `SP_M1b_Figure_AR6_scenario_plot_2.py`
-
-Alternative layout for the AR6 scenario comparison; retain its own input and aggregation conventions.
-
-[Source](../../SP_M1b_Figure_AR6_scenario_plot_2.py) · 318 lines.
-
-Entry points / interfaces: [`main`](../../SP_M1b_Figure_AR6_scenario_plot_2.py#L264).
-
-Direct local imports: [config_paths.py](../../config_paths.py).
-
-### `SP_M1b_Figure_AR6_scenario_plot_v2.py`
-
-Updated AR6 comparison layout and rendering workflow using prepared scenario data.
-
-[Source](../../SP_M1b_Figure_AR6_scenario_plot_v2.py) · 526 lines.
-
-Entry points / interfaces: [`main`](../../SP_M1b_Figure_AR6_scenario_plot_v2.py#L510).
-
-Direct local imports: [config_paths.py](../../config_paths.py).
-
-### `SP_M1b_Figure_AR6_scenario_prep.py`
-
-Prepares AR6 scenario series and categories for historical/future emission comparison plots.
-
-[Source](../../SP_M1b_Figure_AR6_scenario_prep.py) · 420 lines.
-
-Entry points / interfaces: [`main`](../../SP_M1b_Figure_AR6_scenario_prep.py#L362).
-
-Direct local imports: [config_paths.py](../../config_paths.py).
-
-### `SP_M1b_Figure_SCI_scenario_plot_v2.py`
-
-Plots prepared SCI scenario comparisons with the v2 layout and figure-specific settings.
-
-[Source](../../SP_M1b_Figure_SCI_scenario_plot_v2.py) · 999 lines.
-
-Entry points / interfaces: [`main`](../../SP_M1b_Figure_SCI_scenario_plot_v2.py#L928).
-
-Direct local imports: [config_paths.py](../../config_paths.py).
-
-### `SP_M1b_Figure_SCI_scenario_prep.py`
-
-Prepares SCI scenario trajectories, groups, and reference data for the SCI comparison figures.
-
-[Source](../../SP_M1b_Figure_SCI_scenario_prep.py) · 536 lines.
-
-Entry points / interfaces: [`main`](../../SP_M1b_Figure_SCI_scenario_prep.py#L482).
-
-Direct local imports: [config_paths.py](../../config_paths.py).
-
-### `SP_M2_Figure_contour.py`
-
-Plots emission contours/heat maps from the original S5.3 yield-EF panel and exports actual plotting data and diagnostics.
-
-[Source](../../SP_M2_Figure_contour.py) · 1,830 lines.
-
-Entry points / interfaces: [`main`](../../SP_M2_Figure_contour.py#L1737).
-
-Direct local imports: [config_paths.py](../../config_paths.py).
-
-Imported by: [SP_M2_Figure_contour_v2.py](../../SP_M2_Figure_contour_v2.py).
-
-### `SP_M2_Figure_contour_v2.py`
-
-Uses realized P, A/P, L/A, LUC/L, and agricultural-emissions/A factors for a PALE decomposition view; axes are not simply the original sampled yield and EF multipliers.
-
-[Source](../../SP_M2_Figure_contour_v2.py) · 441 lines.
-
-Entry points / interfaces: [`plot_pale_figure`](../../SP_M2_Figure_contour_v2.py#L273), [`main`](../../SP_M2_Figure_contour_v2.py#L416).
-
-Direct local imports: [SP_M2_Figure_contour.py](../../SP_M2_Figure_contour.py), [config_paths.py](../../config_paths.py).
-
-### `SP_M3a_Figure_macc_stock.py`
-
-Legacy MACC/remaining-emissions plot reading a global_macc sheet; retains historical Figure4 output naming.
-
-[Source](../../SP_M3a_Figure_macc_stock.py) · 165 lines.
-
-Entry points / interfaces: [`main`](../../SP_M3a_Figure_macc_stock.py#L85).
-
-Direct local imports: [config_paths.py](../../config_paths.py).
-
-### `SP_M3a_Figure_macc_stock_v2.py`
-
-Second layout for the legacy single-sheet global_macc contract, distinct from the three-bioenergy-panel figures.
-
-[Source](../../SP_M3a_Figure_macc_stock_v2.py) · 200 lines.
-
-Entry points / interfaces: [`main`](../../SP_M3a_Figure_macc_stock_v2.py#L107).
-
-Direct local imports: [config_paths.py](../../config_paths.py).
+- Imports [`config_paths.py`](config_paths.py)
+- Imported by [`S0_49_emission_result_summary.py`](S0_49_emission_result_summary.py), [`S5_5_1_Region-Item-Process_Importance_Gen.py`](S5_5_1_Region-Item-Process_Importance_Gen.py)
+- File names include `Y2020_Emis_structure_summary.xlsx`, `Emission_history_1961-2020_summary.xlsx`, `emissions_summary_By_Country_Process_Item.csv`
 
 ### `SP_M3a_Figure_macc_stock_v3.1.py`
 
-Current S5.9 three-panel figure entry point with explicit workbook/output paths, corresponding to the Figure 3a-c workflow.
+Plot remaining emissions along the global cost curve for three bioenergy cases.
 
-[Source](../../SP_M3a_Figure_macc_stock_v3.1.py) · 325 lines.
+[Source](SP_M3a_Figure_macc_stock_v3.1.py) (325 lines) · [`main`](SP_M3a_Figure_macc_stock_v3.1.py#L264)
 
-Entry points / interfaces: [`main`](../../SP_M3a_Figure_macc_stock_v3.1.py#L264).
-
-Direct local imports: [config_paths.py](../../config_paths.py).
-
-### `SP_M3a_Figure_macc_stock_v3.py`
-
-Plots three bioenergy MACC/remaining-emission panels from low_Bio, medium_Bio, and high_Bio workbook sheets.
-
-[Source](../../SP_M3a_Figure_macc_stock_v3.py) · 249 lines.
-
-Entry points / interfaces: [`main`](../../SP_M3a_Figure_macc_stock_v3.py#L199).
-
-Direct local imports: [config_paths.py](../../config_paths.py).
-
-### `SP_M3b_Figure_map_reduction_cost_potential.py`
-
-Legacy dominant-process reduction/cost map using historical Figure3 input formats; not the standardized Figure 3d intervention definition.
-
-[Source](../../SP_M3b_Figure_map_reduction_cost_potential.py) · 258 lines.
-
-Entry points / interfaces: [`main`](../../SP_M3b_Figure_map_reduction_cost_potential.py#L211).
-
-Direct local imports: [config_paths.py](../../config_paths.py).
-
-### `SP_M3b_Figure_map_reduction_cost_potential_v2.1.py`
-
-Compatibility map variant with explicit inputs and missing-value controls; does not replace the nine-intervention Figure 3d ranking.
-
-[Source](../../SP_M3b_Figure_map_reduction_cost_potential_v2.1.py) · 317 lines.
-
-Entry points / interfaces: [`main`](../../SP_M3b_Figure_map_reduction_cost_potential_v2.1.py#L260).
-
-Direct local imports: [config_paths.py](../../config_paths.py).
-
-### `SP_M3b_Figure_map_reduction_cost_potential_v2.py`
-
-Alternative legacy map layout with separate legend export and historical input contracts.
-
-[Source](../../SP_M3b_Figure_map_reduction_cost_potential_v2.py) · 267 lines.
-
-Entry points / interfaces: [`main`](../../SP_M3b_Figure_map_reduction_cost_potential_v2.py#L220).
-
-Direct local imports: [config_paths.py](../../config_paths.py).
+- Imports [`config_paths.py`](config_paths.py)
+- File names include `Figure4_v2.xlsx`
 
 ### `SP_M3d_Figure_country_dominant_mitigation_intervention.py`
 
-Maps standardized S5.8.3 dominant-intervention categories; preserves missing geometry/rankings as missing and exports matching audits and a figure manifest.
+Draw the country map of dominant mitigation interventions.
 
-[Source](../../SP_M3d_Figure_country_dominant_mitigation_intervention.py) · 481 lines.
+[Source](SP_M3d_Figure_country_dominant_mitigation_intervention.py) (482 lines) · [`main`](SP_M3d_Figure_country_dominant_mitigation_intervention.py#L421) · [`prepare_geometry_join`](SP_M3d_Figure_country_dominant_mitigation_intervention.py#L155) · [`plot_figure3d`](SP_M3d_Figure_country_dominant_mitigation_intervention.py#L308)
 
-Entry points / interfaces: [`prepare_geometry_join`](../../SP_M3d_Figure_country_dominant_mitigation_intervention.py#L154), [`plot_figure3d`](../../SP_M3d_Figure_country_dominant_mitigation_intervention.py#L307), [`main`](../../SP_M3d_Figure_country_dominant_mitigation_intervention.py#L420).
+- Imports [`S5_8_3_prepare_country_dominant_mitigation_intervention.py`](S5_8_3_prepare_country_dominant_mitigation_intervention.py), [`config_paths.py`](config_paths.py)
+- Imported by [`S5_8_3_prepare_country_dominant_mitigation_intervention.py`](S5_8_3_prepare_country_dominant_mitigation_intervention.py)
+- File names include `figure3d_country_dominant_intervention.csv`, `figure3d_geometry_join_audit.csv`, `figure3d_plot_manifest.json`
 
-Direct local imports: [S5_8_3_prepare_country_dominant_mitigation_intervention.py](../../S5_8_3_prepare_country_dominant_mitigation_intervention.py), [config_paths.py](../../config_paths.py).
+## Workflow planner
 
-Imported by: [S5_8_3_prepare_country_dominant_mitigation_intervention.py](../../S5_8_3_prepare_country_dominant_mitigation_intervention.py).
+The Python planner supports site-specific Slurm deployments. Its S5.4 dispatch requires an external submission wrapper. For the standalone release, follow [Running independent batches](MODEL_GUIDE_en.md#running-independent-batches) to invoke the Python worker and merger directly.
 
-### `SP_M4a_Figure_sensitivity_stock.py`
+### `submit_slurm_workflow.py`
 
-Rebuilds figure workbooks from S5.0 importance outputs and plots strategy-importance stacks; retains historical Figure2 naming.
+Plan Slurm workflows, write worker commands and check the result of a BASE solve.
 
-[Source](../../SP_M4a_Figure_sensitivity_stock.py) · 449 lines.
+[Source](submit_slurm_workflow.py) (395 lines) · [`main`](submit_slurm_workflow.py#L139) · [`Workflow`](submit_slurm_workflow.py#L20) · [`run_base`](submit_slurm_workflow.py#L61)
 
-Entry points / interfaces: [`main`](../../SP_M4a_Figure_sensitivity_stock.py#L430).
+- Imports [`S4_0_main.py`](S4_0_main.py), [`config_paths.py`](config_paths.py), [`model_run_status.py`](model_run_status.py) and 1 more
+- File names include `submission_plan.json`, `submitted_jobs.tsv`
 
-Direct local imports: [config_paths.py](../../config_paths.py).
+## Preparing prices and production
 
-### `SP_M4b_Figure_yield_ef_effect_line.py`
+These S0 transformations have individual source requirements. Review file paths and column names before executing a preparation script.
 
-Plots legacy yield/EF sensitivity curves from S5.1 Fig5 samples, histograms, and target tables.
+### `S0_01_elasticity_processor.py`
 
-[Source](../../SP_M4b_Figure_yield_ef_effect_line.py) · 198 lines.
+Map source elasticities to model products, retaining many-to-many links in wide tables.
 
-Entry points / interfaces: [`main`](../../SP_M4b_Figure_yield_ef_effect_line.py#L155).
+[Source](S0_01_elasticity_processor.py) (677 lines) · [`main`](S0_01_elasticity_processor.py#L370) · [`norm`](S0_01_elasticity_processor.py#L59) · [`canon`](S0_01_elasticity_processor.py#L67)
 
-Direct local imports: [config_paths.py](../../config_paths.py).
+- Imports [`config_paths.py`](config_paths.py)
+- Imported by [`S0_02_elasticity_region_fill.py`](S0_02_elasticity_region_fill.py)
+- File names include `Elasticity_v3_20261017.xlsx`, `Elasticity_v3_processed_out3.1_20261017.xlsx`
 
-### `SP_M4b_Figure_yield_ef_effect_line_targetrange.py`
+### `S0_02_elasticity_region_fill.py`
 
-Builds variable panels for emission-target ranges from merged S5.4 successes, including sample, histogram, and mean tables.
+Fill gaps in country and product elasticities with regional and commodity-group means.
 
-[Source](../../SP_M4b_Figure_yield_ef_effect_line_targetrange.py) · 794 lines.
+[Source](S0_02_elasticity_region_fill.py) (692 lines) · [`main`](S0_02_elasticity_region_fill.py#L676) · [`norm`](S0_02_elasticity_region_fill.py#L75) · [`canon`](S0_02_elasticity_region_fill.py#L83)
 
-Entry points / interfaces: [`main`](../../SP_M4b_Figure_yield_ef_effect_line_targetrange.py#L732).
+- Imports [`S0_01_elasticity_processor.py`](S0_01_elasticity_processor.py), [`config_paths.py`](config_paths.py)
+- File names include `Elasticity_v3_processed_out3.1_20261017.xlsx`, `Elasticity_v3_processed_filled_by_region_20261017.xlsx`, `Elasticity_v3_processed_filled_by_region.xlsx`
 
-Direct local imports: [config_paths.py](../../config_paths.py).
+### `S0_03_feed_system_cal.py`
 
-### `SP_M4b_Figure_yield_ef_effect_line_targetrange_v2.py`
+Convert livestock counts and system shares into regional feed rations and aggregate them by animal group.
 
-Current quartile-distribution figure workflow using realized yield, production emission intensity, ruminant intake, and land intensity; exports baseline and intensity audits.
+[Source](S0_03_feed_system_cal.py) (707 lines) · [`main`](S0_03_feed_system_cal.py#L476) · [`to_head_df`](S0_03_feed_system_cal.py#L73) · [`auto_region`](S0_03_feed_system_cal.py#L82)
 
-[Source](../../SP_M4b_Figure_yield_ef_effect_line_targetrange_v2.py) · 2,817 lines.
+- Imports [`config_paths.py`](config_paths.py)
+- File names include `FoodBalanceSheets_E_All_Data_NOFLAG.csv`, `Production_Crops_Livestock_E_All_Data_NOFLAG_yield_refilled_baseYearFilled.csv`, `GLEAM_3.0_Supplement_S1.xlsx`
 
-Entry points / interfaces: [`main`](../../SP_M4b_Figure_yield_ef_effect_line_targetrange_v2.py#L2668).
+### `S0_04_world_price_perUnit_cal.py`
 
-Direct local imports: [config_paths.py](../../config_paths.py).
+Divide FAOSTAT world production value by physical output, keeping mass and volume prices distinct.
 
-### `SP_M4b_Figure_yield_ef_effect_line_targetval.py`
+[Source](S0_04_world_price_perUnit_cal.py) (139 lines) · [`keep_and_numeric`](S0_04_world_price_perUnit_cal.py#L45) · [`parse_value_unit`](S0_04_world_price_perUnit_cal.py#L72) · [`build_output_unit`](S0_04_world_price_perUnit_cal.py#L100) · Top-level script
 
-Plots yield, EF, and ruminant-intake distributions/curves around selected emission targets using S5.1/legacy Fig5 summaries.
+- File names include `Value_of_Production_E_All_Data_NOFLAG_test.csv`, `Production_Crops_Livestock_E_All_Data_NOFLAG_yield_refilled_baseYearFilled.csv`, `World_Production_Value_per_Unit2.csv`
 
-[Source](../../SP_M4b_Figure_yield_ef_effect_line_targetval.py) · 537 lines.
+### `S0_05_convert_price_to_usd.py`
 
-Entry points / interfaces: [`main`](../../SP_M4b_Figure_yield_ef_effect_line_targetval.py#L488).
+Build country producer prices from observed and converted prices. For missing targets, match world Int$ per tonne and the literal producer price index. This script uses staged files under `/mnt/data`.
 
-Direct local imports: [config_paths.py](../../config_paths.py).
+[Source](S0_05_convert_price_to_usd.py) (243 lines) · [`norm`](S0_05_convert_price_to_usd.py#L12) · [`m49_key`](S0_05_convert_price_to_usd.py#L17) · [`to_usd`](S0_05_convert_price_to_usd.py#L28) · Top-level script
 
-### `SP_M4e_Figure_sensitivity_Item-Region-Process_stock.py`
+- File names include `Prices_E_All_Data_NOFLAG.csv`, `Exchange_rate_E_All_Data_NOFLAG.csv`, `dict_v3.xlsx`
 
-Builds region/item/process structure figures from S5.5 merged long tables and writes workbooks with historical Figure9 naming.
+### `S0_06_build_world_price_for_forestry.py`
 
-[Source](../../SP_M4e_Figure_sensitivity_Item-Region-Process_stock.py) · 696 lines.
+Derive USD per cubic metre for industrial roundwood and wood fuel.
 
-Entry points / interfaces: [`main`](../../SP_M4e_Figure_sensitivity_Item-Region-Process_stock.py#L649).
+[Source](S0_06_build_world_price_for_forestry.py) (108 lines) · [`main`](S0_06_build_world_price_for_forestry.py#L89) · [`load_wide_and_melt`](S0_06_build_world_price_for_forestry.py#L38) · [`build_world_uv`](S0_06_build_world_price_for_forestry.py#L63)
 
-Direct local imports: [config_paths.py](../../config_paths.py).
+### `S0_07_fill_fish_prices_with_regionAvg.py`
 
-### `SP_M4f_Figure_structure_importance_targetrange_v1.py`
+Fill aquaculture price gaps using successively broader regional pools and world values.
 
-Early structural-figure entry point consuming precomputed shares and quartile distributions.
+[Source](S0_07_fill_fish_prices_with_regionAvg.py) (157 lines) · [`main`](S0_07_fill_fish_prices_with_regionAvg.py#L83) · [`ensure_year_cols`](S0_07_fill_fish_prices_with_regionAvg.py#L28) · [`region_mean_fill`](S0_07_fill_fish_prices_with_regionAvg.py#L36)
 
-[Source](../../SP_M4f_Figure_structure_importance_targetrange_v1.py) · 753 lines.
+### `S0_08_make_LUC_mask_WGS.py`
 
-Entry points / interfaces: [`main`](../../SP_M4f_Figure_structure_importance_targetrange_v1.py#L665).
+Rasterize country IDs on the LUH2 grid so land cells can be aggregated by country.
 
-Direct local imports: [config_paths.py](../../config_paths.py).
+[Source](S0_08_make_LUC_mask_WGS.py) (221 lines) · [`main`](S0_08_make_LUC_mask_WGS.py#L92) · [`get_lat_lon`](S0_08_make_LUC_mask_WGS.py#L61) · [`geotransform_from_centers`](S0_08_make_LUC_mask_WGS.py#L72)
 
-### `SP_M4f_Figure_structure_importance_targetrange_v2.py`
+- Imports [`config_paths.py`](config_paths.py)
+- File names include `src4326.gpkg`
 
-Plots region/item/process emission shares from the Figure9 workbook; measures fractions of emissions, not v3 regression importance.
+### `S0_09_make_pasture_yield_mask_WGS.py`
 
-[Source](../../SP_M4f_Figure_structure_importance_targetrange_v2.py) · 769 lines.
+Build the spatial mask used to aggregate pasture yields, aligned with the reference raster.
 
-Entry points / interfaces: [`main`](../../SP_M4f_Figure_structure_importance_targetrange_v2.py#L757).
+[Source](S0_09_make_pasture_yield_mask_WGS.py) (216 lines) · [`main`](S0_09_make_pasture_yield_mask_WGS.py#L127)
 
-Direct local imports: [config_paths.py](../../config_paths.py).
+- Imports [`config_paths.py`](config_paths.py)
+- File names include `pastures_coi_Area_ha.tif`, `vec.gpkg`
 
-Imported by: [SP_M4f_Figure_structure_importance_targetrange_v3.py](../../SP_M4f_Figure_structure_importance_targetrange_v3.py).
+### `S0_10_recal_ef_livestock_country_item.py`
 
-### `SP_M4f_Figure_structure_importance_targetrange_v3.py`
+Infer livestock emission factors by country and animal item and apply the documented gap-filling order.
 
-Combines S5.5 structural emissions and S5.0 strategy importance into regression-contribution figures and auditable source tables for Figure 4a-d.
+[Source](S0_10_recal_ef_livestock_country_item.py) (319 lines) · [`main`](S0_10_recal_ef_livestock_country_item.py#L214) · [`pick_cols`](S0_10_recal_ef_livestock_country_item.py#L42) · [`detect_year_cols`](S0_10_recal_ef_livestock_country_item.py#L46)
 
-[Source](../../SP_M4f_Figure_structure_importance_targetrange_v3.py) · 1,881 lines.
+- Imports [`config_paths.py`](config_paths.py)
+- File names include `Emissions_livestock_E_All_Data_NOFLAG.csv`, `Environment_LivestockManure_E_All_Data_NOFLAG.csv`
 
-Entry points / interfaces: [`main`](../../SP_M4f_Figure_structure_importance_targetrange_v3.py#L1822).
+### `S0_11_FAO_production_livestock_dairy_producingHeadRatio_prepare.py`
 
-Direct local imports: [SP_M4f_Figure_structure_importance_targetrange_v2.py](../../SP_M4f_Figure_structure_importance_targetrange_v2.py), [config_paths.py](../../config_paths.py).
+Prepare dairy and other livestock series, including the fraction of heads producing milk.
 
-### `SP_SI1_Figure_prod_trend_region_fb.py`
+[Source](S0_11_FAO_production_livestock_dairy_producingHeadRatio_prepare.py) (457 lines) · [`main`](S0_11_FAO_production_livestock_dairy_producingHeadRatio_prepare.py#L133) · [`detect_year_cols`](S0_11_FAO_production_livestock_dairy_producingHeadRatio_prepare.py#L47) · [`normalize_m49`](S0_11_FAO_production_livestock_dairy_producingHeadRatio_prepare.py#L53)
 
-Aggregates production summaries to region/item trends and exports source CSVs plus PNG/SVG figures.
+- Imports [`config_paths.py`](config_paths.py)
+- File names include `Production_Crops_Livestock_E_All_Data_NOFLAG_2.csv`, `Production_Crops_Livestock_E_All_Data_NOFLAG.csv`
 
-[Source](../../SP_SI1_Figure_prod_trend_region_fb.py) · 289 lines.
+### `S0_12_compute_pasture_DMyield_by_country.py`
 
-Entry points / interfaces: [`plot_prod_trend_region_fb`](../../SP_SI1_Figure_prod_trend_region_fb.py#L194), [`main`](../../SP_SI1_Figure_prod_trend_region_fb.py#L272).
+Aggregate above-ground biomass by mask code and export pasture dry matter yields in kg per hectare.
 
-Direct local imports: [config_paths.py](../../config_paths.py).
+[Source](S0_12_compute_pasture_DMyield_by_country.py) (153 lines) · [`main`](S0_12_compute_pasture_DMyield_by_country.py#L142)
 
-### `SP_SI2_Figure_ruminateIntakeRatio_map.py`
+- Imports [`config_paths.py`](config_paths.py)
 
-Calculates country ruminant-food intake shares from food uses and nutrition mappings and plots geographic patterns.
+### `S0_13_extract_crop_grass_feed_ratio.py`
 
-[Source](../../SP_SI2_Figure_ruminateIntakeRatio_map.py) · 308 lines.
+Extract feed composition from the source PDF and map crop and grass shares from regions to countries.
 
-Entry points / interfaces: [`build_or_load_cache`](../../SP_SI2_Figure_ruminateIntakeRatio_map.py#L136), [`plot_map_2020`](../../SP_SI2_Figure_ruminateIntakeRatio_map.py#L203), [`main`](../../SP_SI2_Figure_ruminateIntakeRatio_map.py#L300).
+[Source](S0_13_extract_crop_grass_feed_ratio.py) (423 lines) · [`extract_text_range`](S0_13_extract_crop_grass_feed_ratio.py#L47) · [`parse_table_s10`](S0_13_extract_crop_grass_feed_ratio.py#L56) · [`fill_regions_with_wrd`](S0_13_extract_crop_grass_feed_ratio.py#L124) · Top-level script
 
-Direct local imports: [config_paths.py](../../config_paths.py).
+- File names include `sapp.pdf`, `TableS10_p60_70_combined_with_country_weighted.xlsx`
 
-### `SP_SI3_Figure_emis_reduction_disaggregate.py`
+### `S0_14_SSPDB_GDP_change_refill.py`
 
-Uses S0.49's 2080 summaries to decompose reduction by process/item and produce waterfall-style figures with source data.
+Reconstruct missing early GDP changes in the SSP driver series.
 
-[Source](../../SP_SI3_Figure_emis_reduction_disaggregate.py) · 414 lines.
+[Source](S0_14_SSPDB_GDP_change_refill.py) (277 lines) · [`is_year_col`](S0_14_SSPDB_GDP_change_refill.py#L34) · [`year_to_int`](S0_14_SSPDB_GDP_change_refill.py#L48) · Top-level script
 
-Entry points / interfaces: [`build_fig10_emission_reduction_waterfalls`](../../SP_SI3_Figure_emis_reduction_disaggregate.py#L364), [`main`](../../SP_SI3_Figure_emis_reduction_disaggregate.py#L407).
+- Imports [`config_paths.py`](config_paths.py)
+- File names include `SSPDB_future_GDP.xlsx`, `SSPDB_future_GDP_with_change_ratio.xlsx`
 
-Direct local imports: [SP_M1a_Figure_pie_structure_plot_v2.py](../../SP_M1a_Figure_pie_structure_plot_v2.py), [config_paths.py](../../config_paths.py).
+### `S0_15_manure_treatment_ratio_refill.py`
 
-### `SP_SI4_Figure_emission_per_kcal_item.py`
+Calculate manure management, application and pasture shares from reported livestock manure quantities.
 
-Calculates and visualizes commodity emissions per calorie from 2080 emissions and energy indicators.
+[Source](S0_15_manure_treatment_ratio_refill.py) (172 lines) · [`sel`](S0_15_manure_treatment_ratio_refill.py#L35) · [`safe_div`](S0_15_manure_treatment_ratio_refill.py#L49) · [`fill_all_nan_rows`](S0_15_manure_treatment_ratio_refill.py#L70) · Top-level script
 
-[Source](../../SP_SI4_Figure_emission_per_kcal_item.py) · 642 lines.
+- Imports [`config_paths.py`](config_paths.py)
+- File names include `Environment_LivestockManure_E_All_Data_NOFLAG.csv`, `Environment_LivestockManure_with_ratios_v2.csv`, `Environment_LivestockManure_ratios_logs.xlsx`
 
-Entry points / interfaces: [`build_fig11_emission_per_kcal_item`](../../SP_SI4_Figure_emission_per_kcal_item.py#L609).
+### `S0_15_manure_treatment_ratio_refill_2.py`
 
-Direct local imports: [SP_M1a_Figure_pie_structure_plot_v2.py](../../SP_M1a_Figure_pie_structure_plot_v2.py), [config_paths.py](../../config_paths.py).
+Complete missing manure allocation shares in the second pass over country and animal records.
 
-## Retained bioenergy validation dependencies
+[Source](S0_15_manure_treatment_ratio_refill_2.py) (261 lines) · [`main`](S0_15_manure_treatment_ratio_refill_2.py#L115)
+
+- Imports [`config_paths.py`](config_paths.py)
+- File names include `Environment_LivestockManure_with_ratio.csv`
+
+### `S0_16_gce_crop_parameters.py`
+
+Infer country and crop parameters for the FAO crop emission processes.
+
+[Source](S0_16_gce_crop_parameters.py) (573 lines) · [`main`](S0_16_gce_crop_parameters.py#L402) · [`ensure_exists`](S0_16_gce_crop_parameters.py#L55)
+
+- Imports [`config_paths.py`](config_paths.py)
+- File names include `Emissions_crops_E_All_Data_NOFLAG.csv`, `Production_Crops_Livestock_E_All_Data_NOFLAG_yield_refilled_baseYearFilled.csv`, `dict_v3.xlsx`
+
+### `S0_17_LUH2_data_analysis.py`
+
+Aggregate LUH2 land stocks and gross transitions into country time series.
+
+[Source](S0_17_LUH2_data_analysis.py) (301 lines) · [`main`](S0_17_LUH2_data_analysis.py#L277) · [`estimate_area_ha`](S0_17_LUH2_data_analysis.py#L72) · [`ensure_year_dim`](S0_17_LUH2_data_analysis.py#L90)
+
+- Imports [`config_paths.py`](config_paths.py)
+- File names include `mask_LUH2_025d.nc`, `dict_v3.xlsx`, `LUH2_data_summary.xlsx`
+
+### `S0_18_soil_drained_EF_refill.py`
+
+Back-calculate parameters for emissions from drained organic soils.
+
+[Source](S0_18_soil_drained_EF_refill.py) (214 lines) · [`main`](S0_18_soil_drained_EF_refill.py#L184) · [`parse_args`](S0_18_soil_drained_EF_refill.py#L38) · [`melt_years`](S0_18_soil_drained_EF_refill.py#L54)
+
+- Imports [`config_paths.py`](config_paths.py)
+- File names include `Emissions_Drained_Organic_Soils_E_All_Data_NOFLAG.csv`, `Inputs_LandUse_E_All_Data_NOFLAG_with_Pasture.csv`, `dict_v3.xlsx`
+
+### `S0_19_historical_max_production.py`
+
+Extract historical production maxima by region and commodity for production bounds.
+
+[Source](S0_19_historical_max_production.py) (244 lines) · [`main`](S0_19_historical_max_production.py#L141)
+
+- Imports [`config_paths.py`](config_paths.py)
+
+### `S0_20_analysis_maskID_missing_country.py`
+
+Locate unmapped LUH2 mask IDs by their centroids and query an online geocoder for country names.
+
+[Source](S0_20_analysis_maskID_missing_country.py) (102 lines) · [`main`](S0_20_analysis_maskID_missing_country.py#L47) · [`get_location_name`](S0_20_analysis_maskID_missing_country.py#L32)
+
+- Imports [`config_paths.py`](config_paths.py)
+
+### `S0_21_Landuse_historical_refill.py`
+
+Reconcile FAOSTAT land-use histories with the land-cover and pasture series.
+
+[Source](S0_21_Landuse_historical_refill.py) (126 lines) · Top-level script
+
+- Imports [`config_paths.py`](config_paths.py)
+- File names include `LUH2_data_summary.xlsx`, `Inputs_LandUse_E_All_Data_NOFLAG_with_Pasture.csv`, `Land_cover_base_refill.xlsx`
+
+### `S0_22_Forest_EF_recal.py`
+
+Recalculate the forest carbon uptake factor from reported fluxes and forest area.
+
+[Source](S0_22_Forest_EF_recal.py) (145 lines) · [Script entry](S0_22_Forest_EF_recal.py#L144) · [`recal_forest_ef`](S0_22_Forest_EF_recal.py#L13)
+
+- Imports [`config_paths.py`](config_paths.py)
+- File names include `Emission_LULUCF_Historical_updated.xlsx`, `Land_cover_base_refill.xlsx`
+
+### `S0_23_MACC_build.py`
+
+Match agricultural mitigation technologies to processes and assemble the marginal abatement cost table.
+
+[Source](S0_23_MACC_build.py) (230 lines) · [Script entry](S0_23_MACC_build.py#L97) · [`match_ag_tech`](S0_23_MACC_build.py#L83)
+
+- File names include `macc_results_raw_AGRICULTURE.csv`, `MACC_Final_Data.csv`
+
+### `S0_24_Reduction_cost_2080.py`
+
+Evaluate 2080 abatement costs with explicit technology and species matching and fallback priorities.
+
+[Source](S0_24_Reduction_cost_2080.py) (188 lines) · [Script entry](S0_24_Reduction_cost_2080.py#L122) · [`match_ag_tech`](S0_24_Reduction_cost_2080.py#L47) · [`get_species`](S0_24_Reduction_cost_2080.py#L55) · [`fill_data_with_priority`](S0_24_Reduction_cost_2080.py#L74)
+
+- File names include `macc_results_raw_AGRICULTURE.csv`, `MACC_2080_Optimized_Analysis.xlsx`
+
+### `S0_24_Reduction_cost_allYear.py`
+
+Apply the reduction-cost calculation across the available years.
+
+[Source](S0_24_Reduction_cost_allYear.py) (159 lines) · [Script entry](S0_24_Reduction_cost_allYear.py#L64) · [`match_ag_tech`](S0_24_Reduction_cost_allYear.py#L37) · [`get_species`](S0_24_Reduction_cost_allYear.py#L45)
+
+- File names include `macc_results_raw_AGRICULTURE.csv`, `MACC_Weighted_Cost_by_Species_AllYears.xlsx`
+
+### `S0_24_Reduction_cost_country_process_2080.py`
+
+Break down 2080 reduction costs by country and process.
+
+[Source](S0_24_Reduction_cost_country_process_2080.py) (314 lines) · [Script entry](S0_24_Reduction_cost_country_process_2080.py#L310) · [`read_csv_robust`](S0_24_Reduction_cost_country_process_2080.py#L52) · [`match_ag_tech`](S0_24_Reduction_cost_country_process_2080.py#L87) · [`process_data`](S0_24_Reduction_cost_country_process_2080.py#L98)
+
+- Imports [`config_paths.py`](config_paths.py)
+- File names include `macc_results_raw_AGRICULTURE.csv`, `MACC_2080_GapFilled_Final_overZero.xlsx`
+
+### `S0_25_Dairy_NonDairy_emis_split.py`
+
+Separate dairy and non-dairy livestock emissions before fitting production-specific factors.
+
+[Source](S0_25_Dairy_NonDairy_emis_split.py) (195 lines) · [Script entry](S0_25_Dairy_NonDairy_emis_split.py#L194) · [`split_emissions`](S0_25_Dairy_NonDairy_emis_split.py#L111)
+
+- Imports [`config_paths.py`](config_paths.py)
+- File names include `Environment_LivestockManure_with_ratio.csv`, `Emissions_livestock_E_All_Data_NOFLAG.csv`, `Emissions_livestock_dairy_split.csv`
+
+### `S0_26_feed_info_refill.py`
+
+Complete missing feed descriptors using geographic hierarchies and specified proxies.
+
+[Source](S0_26_feed_info_refill.py) (219 lines) · [`clean_m49_code`](S0_26_feed_info_refill.py#L16) · [`fill_hierarchy`](S0_26_feed_info_refill.py#L22) · [`apply_proxies`](S0_26_feed_info_refill.py#L51) · Top-level script
+
+- Imports [`config_paths.py`](config_paths.py)
+- File names include `Feed_need_per_head_by_country_livestcok.xlsx`, `Feed_need_per_head_by_country_livestcok_refilled.xlsx`
+
+### `S0_27_grassfeed_ratio_refill.py`
+
+Complete grass and crop feed shares from the available peer averages.
+
+[Source](S0_27_grassfeed_ratio_refill.py) (157 lines) · [`main`](S0_27_grassfeed_ratio_refill.py#L60) · [`clean_m49_code`](S0_27_grassfeed_ratio_refill.py#L15) · [`fill_crop_with_means`](S0_27_grassfeed_ratio_refill.py#L22)
+
+- Imports [`config_paths.py`](config_paths.py)
+- File names include `Grass_feed_ratio_by_country_livestock.xlsx`, `Grass_feed_ratio_by_country_livestock_refilled.xlsx`
+
+### `S0_28_dairy_yield_refill.py`
+
+Refill missing dairy yields by country using peer means.
+
+[Source](S0_28_dairy_yield_refill.py) (231 lines) · [`main`](S0_28_dairy_yield_refill.py#L70) · [`clean_m49_to_string`](S0_28_dairy_yield_refill.py#L30) · [`fill_with_means`](S0_28_dairy_yield_refill.py#L38)
+
+- Imports [`config_paths.py`](config_paths.py)
+- File names include `Production_Crops_Livestock_E_All_Data_NOFLAG.csv`, `Production_Crops_Livestock_E_All_Data_NOFLAG_yield_refilled_baseYearFilled.csv`
+
+### `S0_29_production_baseYear_fill_placeholder.py`
+
+Create missing base-year country and product combinations. Keep placeholder rows distinguishable from observations.
+
+[Source](S0_29_production_baseYear_fill_placeholder.py) (185 lines) · [`main`](S0_29_production_baseYear_fill_placeholder.py#L165) · [`format_m49`](S0_29_production_baseYear_fill_placeholder.py#L14) · [`load_dict`](S0_29_production_baseYear_fill_placeholder.py#L28)
+
+- File names include `Production_Crops_Livestock_E_All_Data_NOFLAG.csv`, `dict_v3.xlsx`, `Production_Crops_Livestock_E_All_Data_NOFLAG_yield_refilled.csv`
+
+## Preparing nutrition and scenarios
+
+Build demand, nutrition, scenario and historical reporting inputs for a new calibration.
+
+### `S0_30_Nutrition_base_build.py`
+
+Assemble the baseline nutrient profile for the model commodity list.
+
+[Source](S0_30_Nutrition_base_build.py) (254 lines) · [Script entry](S0_30_Nutrition_base_build.py#L253) · [`run`](S0_30_Nutrition_base_build.py#L9)
+
+- File names include `FoodBalanceSheets_E_All_Data_NOFLAG.csv`, `Production_Crops_Livestock_E_All_Data_NOFLAG_yield_refilled_baseYearFilled.csv`, `Nutrition_profile.xlsx`
+
+### `S0_31_Nutrition_base_supp.py`
+
+Supplement missing nutrition entries and record items still lacking a match.
+
+[Source](S0_31_Nutrition_base_supp.py) (65 lines) · Top-level script
+
+- File names include `Nutrition_profile_updated.csv`, `nutrition_missing_report.csv`, `Nutrition_profile_updated2.csv`
+
+### `S0_32_Nutrition_base_rescale.py`
+
+Rescale the baseline nutrient profiles to the calibration totals.
+
+[Source](S0_32_Nutrition_base_rescale.py) (236 lines) · [Script entry](S0_32_Nutrition_base_rescale.py#L235) · [`run`](S0_32_Nutrition_base_rescale.py#L104)
+
+- File names include `Intake_constraint.xlsx`, `Nutrition_profile_updated2.csv`, `Nutrition_profile_rescaled2.xlsx`
+
+### `S0_33_build_fish_seafood_country_panel.py`
+
+Build a country panel of fish and seafood indicators for nutrition calibration.
+
+[Source](S0_33_build_fish_seafood_country_panel.py) (1,309 lines) · [`main`](S0_33_build_fish_seafood_country_panel.py#L1272) · [`build_panel`](S0_33_build_fish_seafood_country_panel.py#L990) · [`write_outputs`](S0_33_build_fish_seafood_country_panel.py#L1182)
+
+- Imports [`config_paths.py`](config_paths.py)
+- Imported by [`S0_41_Scenario_multiplier_bestHisValue_extract.py`](S0_41_Scenario_multiplier_bestHisValue_extract.py)
+- File names include `Aquaculture_Quantity.csv`, `Aquaculture_Value.csv`, `FAO_global_aquatic_production_quantity.csv`
+
+### `S0_34_build_country_minimum_nutrition_requirement.py`
+
+Estimate minimum nutrient requirements on the country list from the region dictionary.
+
+[Source](S0_34_build_country_minimum_nutrition_requirement.py) (505 lines) · [`main`](S0_34_build_country_minimum_nutrition_requirement.py#L489) · [`download`](S0_34_build_country_minimum_nutrition_requirement.py#L55) · [`download_first_working`](S0_34_build_country_minimum_nutrition_requirement.py#L64)
+
+- Imports [`config_paths.py`](config_paths.py)
+- File names include `MinimumDietaryEnergyRequirement_en.xls`, `RegionM49.json`, `Food_Security_Data_E_All_Data_(Normalized).zip`
+
+### `S0_35_Elasticity_signs_revise.py`
+
+Apply the cross-price sign matrix to the selected elasticity sheets.
+
+[Source](S0_35_Elasticity_signs_revise.py) (295 lines) · [`main`](S0_35_Elasticity_signs_revise.py#L238) · [`read_sign_matrix`](S0_35_Elasticity_signs_revise.py#L53) · [`build_sign_dict`](S0_35_Elasticity_signs_revise.py#L90)
+
+- File names include `Item_demand_supplu_cross_prodchain_signs.xlsx`, `Elasticity_v3_processed_filled_by_region_20261017.xlsx`, `Elasticity_v3_processed_filled_by_region.xlsx`
+
+### `S0_36_make_armington_from_gtap10.py`
+
+Map GTAP 10 substitution estimates to the Armington elasticity workbook.
+
+[Source](S0_36_make_armington_from_gtap10.py) (369 lines) · [`main`](S0_36_make_armington_from_gtap10.py#L265) · [`load_gtap_esub`](S0_36_make_armington_from_gtap10.py#L160) · [`item_to_gtap_code`](S0_36_make_armington_from_gtap10.py#L179)
+
+- File names include `dict_v3.xlsx`, `Armington_elasticity.xlsx`
+
+### `S0_37_FBS_Demand_base_refill.py`
+
+Construct shared demand and use accounts from FAO food balances and production records.
+
+[Source](S0_37_FBS_Demand_base_refill.py) (214 lines) · [`main`](S0_37_FBS_Demand_base_refill.py#L148)
+
+- Imports [`S2_0_load_data.py`](S2_0_load_data.py), [`commodity_reference.py`](commodity_reference.py), [`config_paths.py`](config_paths.py) and 1 more
+- File names include `FoodBalanceSheets_E_All_Data_NOFLAG.csv`, `Production_Crops_Livestock_E_All_Data_NOFLAG_yield_refilled_baseYearFilled.csv`, `FoodBalanceSheets_shared_accounts_20261020.csv`
+
+### `S0_38_Nutrition_profile_recalculated_fromD0.py`
+
+Recalculate the nutrient profile using the calibrated reference demand, D0.
+
+[Source](S0_38_Nutrition_profile_recalculated_fromD0.py) (291 lines) · [Script entry](S0_38_Nutrition_profile_recalculated_fromD0.py#L290) · [`run`](S0_38_Nutrition_profile_recalculated_fromD0.py#L101)
+
+- Imports [`S1_0_schema.py`](S1_0_schema.py), [`S2_0_load_data.py`](S2_0_load_data.py), [`item_dictionary.py`](item_dictionary.py)
+- Imported by [`S0_38_Nutrition_profile_recalculated_fromD0_food.py`](S0_38_Nutrition_profile_recalculated_fromD0_food.py)
+- File names include `Nutrition_profile_recalculated_fromD0.xlsx`
+
+### `S0_38_Nutrition_profile_recalculated_fromD0_food.py`
+
+Recalculate nutrient contributions using only the food-demand component of D0.
+
+[Source](S0_38_Nutrition_profile_recalculated_fromD0_food.py) (189 lines) · [Script entry](S0_38_Nutrition_profile_recalculated_fromD0_food.py#L188) · [`run`](S0_38_Nutrition_profile_recalculated_fromD0_food.py#L20)
+
+- Imports [`S0_38_Nutrition_profile_recalculated_fromD0.py`](S0_38_Nutrition_profile_recalculated_fromD0.py), [`S1_0_schema.py`](S1_0_schema.py), [`S2_0_load_data.py`](S2_0_load_data.py)
+- File names include `Nutrition_profile_recalculated_fromD0_food_demand.xlsx`
+
+### `S0_39_calibrate_gce_synthetic_fert_ef_2020.py`
+
+Calibrate the 2020 synthetic fertilizer emission factors used by the crop emissions module.
+
+[Source](S0_39_calibrate_gce_synthetic_fert_ef_2020.py) (328 lines) · [`main`](S0_39_calibrate_gce_synthetic_fert_ef_2020.py#L186)
+
+- Imports [`config_paths.py`](config_paths.py)
+- File names include `dict_v3.xlsx`, `GCE_parameters.xlsx`, `Fertilizer_efficiency.xlsx`
+
+### `S0_40_LUCE_parameter_gen.py`
+
+Map countries to climate, ecological and land attributes used in land carbon parameters.
+
+[Source](S0_40_LUCE_parameter_gen.py) (611 lines) · [`main`](S0_40_LUCE_parameter_gen.py#L411) · [`parse_idrisi_rdc`](S0_40_LUCE_parameter_gen.py#L55) · [`load_adm0_geoms`](S0_40_LUCE_parameter_gen.py#L69)
+
+- Imports [`run_settings.py`](run_settings.py)
+- File names include `AG.LND.CROP.ZS.json`, `AG.LND.ARBL.ZS.json`
+
+### `S0_41_Scenario_multiplier_bestHisValue_extract.py`
+
+Derive historical parameter ranges to constrain scenario multipliers.
+
+[Source](S0_41_Scenario_multiplier_bestHisValue_extract.py) (932 lines) · [`main`](S0_41_Scenario_multiplier_bestHisValue_extract.py#L594)
+
+- Imports [`S0_33_build_fish_seafood_country_panel.py`](S0_33_build_fish_seafood_country_panel.py), [`S0_42_Nutrition_scenario_gen.py`](S0_42_Nutrition_scenario_gen.py), [`S1_0_schema.py`](S1_0_schema.py) and 6 more
+- File names include `dict_v3.xlsx`, `Nutrition_profile_recalculated_fromD0_food_demand.xlsx`, `GCE_parameters.xlsx`
+
+### `S0_42_Nutrition_scenario_gen.py`
+
+Generate nutrition scenarios and refresh the low-land and historical-reference variants.
+
+[Source](S0_42_Nutrition_scenario_gen.py) (1,066 lines) · [`main`](S0_42_Nutrition_scenario_gen.py#L973) · [`refresh_low_land_cap_from_reference`](S0_42_Nutrition_scenario_gen.py#L855) · [`refresh_eat_hisbase_from_reference`](S0_42_Nutrition_scenario_gen.py#L938)
+
+- Imports [`S2_0_load_data.py`](S2_0_load_data.py), [`config_paths.py`](config_paths.py), [`item_dictionary.py`](item_dictionary.py) and 1 more
+- Imported by [`S0_41_Scenario_multiplier_bestHisValue_extract.py`](S0_41_Scenario_multiplier_bestHisValue_extract.py), [`S4_0_main.py`](S4_0_main.py)
+- File names include `Nutrition_profile_recalculated_fromD0_food_demand.xlsx`, `EAT_Lancet_energy_share.xlsx`
+
+### `S0_43_EAT_LANCET_nutrition_profile_gen.py`
+
+Align the 2,500 kcal per day EAT-Lancet diet with the commodity dictionary.
+
+[Source](S0_43_EAT_LANCET_nutrition_profile_gen.py) (262 lines) · [`main`](S0_43_EAT_LANCET_nutrition_profile_gen.py#L30)
+
+- Imports [`config_paths.py`](config_paths.py)
+- File names include `EAT_Lancet_energy_share_vector_via_EmisItem.xlsx`, `EAT_Lancet_energy_share_vector_via_EmisItem.csv`, `EAT_Lancet_energy_share_vector_via_EmisItem.json`
+
+### `S0_44_AR6_harmonize_baseyear.py`
+
+Harmonize scenario time series to the common base-year observations.
+
+[Source](S0_44_AR6_harmonize_baseyear.py) (461 lines) · [`main`](S0_44_AR6_harmonize_baseyear.py#L397) · [`harmonize_sheet`](S0_44_AR6_harmonize_baseyear.py#L236)
+
+- Imports [`config_paths.py`](config_paths.py)
+- File names include `SCI_Database.xlsx`
+
+### `S0_45_slice_LUH2_subset.py`
+
+Extract the 2010–2020 LUH2 subset for use by the land modules.
+
+[Source](S0_45_slice_LUH2_subset.py) (82 lines) · [`main`](S0_45_slice_LUH2_subset.py#L55)
+
+- Imports [`config_paths.py`](config_paths.py)
+
+### `S0_46_AR6_SCI_scenario_combine.py`
+
+Assemble harmonized AR6 trajectories missing from the SCI scenario collection.
+
+[Source](S0_46_AR6_SCI_scenario_combine.py) (117 lines) · [`main`](S0_46_AR6_SCI_scenario_combine.py#L79)
+
+- Imports [`config_paths.py`](config_paths.py)
+- File names include `AR6_scenario_prepared_harmonization.xlsx`, `SCI_Database_harmonization.xlsx`, `SCI_added_harmonization_from_AR6.xlsx`
+
+### `S0_47_SCI_harmonization_pooled_fallback_fix.py`
+
+Correct pooled fallback targets in an existing harmonized SCI workbook.
+
+[Source](S0_47_SCI_harmonization_pooled_fallback_fix.py) (262 lines) · [`main`](S0_47_SCI_harmonization_pooled_fallback_fix.py#L223)
+
+- Imports [`config_paths.py`](config_paths.py)
+- File names include `SCI_Database_harmonization.xlsx`, `SCI_Database_harmonization_pooled_fallback_fix.xlsx`
+
+### `S0_48_history_emission_summary.py`
+
+Aggregate historical emissions for comparison with the modeled series.
+
+[Source](S0_48_history_emission_summary.py) (2,263 lines) · [`main`](S0_48_history_emission_summary.py#L2257) · [`build_history_emission_summary`](S0_48_history_emission_summary.py#L2112)
+
+- Imports [`S1_0_schema.py`](S1_0_schema.py), [`S2_0_load_data.py`](S2_0_load_data.py), [`S3_2_feed_demand.py`](S3_2_feed_demand.py) and 4 more
+- File names include `Emission_history_1961-2020_summary.xlsx`, `dict_v3.xlsx`, `emissions_summary_By_Country_Process_Item.csv`
+
+### `S0_49_emission_result_summary.py`
+
+Summarize emissions from completed model runs.
+
+[Source](S0_49_emission_result_summary.py) (432 lines) · [`main`](S0_49_emission_result_summary.py#L415) · [`build_emission_result_summary`](S0_49_emission_result_summary.py#L386)
+
+- Imports [`S2_0_load_data.py`](S2_0_load_data.py), [`SP_M1a_Figure_pie_structure_pre.py`](SP_M1a_Figure_pie_structure_pre.py), [`config_paths.py`](config_paths.py) and 1 more
+- File names include `Y2080_Emission_result_summary.xlsx`, `emissions_summary_By_Country_Process_Item.csv`, `emissions_summary_By_Country_Process_Item.xlsx`
+
+## Preparing energy and land inputs
+
+Identify the upstream transformations for energy scenarios, land eligibility, intake and residue accounts.
+
+### `S0_50_prepare_bioenergy_history.py`
+
+Build historical bioenergy series and country profiles by energy carrier.
+
+[Source](S0_50_prepare_bioenergy_history.py) (187 lines) · [`main`](S0_50_prepare_bioenergy_history.py#L152) · [`prepare_history`](S0_50_prepare_bioenergy_history.py#L44) · [`build_country_profiles`](S0_50_prepare_bioenergy_history.py#L122)
+
+- Imports [`S2_0_load_data.py`](S2_0_load_data.py), [`S3_3_bioenergy.py`](S3_3_bioenergy.py), [`config_paths.py`](config_paths.py) and 1 more
+- File names include `bioenergy_history_country_carrier.csv`, `bioenergy_country_profiles.csv`, `bioenergy_history_coverage.csv`
+
+### `S0_51_prepare_bioenergy_feedstock_bridge.py`
+
+Translate carrier quantities into demand for physical feedstocks.
+
+[Source](S0_51_prepare_bioenergy_feedstock_bridge.py) (365 lines) · [`main`](S0_51_prepare_bioenergy_feedstock_bridge.py#L307) · [`prepare_historical_feedstocks`](S0_51_prepare_bioenergy_feedstock_bridge.py#L178)
+
+- Imports [`S0_53_prepare_bioenergy_scenarios.py`](S0_53_prepare_bioenergy_scenarios.py), [`S2_0_load_data.py`](S2_0_load_data.py), [`S3_3_bioenergy.py`](S3_3_bioenergy.py) and 2 more
+- File names include `bioenergy_historical_feedstock.csv`, `bioenergy_feedstock_bridge_coverage.csv`, `bioenergy_history_country_carrier.csv`
+
+### `S0_52_prepare_bioenergy_resource_constraints.py`
+
+Derive resource bounds for the bioenergy pathways from the source data.
+
+[Source](S0_52_prepare_bioenergy_resource_constraints.py) (1,170 lines) · [`main`](S0_52_prepare_bioenergy_resource_constraints.py#L1008) · [`build_residue_quality_lookup`](S0_52_prepare_bioenergy_resource_constraints.py#L327) · [`build_crop_residue_constraints`](S0_52_prepare_bioenergy_resource_constraints.py#L379)
+
+- Imports [`S2_0_load_data.py`](S2_0_load_data.py), [`config_paths.py`](config_paths.py)
+- Imported by [`S0_53_prepare_sci_bioenergy.py`](S0_53_prepare_sci_bioenergy.py), [`S0_54_prepare_bioenergy_eligible_land_mask.py`](S0_54_prepare_bioenergy_eligible_land_mask.py)
+- File names include `Bioenergy_crop_yields.zip`, `Crop residues.csv`, `Residue quality_12_05_24.csv`
+
+### `S0_53_prepare_bioenergy_scenarios.py`
+
+Generate the low, medium and high bioenergy scenario tables.
+
+[Source](S0_53_prepare_bioenergy_scenarios.py) (1,607 lines) · [`main`](S0_53_prepare_bioenergy_scenarios.py#L1580) · [`FeedstockSpec`](S0_53_prepare_bioenergy_scenarios.py#L364) · [`normalize_m49`](S0_53_prepare_bioenergy_scenarios.py#L549)
+
+- Imports [`S0_53_prepare_sci_bioenergy.py`](S0_53_prepare_sci_bioenergy.py), [`config_paths.py`](config_paths.py)
+- Imported by [`S0_51_prepare_bioenergy_feedstock_bridge.py`](S0_51_prepare_bioenergy_feedstock_bridge.py), [`S0_53_prepare_sci_bioenergy.py`](S0_53_prepare_sci_bioenergy.py), [`S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves.py`](S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves.py) and 1 more
+- File names include `bioenergy_country_profiles.csv`, `bioenergy_resource_constraints.csv`, `bioenergy_energy_crop_country_yields.csv`
+
+### `S0_53_prepare_sci_bioenergy.py`
+
+Build compact country and pathway inputs for the SCI bioenergy implementation.
+
+[Source](S0_53_prepare_sci_bioenergy.py) (370 lines) · [`main`](S0_53_prepare_sci_bioenergy.py#L348) · [`digest`](S0_53_prepare_sci_bioenergy.py#L41) · [`read_sci`](S0_53_prepare_sci_bioenergy.py#L46)
+
+- Imports [`S0_52_prepare_bioenergy_resource_constraints.py`](S0_52_prepare_bioenergy_resource_constraints.py), [`S0_53_prepare_bioenergy_scenarios.py`](S0_53_prepare_bioenergy_scenarios.py), [`S0_57_prepare_sci_residue_supply.py`](S0_57_prepare_sci_residue_supply.py) and 1 more
+- Imported by [`S0_53_prepare_bioenergy_scenarios.py`](S0_53_prepare_bioenergy_scenarios.py)
+- File names include `SC0_4_Demand_Supply_Trade_2010_2020.xlsx`, `Bioenergy_crop_yields.nc`, `mask_LUH2_025d.nc`
+
+### `S0_54_prepare_bioenergy_eligible_land_mask.py`
+
+Map land eligible for dedicated energy crops using the source rasters.
+
+[Source](S0_54_prepare_bioenergy_eligible_land_mask.py) (509 lines) · [`main`](S0_54_prepare_bioenergy_eligible_land_mask.py#L500) · [`build_mask`](S0_54_prepare_bioenergy_eligible_land_mask.py#L357) · [`parse_args`](S0_54_prepare_bioenergy_eligible_land_mask.py#L475)
+
+- Imports [`S0_52_prepare_bioenergy_resource_constraints.py`](S0_52_prepare_bioenergy_resource_constraints.py), [`S2_0_load_data.py`](S2_0_load_data.py), [`config_paths.py`](config_paths.py)
+- File names include `bioenergy_energy_crop_eligible_land_mask.csv`, `bioenergy_energy_crop_eligible_land_mask.tif`, `bioenergy_energy_crop_eligible_land_mask_diagnostics.csv`
+
+### `S0_55_prepare_bioenergy_noncrop_availability.py`
+
+Derive non-crop bioenergy supply by country from the OMD source tables.
+
+[Source](S0_55_prepare_bioenergy_noncrop_availability.py) (540 lines) · [`main`](S0_55_prepare_bioenergy_noncrop_availability.py#L526) · [`build_availability`](S0_55_prepare_bioenergy_noncrop_availability.py#L413) · [`parse_args`](S0_55_prepare_bioenergy_noncrop_availability.py#L514)
+
+- Imports [`config_paths.py`](config_paths.py)
+- File names include `Wood residues.csv`, `Manure.csv`, `Agroprocessing residues.csv`
+
+### `S0_56_prepare_pasture_feed_inputs.py`
+
+Prepare a standalone pasture and feed input bundle without invoking the market solver.
+
+[Source](S0_56_prepare_pasture_feed_inputs.py) (26 lines) · [`main`](S0_56_prepare_pasture_feed_inputs.py#L11)
+
+- Imports [`config_paths.py`](config_paths.py)
+
+### `S0_57_prepare_sci_residue_supply.py`
+
+Extract separate residue feedstock offers from the LUT supply data.
+
+[Source](S0_57_prepare_sci_residue_supply.py) (121 lines) · [Script entry](S0_57_prepare_sci_residue_supply.py#L116) · [`extract`](S0_57_prepare_sci_residue_supply.py#L46)
+
+- Imports [`config_paths.py`](config_paths.py)
+- Imported by [`S0_53_prepare_sci_bioenergy.py`](S0_53_prepare_sci_bioenergy.py)
+- File names include `GlobalForestResidueBioenergyPotential_TowardsSustainabilityScenario.xlsx`, `GlobalBiogasPotential_TowardsSustainabilityScenario.xlsx`, `GlobalCropResidueBioenergyPotential_TowardsSustainabilityScenario.xlsx`
+
+### `S0_57_prepare_verified_pasture_luc.py`
+
+Assemble a traceable pasture land-use change input set from downloaded source files.
+
+[Source](S0_57_prepare_verified_pasture_luc.py) (270 lines) · [Script entry](S0_57_prepare_verified_pasture_luc.py#L255) · [`save_new`](S0_57_prepare_verified_pasture_luc.py#L20) · [`prepare`](S0_57_prepare_verified_pasture_luc.py#L24) · [`readiness`](S0_57_prepare_verified_pasture_luc.py#L137)
+
+- Imports [`S2_0_load_data.py`](S2_0_load_data.py), [`feed_land_preparation.py`](feed_land_preparation.py), [`pasture_feed_contract.py`](pasture_feed_contract.py) and 2 more
+- Imported by [`S0_59_prepare_feed_reference_tables.py`](S0_59_prepare_feed_reference_tables.py)
+- File names include `manifest.json`, `intake.csv`, `country_crosswalk.csv`
+
+### `S0_58_organize_feed_pasture_raw.py`
+
+Organize the feed and pasture raw-data delivery and preserve the original source files.
+
+[Source](S0_58_organize_feed_pasture_raw.py) (141 lines) · [`main`](S0_58_organize_feed_pasture_raw.py#L46) · [`sha`](S0_58_organize_feed_pasture_raw.py#L40)
+
+- File names include `heinke.json`, `impact.json`, `nanp.json`
+
+### `S0_59_prepare_feed_reference_tables.py`
+
+Resolve source identities while building the feed reference tables.
+
+[Source](S0_59_prepare_feed_reference_tables.py) (355 lines) · [`main`](S0_59_prepare_feed_reference_tables.py#L341) · [`sha`](S0_59_prepare_feed_reference_tables.py#L14) · [`m49`](S0_59_prepare_feed_reference_tables.py#L20)
+
+- Imports [`S0_57_prepare_verified_pasture_luc.py`](S0_57_prepare_verified_pasture_luc.py), [`item_dictionary.py`](item_dictionary.py), [`prepare_residue.py`](pasture_feed_preprocessing/prepare_residue.py)
+- File names include `country_crosswalk.csv`, `effective_commodity_dictionary.csv`, `livestock_inventory_2015_2020.csv`
+
+### `S0_60_prepare_feed_land_rasters.py`
+
+Stream feed and land rasters into country-level diagnostics.
+
+[Source](S0_60_prepare_feed_land_rasters.py) (306 lines) · [`main`](S0_60_prepare_feed_land_rasters.py#L293) · [`sha`](S0_60_prepare_feed_land_rasters.py#L19) · [`nearest`](S0_60_prepare_feed_land_rasters.py#L25)
+
+- File names include `country_masks_and_dictionary.json`, `mask_pastureYield_0083d.nc`, `country_mask_crosswalk.csv`
+
+### `S0_61_prepare_dmi_2020.py`
+
+Construct the 2020 dry matter intake accounts and record the evidence for each allocation.
+
+[Source](S0_61_prepare_dmi_2020.py) (686 lines) · [`main`](S0_61_prepare_dmi_2020.py#L451) · [`sha`](S0_61_prepare_dmi_2020.py#L27) · [`norm`](S0_61_prepare_dmi_2020.py#L33)
+
+- Imports [`S1_0_schema.py`](S1_0_schema.py), [`S2_0_load_data.py`](S2_0_load_data.py), [`dmi_herd_completion.py`](dmi_herd_completion.py) and 6 more
+- File names include `species_reference_parameters.json`, `intake_template_before.csv`, `intakes.csv`
+
+### `S0_62_finalize_feed_sources.py`
+
+Reconstruct feed source quantities from the frozen dry matter intake accounts.
+
+[Source](S0_62_finalize_feed_sources.py) (4 lines) · [Script entry](S0_62_finalize_feed_sources.py#L3)
+
+- Imports [`feed_land_preparation.py`](feed_land_preparation.py)
+
+### `S0_63_prepare_nonmarket_feed_supply.py`
+
+Derive bounds for nonmarket residues and coefficients for processing by-products.
+
+[Source](S0_63_prepare_nonmarket_feed_supply.py) (4 lines) · [Script entry](S0_63_prepare_nonmarket_feed_supply.py#L3)
+
+- Imports [`feed_land_preparation.py`](feed_land_preparation.py)
+
+### `S0_64_prepare_effective_forage_yields.py`
+
+Reconcile forage dry matter yields with the pasture area covered by the source data.
+
+[Source](S0_64_prepare_effective_forage_yields.py) (4 lines) · [Script entry](S0_64_prepare_effective_forage_yields.py#L3)
+
+- Imports [`feed_land_preparation.py`](feed_land_preparation.py)
+
+### `S0_65_prepare_afforestation_areas.py`
+
+Check land eligibility and overlap between mapped units used by afforestation scenarios.
+
+[Source](S0_65_prepare_afforestation_areas.py) (4 lines) · [Script entry](S0_65_prepare_afforestation_areas.py#L3)
+
+- Imports [`feed_land_preparation.py`](feed_land_preparation.py)
+
+### `S0_65_prepare_other_natural_afforestation.py`
+
+Derive national limits on converting open, ungrazed natural land to forest.
+
+[Source](S0_65_prepare_other_natural_afforestation.py) (122 lines) · [Script entry](S0_65_prepare_other_natural_afforestation.py#L114) · [`country_grid`](S0_65_prepare_other_natural_afforestation.py#L14) · [`prepare`](S0_65_prepare_other_natural_afforestation.py#L36)
+
+- Imported by [`S0_66_prepare_forest_target_land.py`](S0_66_prepare_forest_target_land.py), [`S0_67_prepare_energy_plantations.py`](S0_67_prepare_energy_plantations.py)
+- File names include `country_mask_crosswalk.csv`, `afforestation.csv`, `afforestation_other.csv`
+
+### `S0_66_prepare_forest_target_land.py`
+
+Screen the additional land available for a specified net gain in forest area.
+
+[Source](S0_66_prepare_forest_target_land.py) (124 lines) · [Script entry](S0_66_prepare_forest_target_land.py#L114) · [`prepare`](S0_66_prepare_forest_target_land.py#L15)
+
+- Imports [`S0_65_prepare_other_natural_afforestation.py`](S0_65_prepare_other_natural_afforestation.py), [`forest_target_spatial.py`](forest_target_spatial.py)
+- File names include `pastures_coi_Geospatial.tif`, `pastures_coi_pvC_stack.tif`, `2020area_km2_GL-notrees.tif`
+
+### `S0_66_validate_feed_land_bundle.py`
+
+Run the preparation stages and diagnose a candidate feed and land bundle before release.
+
+[Source](S0_66_validate_feed_land_bundle.py) (4 lines) · [Script entry](S0_66_validate_feed_land_bundle.py#L3)
+
+- Imports [`feed_land_preparation.py`](feed_land_preparation.py)
+
+### `S0_67_extract_feed_forage_pdf_tables.py`
+
+Extract selected IFEEDER and USDA tables, checking the page and source units.
+
+[Source](S0_67_extract_feed_forage_pdf_tables.py) (4 lines) · [Script entry](S0_67_extract_feed_forage_pdf_tables.py#L3)
+
+- Imports [`feed_land_pdf_sources.py`](feed_land_pdf_sources.py)
+
+### `S0_67_prepare_energy_plantations.py`
+
+Intersect mapped eucalyptus productivity with areas available to energy plantations.
+
+[Source](S0_67_prepare_energy_plantations.py) (102 lines) · [Script entry](S0_67_prepare_energy_plantations.py#L94) · [`prepare`](S0_67_prepare_energy_plantations.py#L16)
+
+- Imports [`S0_65_prepare_other_natural_afforestation.py`](S0_65_prepare_other_natural_afforestation.py), [`config_paths.py`](config_paths.py)
+- File names include `Bioenergy_crop_yields.nc`, `pastures_coi_Geospatial.tif`, `pastures_coi_pvC_stack.tif`
+
+### `S0_68_resolve_feed_land_inputs.py`
+
+Freeze a consistent set of intake, ingredient and spatial inputs for review.
+
+[Source](S0_68_resolve_feed_land_inputs.py) (73 lines) · [Script entry](S0_68_resolve_feed_land_inputs.py#L70) · [`prepare`](S0_68_resolve_feed_land_inputs.py#L12)
+
+- Imports [`dmi_reference.py`](dmi_reference.py), [`feed_land_preparation.py`](feed_land_preparation.py)
+- File names include `land.csv`, `feed_origin_land.csv`, `manifest.json`
+
+### `S0_69_prepare_feed_resource_ledger.py`
+
+Build a resource ledger that distinguishes documented supply from quantities fixed at historical levels.
+
+[Source](S0_69_prepare_feed_resource_ledger.py) (14 lines) · [Script entry](S0_69_prepare_feed_resource_ledger.py#L6)
+
+- Imports [`feed_resource_ledger.py`](feed_resource_ledger.py)
+
+### `S0_70_calibrate_feed_land_reference.py`
+
+Calibrate feed and land accounts in isolation and record the checks on the resulting reference.
+
+[Source](S0_70_calibrate_feed_land_reference.py) (224 lines) · [Script entry](S0_70_calibrate_feed_land_reference.py#L221) · [`prepare`](S0_70_calibrate_feed_land_reference.py#L15)
+
+- Imports [`dmi_reference.py`](dmi_reference.py), [`feed_origin_land.py`](feed_origin_land.py), [`feed_reference_calibration.py`](feed_reference_calibration.py) and 1 more
+- File names include `land.csv`, `feed_sources.csv`, `feed_origin_land.csv`
+
+## Specialist input preparation
+
+These subdirectories contain source-specific preparation helpers. Export candidate data to a separate staging area.
+
+### `dmi_preparation_20261021/dmi_completion.py`
+
+Recover source observations and bound the species estimates used to fill remaining intake gaps.
+
+[Source](dmi_preparation_20261021/dmi_completion.py) (102 lines) · [`recover_product_mass`](dmi_preparation_20261021/dmi_completion.py#L12) · [`extend_species_parameters`](dmi_preparation_20261021/dmi_completion.py#L75)
+
+- Imports [`dmi_inventory.py`](dmi_preparation_20261021/dmi_inventory.py)
+- Imported by [`S0_61_prepare_dmi_2020.py`](S0_61_prepare_dmi_2020.py)
+- File names include `e1260.pdf`, `feed_animal_management_for_poultry.pdf`, `poultry_ind_manual.pdf`
+
+### `dmi_preparation_20261021/dmi_fcr.py`
+
+Prepare documented feed conversion ratios for the 2020 intake calculation.
+
+[Source](dmi_preparation_20261021/dmi_fcr.py) (231 lines) · [`normalize_m49`](dmi_preparation_20261021/dmi_fcr.py#L71) · [`FCRLookup`](dmi_preparation_20261021/dmi_fcr.py#L85)
+
+- File names include `Data.zip`, `Livestock_FCR_2.csv`, `countries.csv`
+
+### `dmi_preparation_20261021/dmi_inventory.py`
+
+Reconcile physical animal inventories for the preparation of intake accounts.
+
+[Source](dmi_preparation_20261021/dmi_inventory.py) (457 lines) · [Script entry](dmi_preparation_20261021/dmi_inventory.py#L456) · [`build_inventory`](dmi_preparation_20261021/dmi_inventory.py#L369) · [`self_test`](dmi_preparation_20261021/dmi_inventory.py#L403)
+
+- Imports [`dmi_scope.py`](dmi_preparation_20261021/dmi_scope.py)
+- Imported by [`dmi_herd_completion.py`](dmi_herd_completion.py), [`dmi_completion.py`](dmi_preparation_20261021/dmi_completion.py), [`dmi_scope.py`](dmi_preparation_20261021/dmi_scope.py) and 1 more
+- File names include `Environment_LivestockManure_E_All_Data_NOFLAG.csv`, `Production_Crops_Livestock_E_All_Data_NOFLAG_2.csv`, `Environment_LivestockManure_with_ratio.csv`
+
+### `dmi_preparation_20261021/dmi_production.py`
+
+Resolve hen-egg unit discrepancies in the intake preparation ledger.
+
+[Source](dmi_preparation_20261021/dmi_production.py) (300 lines) · [`reconcile_scl_gaps`](dmi_preparation_20261021/dmi_production.py#L245) · [`reconcile_production`](dmi_preparation_20261021/dmi_production.py#L293)
+
+- File names include `Production_Crops_Livestock_E_All_Data_NOFLAG_2.csv`, `faostat_scl_utilization_2015_2020.csv`
+
+### `dmi_preparation_20261021/dmi_scope.py`
+
+Reconcile the livestock mass and inventory records across source vintages.
+
+[Source](dmi_preparation_20261021/dmi_scope.py) (253 lines) · [`read_source`](dmi_preparation_20261021/dmi_scope.py#L15) · [`reconcile_mass`](dmi_preparation_20261021/dmi_scope.py#L28) · [`overlay_inventory`](dmi_preparation_20261021/dmi_scope.py#L98)
+
+- Imports [`dmi_inventory.py`](dmi_preparation_20261021/dmi_inventory.py)
+- Imported by [`S0_61_prepare_dmi_2020.py`](S0_61_prepare_dmi_2020.py), [`dmi_inventory.py`](dmi_preparation_20261021/dmi_inventory.py)
+
+### `pasture_feed_preprocessing/capture_project_reference.py`
+
+Capture the country, mask and feed references and their source hashes.
+
+[Source](pasture_feed_preprocessing/capture_project_reference.py) (21 lines) · [`main`](pasture_feed_preprocessing/capture_project_reference.py#L6)
+
+- File names include `mask_pastureYield_0083d.nc`, `mask_LUH2_025d.nc`, `dict_v3.xlsx`
+
+### `pasture_feed_preprocessing/download_sources.py`
+
+Download the sources listed in a pinned manifest and preserve verified local files.
+
+[Source](pasture_feed_preprocessing/download_sources.py) (58 lines) · [`main`](pasture_feed_preprocessing/download_sources.py#L46) · [`digest`](pasture_feed_preprocessing/download_sources.py#L10) · [`download`](pasture_feed_preprocessing/download_sources.py#L16)
+
+- File names include `download_requests.json`, `download_receipt.json`
+
+### `pasture_feed_preprocessing/export_model_inputs.mjs`
+
+Use Node.js and the workbook specification to produce model spreadsheets and previews.
+
+[Source](pasture_feed_preprocessing/export_model_inputs.mjs) (47 lines)
+
+### `pasture_feed_preprocessing/extract_archives.py`
+
+Extract selected archive members while retaining the published data bytes.
+
+[Source](pasture_feed_preprocessing/extract_archives.py) (58 lines) · [`main`](pasture_feed_preprocessing/extract_archives.py#L15) · [`safe_join`](pasture_feed_preprocessing/extract_archives.py#L10)
+
+- File names include `input_data.zip`, `crop_residue_usage_mean.nc`, `KIT_archive_members.json`
+
+### `pasture_feed_preprocessing/prepare_gpw.py`
+
+Prepare the 2020 dominant grazing class raster using streamed GPW input.
+
+[Source](pasture_feed_preprocessing/prepare_gpw.py) (41 lines) · [`main`](pasture_feed_preprocessing/prepare_gpw.py#L19) · [`cell_area_ha`](pasture_feed_preprocessing/prepare_gpw.py#L15)
+
+- Imports [`prepare_pasture_feed.py`](pasture_feed_preprocessing/prepare_pasture_feed.py)
+- File names include `mask_pastureYield_0083d.nc`, `GPW_2020_country_land_cover.csv`, `country_masks_and_dictionary.json`
+
+### `pasture_feed_preprocessing/prepare_pasture_feed.py`
+
+Build a candidate pasture and feed package separately from the active inputs.
+
+[Source](pasture_feed_preprocessing/prepare_pasture_feed.py) (230 lines) · [`main`](pasture_feed_preprocessing/prepare_pasture_feed.py#L209) · [`m49`](pasture_feed_preprocessing/prepare_pasture_feed.py#L13) · [`sha`](pasture_feed_preprocessing/prepare_pasture_feed.py#L19)
+
+- Imported by [`prepare_gpw.py`](pasture_feed_preprocessing/prepare_gpw.py), [`prepare_verified_intake.py`](pasture_feed_preprocessing/prepare_verified_intake.py)
+- File names include `mask_pastureYield_0083d.nc`, `pasture_AGB_country.csv`, `pasture_model_coverage.csv`
+
+### `pasture_feed_preprocessing/prepare_piipponen.py`
+
+Normalize national Piipponen tables while preserving their original reference period.
+
+[Source](pasture_feed_preprocessing/prepare_piipponen.py) (43 lines) · [`main`](pasture_feed_preprocessing/prepare_piipponen.py#L9) · [`normalized`](pasture_feed_preprocessing/prepare_piipponen.py#L7)
+
+- File names include `Piipponen_country_reference.csv`, `Piipponen_unmatched_geographies.csv`, `Piipponen_carrying_capacity_2001_2015.csv`
+
+### `pasture_feed_preprocessing/prepare_residue.py`
+
+Aggregate the 2020 Smerald residue fields using the source country mapping.
+
+[Source](pasture_feed_preprocessing/prepare_residue.py) (71 lines) · [`main`](pasture_feed_preprocessing/prepare_residue.py#L61) · [`checksum`](pasture_feed_preprocessing/prepare_residue.py#L13) · [`read_year`](pasture_feed_preprocessing/prepare_residue.py#L15)
+
+- Imported by [`S0_59_prepare_feed_reference_tables.py`](S0_59_prepare_feed_reference_tables.py)
+- File names include `crop_residue_usage_mean.nc`, `residue_2020_slice.json`, `country_crosswalk.csv`
+
+### `pasture_feed_preprocessing/prepare_verified_intake.py`
+
+Convert intake observations expressed per day, per year or in energy units on the specified inventory basis.
+
+[Source](pasture_feed_preprocessing/prepare_verified_intake.py) (50 lines) · [`main`](pasture_feed_preprocessing/prepare_verified_intake.py#L46) · [`convert`](pasture_feed_preprocessing/prepare_verified_intake.py#L9)
+
+- Imports [`prepare_pasture_feed.py`](pasture_feed_preprocessing/prepare_pasture_feed.py)
+- Imported by [`S0_57_prepare_verified_pasture_luc.py`](S0_57_prepare_verified_pasture_luc.py)
+
+[Back to sections](#sections) · [Model guide](MODEL_GUIDE_en.md)
+
+## Additional analysis and test scripts
+
+These files remain available for earlier analyses. Check their input paths and expected result formats before running them against v1.2. Some refer to older directory layouts.
+
+### `S4_3_results_summary_only.py`
+
+Regenerate summaries from saved scenario outputs.
+
+[Source](S4_3_results_summary_only.py) (176 lines) · [`main`](S4_3_results_summary_only.py#L77) · [`_discover_detail_long_files`](S4_3_results_summary_only.py#L29) · [`_discover_emis_files`](S4_3_results_summary_only.py#L50)
+
+### `S5_0_1_diagnose_small_variable_importance.py`
+
+Check whether small strategy variables vary in the S5.0 design and contribute to the response.
+
+[Source](S5_0_1_diagnose_small_variable_importance.py) (500 lines) · [`main`](S5_0_1_diagnose_small_variable_importance.py#L451) · [`_build_arg_parser`](S5_0_1_diagnose_small_variable_importance.py#L71) · [`_summary_dir`](S5_0_1_diagnose_small_variable_importance.py#L82)
+
+### `S5_1_2_rebuild_fig_effect_sensivity_data.py`
+
+Rebuild S5.1 figure data and histograms from saved global emissions.
+
+[Source](S5_1_2_rebuild_fig_effect_sensivity_data.py) (483 lines) · [`main`](S5_1_2_rebuild_fig_effect_sensivity_data.py#L274) · [`_ensure_dir`](S5_1_2_rebuild_fig_effect_sensivity_data.py#L43) · [`_input_root`](S5_1_2_rebuild_fig_effect_sensivity_data.py#L47)
+
+### `S5_4_3_extreme_robustness_test.py`
+
+Run five endpoint scenarios as a diagnostic for the S5.4 sampling pipeline.
+
+[Source](S5_4_3_extreme_robustness_test.py) (343 lines) · [`main`](S5_4_3_extreme_robustness_test.py#L317) · [`build_extreme_unit_matrix`](S5_4_3_extreme_robustness_test.py#L117) · [`parse_args`](S5_4_3_extreme_robustness_test.py#L299)
+
+### `S5_5_0_Region-Item-Process_Importance_extract_previous.py`
+
+Estimate the contribution of regions, items and processes from previous runs.
+
+[Source](S5_5_0_Region-Item-Process_Importance_extract_previous.py) (1,378 lines) · [`main`](S5_5_0_Region-Item-Process_Importance_extract_previous.py#L1371) · [`build_region_item_process_importance`](S5_5_0_Region-Item-Process_Importance_extract_previous.py#L1263) · [`_input_root`](S5_5_0_Region-Item-Process_Importance_extract_previous.py#L107)
+
+### `SA0_1_Population_analysis.py`
+
+Build population growth tables for country comparisons.
+
+[Source](SA0_1_Population_analysis.py) (143 lines) · [`main`](SA0_1_Population_analysis.py#L123) · [`build_population_growth_table`](SA0_1_Population_analysis.py#L38) · [`parse_args`](SA0_1_Population_analysis.py#L91)
+
+### `SA1_1_GHG_emis_map.py`
+
+Draw geographic maps of emissions from existing data.
+
+[Source](SA1_1_GHG_emis_map.py) (194 lines) · [`get_optimized_norm_cmap`](SA1_1_GHG_emis_map.py#L97) · [`plot_map`](SA1_1_GHG_emis_map.py#L146)
+
+### `SC0_1_Nutrition_check.py`
+
+Check dietary totals and per-capita nutrient availability.
+
+[Source](SC0_1_Nutrition_check.py) (210 lines) · [`main`](SC0_1_Nutrition_check.py#L154) · [`parse_args`](SC0_1_Nutrition_check.py#L128) · [`_safe_float`](SC0_1_Nutrition_check.py#L24)
+
+### `SC0_2_Nutrition_production_check.py`
+
+Compare production quantities with nutrient supply.
+
+[Source](SC0_2_Nutrition_production_check.py) (122 lines) · [`main`](SC0_2_Nutrition_production_check.py#L74) · [`_format_m49`](SC0_2_Nutrition_production_check.py#L10) · [`_load_mapping`](SC0_2_Nutrition_production_check.py#L22)
+
+### `SC0_3_Item_Demand_Category.py`
+
+Calculate demand amounts and shares by category from food balance sheets.
+
+[Source](SC0_3_Item_Demand_Category.py) (254 lines) · [`main`](SC0_3_Item_Demand_Category.py#L118) · [`_norm_m49`](SC0_3_Item_Demand_Category.py#L27) · [`_find_col`](SC0_3_Item_Demand_Category.py#L48)
+
+### `SC0_4_Item_Demand_Supply_Trade.py`
+
+Compare item-level demand, supply and trade accounts.
+
+[Source](SC0_4_Item_Demand_Supply_Trade.py) (253 lines) · [`main`](SC0_4_Item_Demand_Supply_Trade.py#L179) · [`_norm_m49`](SC0_4_Item_Demand_Supply_Trade.py#L30) · [`_find_col`](SC0_4_Item_Demand_Supply_Trade.py#L51)
+
+### `SC1_1_regression_output_compare.py`
+
+Compare files and tables in two scenario output directories.
+
+[Source](SC1_1_regression_output_compare.py) (348 lines) · [`main`](SC1_1_regression_output_compare.py#L261) · [`TableCompareResult`](SC1_1_regression_output_compare.py#L31) · [`_parse_args`](SC1_1_regression_output_compare.py#L48)
 
 ### `ST_bioenergy_full_run_smoke.py`
 
-Layered bioenergy validation runner for unit, module integration, micro-solvers, and full regression; retained because S5.9 imports it.
+Exercise the bioenergy integration with layered checks and a smoke run.
 
-[Source](../../ST_bioenergy_full_run_smoke.py) · 692 lines.
-
-Entry points / interfaces: [`run_smoke`](../../ST_bioenergy_full_run_smoke.py#L627), [`parse_args`](../../ST_bioenergy_full_run_smoke.py#L659), [`main`](../../ST_bioenergy_full_run_smoke.py#L685).
-
-Direct local imports: [S1_0_schema.py](../../S1_0_schema.py), [S2_0_load_data.py](../../S2_0_load_data.py), [S3_3_bioenergy.py](../../S3_3_bioenergy.py), [S4_0_main.py](../../S4_0_main.py), [ST_bioenergy_mvp_test.py](../../ST_bioenergy_mvp_test.py), [config_paths.py](../../config_paths.py), [market_balance_diagnostics.py](../../market_balance_diagnostics.py), [model_run_status.py](../../model_run_status.py).
-
-Imported by: [S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves.py](../../S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves.py).
+[Source](ST_bioenergy_full_run_smoke.py) (692 lines) · [`main`](ST_bioenergy_full_run_smoke.py#L685) · [`run_smoke`](ST_bioenergy_full_run_smoke.py#L627) · [`parse_args`](ST_bioenergy_full_run_smoke.py#L659)
 
 ### `ST_bioenergy_mvp_test.py`
 
-Minimal bioenergy cases and helper functions still imported by the smoke runner; retained as an active dependency despite its test-like name.
+Run focused regression tests for the biomass energy module.
 
-[Source](../../ST_bioenergy_mvp_test.py) · 622 lines.
-
-Entry points / interfaces: [`test_bundle_and_residual_reconciliation`](../../ST_bioenergy_mvp_test.py#L43), [`test_scenario_profile_effect`](../../ST_bioenergy_mvp_test.py#L146), [`test_carrier_feedstock_bridge_fallback`](../../ST_bioenergy_mvp_test.py#L164), [`test_market_summary_separates_food_and_bioenergy`](../../ST_bioenergy_mvp_test.py#L210), [`test_solver_source_contains_explicit_bioenergy_balance`](../../ST_bioenergy_mvp_test.py#L253), [`test_resource_constraints_and_handoffs`](../../ST_bioenergy_mvp_test.py#L261), [`test_solver_micro_bioenergy_balance_solves`](../../ST_bioenergy_mvp_test.py#L413), [`test_enabled_bioenergy_requires_matching_scenario_rows`](../../ST_bioenergy_mvp_test.py#L473). Additional interfaces are listed in the source inventory.
-
-Direct local imports: [S0_51_prepare_bioenergy_feedstock_bridge.py](../../S0_51_prepare_bioenergy_feedstock_bridge.py), [S1_0_schema.py](../../S1_0_schema.py), [S3_0_ds_linear_regional.py](../../S3_0_ds_linear_regional.py), [S3_3_bioenergy.py](../../S3_3_bioenergy.py), [S3_6_scenarios.py](../../S3_6_scenarios.py), [S4_1_results.py](../../S4_1_results.py).
-
-Imported by: [ST_bioenergy_full_run_smoke.py](../../ST_bioenergy_full_run_smoke.py).
-
-## Slurm submission wrappers
-
-### `submit_sbatch_S5_0_mclevels.sh`
-
-Submits S5.0 Slurm batches; current defaults are 20,000 samples and 100 batches. WORKDIR is fixed to the cluster's Code/bin/new path.
-
-[Source](../../submit_sbatch_S5_0_mclevels.sh) · 70 lines.
-
-### `submit_sbatch_S5_1_1_variable_effect.sh`
-
-Submits S5.1 conditional-MC jobs, defaulting to 100 batches with a fixed Code/bin/new WORKDIR.
-
-[Source](../../submit_sbatch_S5_1_1_variable_effect.sh) · 71 lines.
-
-### `submit_sbatch_S5_3_1_panel_yield_ef.sh`
-
-Submits the original S5.3 panel grid, defaulting to 200 batches and a fixed Code/bin/new WORKDIR; includes batch reuse/cleanup settings.
-
-[Source](../../submit_sbatch_S5_3_1_panel_yield_ef.sh) · 186 lines.
-
-### `submit_sbatch_S5_3_1_panel_yield_ef_v2.sh`
-
-Submits v2 panel experiments, defaulting to 200 batches; supports environment overrides, but default WORKDIR remains Code/bin/new.
-
-[Source](../../submit_sbatch_S5_3_1_panel_yield_ef_v2.sh) · 204 lines.
-
-### `submit_sbatch_S5_4_fullmc.sh`
-
-Submits full-variable MC batches, defaulting to 200 batches and a fixed Code/bin/new WORKDIR; passes resume and sample settings.
-
-[Source](../../submit_sbatch_S5_4_fullmc.sh) · 80 lines.
-
-### `submit_sbatch_S5_5_RIP_importance.sh`
-
-Submits structural MC, defaulting to 20,000 samples and 200 batches, with a fixed Code/bin/new WORKDIR.
-
-[Source](../../submit_sbatch_S5_5_RIP_importance.sh) · 82 lines.
-
-### `submit_sbatch_S5_6_max_reduction.sh`
-
-Submits country-endpoint experiments, defaulting to 10 batches; the first batch carries reference/global tasks. WORKDIR remains Code/bin/new.
-
-[Source](../../submit_sbatch_S5_6_max_reduction.sh) · 115 lines.
-
-### `submit_sbatch_S5_7_strategy_endpoint_rerun.sh`
-
-Submits strategy-coalition reruns, defaulting to 32 batches and a fixed Code/bin/new WORKDIR.
-
-[Source](../../submit_sbatch_S5_7_strategy_endpoint_rerun.sh) · 145 lines.
-
-### `submit_sbatch_S5_8_country_strategy_map.sh`
-
-Submits country-by-measure experiments and associated merge/preparation jobs; defaults to 32 batches and Code/bin/new.
-
-[Source](../../submit_sbatch_S5_8_country_strategy_map.sh) · 139 lines.
-
-### `submit_sbatch_S5_9_bioenergy_macc.sh`
-
-Submits quick/exact bioenergy MACC panels and merge jobs; defaults to 32 batches with a fixed Code/bin/new WORKDIR.
-
-[Source](../../submit_sbatch_S5_9_bioenergy_macc.sh) · 193 lines.
-
-## Historical audit and repair sources
-
-These files are retained provenance, probes, test fixtures, and earlier source snapshots. They are outside the active S4/S5 workflow. Repair and deployment scripts describe past changes and must not be treated as an installation sequence. Their old tests may reference standalone test files removed during cleanup.
-
-| Archived source | Role |
-|---|---|
-| [_codex_historical_reproduction_20260918/compare_history.py](../../_codex_historical_reproduction_20260918/compare_history.py) | Historical audit, reproduction, or repair utility |
-| [_codex_historical_reproduction_20260918/diagnose.py](../../_codex_historical_reproduction_20260918/diagnose.py) | Historical audit, reproduction, or repair utility |
-| [_codex_historical_reproduction_20260918/prepare_replay.py](../../_codex_historical_reproduction_20260918/prepare_replay.py) | Historical audit, reproduction, or repair utility |
-| [_codex_historical_reproduction_20260918/replay_driver.py](../../_codex_historical_reproduction_20260918/replay_driver.py) | Historical audit, reproduction, or repair utility |
-| [_codex_reaudit_new_vs_new_TS_20260918/final_checks.py](../../_codex_reaudit_new_vs_new_TS_20260918/final_checks.py) | Historical audit, reproduction, or repair utility |
-| [_codex_reaudit_new_vs_new_TS_20260918/inventory.py](../../_codex_reaudit_new_vs_new_TS_20260918/inventory.py) | Historical audit, reproduction, or repair utility |
-| [_codex_reaudit_new_vs_new_TS_20260918/mc_cache_probe.py](../../_codex_reaudit_new_vs_new_TS_20260918/mc_cache_probe.py) | Historical audit, reproduction, or repair utility |
-| [_codex_reaudit_new_vs_new_TS_20260918/new_TS/pytest_tmp_1789713834187298000/test_manifest_hashes_full_cfg_0/code/model.py](../../_codex_reaudit_new_vs_new_TS_20260918/new_TS/pytest_tmp_1789713834187298000/test_manifest_hashes_full_cfg_0/code/model.py) | Historical audit, reproduction, or repair utility |
-| [_codex_reaudit_new_vs_new_TS_20260918/panel_probe.py](../../_codex_reaudit_new_vs_new_TS_20260918/panel_probe.py) | Historical audit, reproduction, or repair utility |
-| [_codex_reaudit_new_vs_new_TS_20260918/pipeline_probe.py](../../_codex_reaudit_new_vs_new_TS_20260918/pipeline_probe.py) | Historical audit, reproduction, or repair utility |
-| [_codex_reaudit_new_vs_new_TS_20260918/prepare_probes.py](../../_codex_reaudit_new_vs_new_TS_20260918/prepare_probes.py) | Historical audit, reproduction, or repair utility |
-| [_codex_reaudit_new_vs_new_TS_20260918/probes.py](../../_codex_reaudit_new_vs_new_TS_20260918/probes.py) | Historical audit, reproduction, or repair utility |
-| [_codex_reaudit_new_vs_new_TS_20260918/pwl_probe.py](../../_codex_reaudit_new_vs_new_TS_20260918/pwl_probe.py) | Historical audit, reproduction, or repair utility |
-| [_codex_reaudit_new_vs_new_TS_20260918/run_pipeline_probes.py](../../_codex_reaudit_new_vs_new_TS_20260918/run_pipeline_probes.py) | Historical audit, reproduction, or repair utility |
-| [_codex_reaudit_new_vs_new_TS_20260918/run_tests.py](../../_codex_reaudit_new_vs_new_TS_20260918/run_tests.py) | Historical audit, reproduction, or repair utility |
-| [_codex_reaudit_new_vs_new_TS_20260918/solver_probe.py](../../_codex_reaudit_new_vs_new_TS_20260918/solver_probe.py) | Historical audit, reproduction, or repair utility |
-| [_codex_reaudit_new_vs_new_TS_20260918/t_new_TS/test_manifest_hashes_full_cfg_0/code/model.py](../../_codex_reaudit_new_vs_new_TS_20260918/t_new_TS/test_manifest_hashes_full_cfg_0/code/model.py) | Synthetic audit fixture |
-| [_codex_reaudit_new_vs_new_TS_20260918/workflow_checks.py](../../_codex_reaudit_new_vs_new_TS_20260918/workflow_checks.py) | Historical audit, reproduction, or repair utility |
+[Source](ST_bioenergy_mvp_test.py) (622 lines) · [`main`](ST_bioenergy_mvp_test.py#L607) · [`test_bundle_and_residual_reconciliation`](ST_bioenergy_mvp_test.py#L43) · [`test_scenario_profile_effect`](ST_bioenergy_mvp_test.py#L146)

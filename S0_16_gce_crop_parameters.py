@@ -526,10 +526,10 @@ def main() -> None:
             fert_emis_df,
             fert_items[["Item_Emis", "Item_Fertilizer_Map"]],
         )
-        print(f"[INFO] Synthetic fertilizers: 使用 Fertilizer_efficiency.xlsx 中的 EmisN2O 数据")
+        print(f"[INFO] Synthetic fertilizers: using EmisN2O data from Fertilizer_efficiency.xlsx")
     else:
         # Fall back to FAO emissions data.
-        print("[WARNING] Fertilizer_efficiency.xlsx 中没有 EmisN2O 列，回退到 FAO 排放数据")
+        print("[WARNING] Fertilizer_efficiency.xlsx has no EmisN2O column; falling back to FAO emissions data")
         fert_emis = _prepare_emission_measure(
             emis_df,
             "Synthetic fertilizers (Emissions N2O)",

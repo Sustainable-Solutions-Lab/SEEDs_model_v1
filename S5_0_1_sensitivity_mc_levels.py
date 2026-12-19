@@ -9,22 +9,23 @@ This script:
 4) Computes relative importance for target emission levels.
 """
 
-# Functional overview (S5_0)
-# Purpose: assess the relative importance of variables for a target emissions level using MC samples.
-# Inputs: MC configuration in Scenario_config_new.xlsx, baseline model data, and pipeline emissions outputs.
-# Workflow:
-# 1) Draw samples from the MC configuration and generate scenario_effects.
-# 2) Call run_one_pipeline for each sample to calculate global emissions in 2080.
-# 3) Calculate variable importance near the specified emissions target using correlations/weights.
-# 4) Summarize detailed and grouped importance results.
-# Main outputs:
-# summary/samples.csv
-# summary/importance_detail.csv
-# summary/importance_by_variable.csv
-
 from __future__ import annotations
+from config_paths import get_data_path, workflow_output
+
+import copy
+from S5_in_memory_summary import validated_summary_frame
+from S5_csv_buffer import CsvRowBuffer
+from response_identity import guard_summary_replacement, validate_response_output_identity
+from response_mc import mc_bioenergy_settings, mc_bioenergy_status, mc_input_identity, prepare_mc_runtime
+from runtime_run_config import RunConfiguration
+from response_identity import validate_batch_response_directories
+from luc_response_identity import build_luc_response_identity
+from response_identity import model_response_identity
+from batch_run_validation import BatchRunValidator, SUCCESS_STATUSES, run_key, text_value, reject_conflicting_rows
+from scenario_run_identity import design_signature, write_design_record
 
 import argparse
+import json
 import gc
 import re
 from dataclasses import dataclass
@@ -54,7 +55,7 @@ from S3_0_ds_linear_regional import (
     _loss_multiplier_from_delta,
     _normalize_comp_item_name,
 )
-from S4_0_main import CFG, build_run_baseline_cache, run_one_pipeline
+from S4_0_main import CFG, build_run_baseline_cache, paths as model_paths, run_one_pipeline
 from S5_cost_summary_outputs import write_sensitivity_cost_summaries
 from S5_1_1_sensitivity_mc_variable_effect import (
     _build_scenario_effects,
@@ -80,121 +81,9 @@ class SampleResult:
     params: Dict[str, float]
 
 
-# MC sheet guidance (Scenario_config_new.xlsx -> "MC_effect_low_land_new"):
-# Element (case-insensitive): feed_intensity, ruminant_reduction, emission_factor,
-# fertilizer_rate, yield_rate, manure_management_ratio, land_carbon_price, losses_ratio,
-# crop_soil_management_ratio
-# Element unit: rate | multiplier | amount
-# rate: value is 2080 relative change vs 2020 (e.g., -0.2 = -20%)
-# multiplier: value is 2080 multiplier (e.g., 0.8 -> rate -0.2; 1.2 -> rate +0.2)
-# amount: absolute level (used for land_carbon_price, USD/tCO2e)
-# Min_bound/Max_bound define uniform draw range for each Element row.
-# Region_cat, Item, Process filters follow Scenario rules (All / Region_aggMC / commodity / process).
+from run_settings import workflow_config
 
-CONFIG = {
-    "seed": 42,
-    "year": 2080,
-    "unit_scale": 1e-6,  # kt -> Gt
-    # Total MC draws. In batch mode these sample IDs are split across jobs.
-    # Manuscript Figure 4 uses 20,000 Monte Carlo draws.
-    "samples": 20000,
-    "mc_sheet": "MC_effect_low_land_new",
-    "nutrition_profile_sheet": "low_land_new",
-    "output_dir": "",  # empty -> <NZF_OUTPUT_DIR>/MC_Sensitivity
-    # Old runs in output/MC_Sensitivity were created with outdated scenario construction.
-    # Default to False so a fresh run does not silently reuse them.
-    "resume": False,
-    "use_linear": True,
-    "future_last_only": True,
-    "use_regional": False,
-    "pre_macc_e0": False,
-    "use_fao_modules": True,
-    "domestic_supply_simulation_mode": "hard_equation",
-    "supply_curtailment_enabled": False,
-    "supply_curtailment_penalty": 1e10,
-    "fast_emis_only": True,
-    "sampling": {
-        # Better space coverage than uniform for a fixed sample budget.
-        "method": "lhs_antithetic",
-        # MC_effect sampling scope controls how the normalized random U is
-        # shared before mapping through each row's Min_bound/Max_bound:
-        # "element": one U per Element/kind. This is the default;
-        # all ruminant_reduction rows share one sampled rate.
-        # "element_process_item": one U per Element + Process + Item.
-        # "element_process_item_region": also split by Region_cat.
-        # "element_process_item_ghg": also split by GHG.
-        # "row": every MC_effect row is independent.
-        "scope": "element",
-        # Snap selected kinds to explicit levels after continuous sampling.
-        # For low_land_new, ruminant_reduction is an absolute share cap with
-        # 1%-step candidates. The active Min_bound/Max_bound in
-        # MC_effect_low_land_new still controls the sampled range.
-        "discrete_levels_enabled": True,
-        # False means discrete variables are sampled directly on the full grid
-        # instead of first applying quantile_bounds; ruminant can hit every
-        # 1%-step profile level inside each row's Min_bound/Max_bound.
-        "discrete_levels_use_quantile_bounds": False,
-        "discrete_levels_by_kind": {
-            "ruminant_reduction": list(RUMINANT_REDUCTION_DISCRETE_LEVELS),
-        },
-        "mix_ratio": 0.6,
-        "shuffle": True,
-        "scramble": True,
-        "quantile_bounds": (0.0, 1.0),
-    },
-    "nutrition_soft_constraints": {
-        "enabled": False,
-        "max_slack_rate": 0.1,
-        "slack_penalty": 1e16,
-        "demand_method": None,
-        "nutrition_band_epsilon": 0.1,
-    },
-    "land_soft_constraints": {
-        "enabled": False,
-        "max_over_cap_rate": 0.02,
-        "slack_penalty_per_ha": 1e10,
-    },
-    "mc_non_ef_mode": "shared",
-    "mc_ef_mode": "shared",
-    "ef_process_mode": "all",
-    # Keep model behaviour unchanged; only disable heavy diagnostics / verbose modes
-    # that tend to increase memory and log pressure in large MC batches.
-    "override_cfg": {
-        "nutrition_profile_sheet": "low_land_new",
-        "domestic_supply_simulation_mode": "hard_equation",
-        "supply_curtailment_enabled": False,
-        "supply_curtailment_penalty": 1e10,
-        "market_gap_max_rate": 0.05,
-        "batch_mode": True,
-        "debug_level": 0,
-        "linear_enable_infeasible_iis": False,
-        "linear_enable_violation_iis": False,
-        "linear_enable_output_diagnostics": False,
-        "linear_enable_verbose_logging": False,
-    },
-    "batch": {
-        "enabled": False,
-        "total_batches": 100,
-        "batch_index": 1,  # 1-based
-        "assignment": "round_robin",  # 'round_robin' | 'contiguous'
-        "batches_subdir": "batches",
-    },
-    "importance": {
-        "method": "linear",
-        # Target grid and sample filter for emissions-level importance.
-        # Set either range to None to derive/keep the full available range.
-        "target_range_gt": (-3.0, 60.0),
-        "emissions_filter_range_gt": (-3.0, 60.0),
-        "target_bin_width_gt": 1.0,
-        # S5_0 computes target-varying importance by reweighting the same MC
-        # samples around each target emission level. A small explicit sigma
-        # makes importance local to each target; None falls back to whole-sample
-        # std and usually makes target curves nearly flat.
-        "window": None,
-        "sigma": 2.0,
-        "min_samples": 30,
-    },
-}
+CONFIG = workflow_config("S5_0_1_sensitivity_mc_levels")
 
 # Legacy target grid retained for callers that explicitly pass fixed targets.
 TARGETS = np.arange(-3.0, 18.2, 0.5)
@@ -330,7 +219,8 @@ def _ensure_dir(path: Path) -> None:
     path.mkdir(parents=True, exist_ok=True)
 
 
-def _reset_output_file(path: Path) -> None:
+def _reset_output_file(path: Path, options) -> None:
+    guard_summary_replacement(path, options)
     try:
         if path.exists():
             path.unlink()
@@ -374,7 +264,8 @@ def _read_run_solver_status(run_dir: Path) -> Tuple[Optional[int], str]:
     for label, text in texts:
         if not text:
             continue
-        for match in re.finditer(r"(?:status|状态)\s*=\s*(\d+)", text, flags=re.IGNORECASE):
+        # Read the historical Chinese status label but always return an English diagnostic.
+        for match in re.finditer(r"(?:status|\u72b6\u6001)\s*=\s*(\d+)", text, flags=re.IGNORECASE):
             try:
                 statuses.append((int(match.group(1)), label))
             except Exception:
@@ -568,7 +459,8 @@ def _write_importance_outputs(
 
     param_cols = [
         c for c in samples_df.columns
-        if c not in {"sample_id", "scenario_id", "emissions_2080_gt"}
+        if c not in {"sample_id", "scenario_id", "emissions_2080_gt", "run_id", "resume_fingerprint",
+                     "design_signature", "target_year", "scenario_dir", "batch_dir", "batch_tag", "batch_index", "batch_count"}
     ]
     param_groups = _param_groups_from_columns(param_cols)
     targets = _resolve_importance_targets(samples_df, targets)
@@ -620,6 +512,8 @@ def _merge_batch_outputs(
     batch_root = root_output_dir / str(batch_state["batches_subdir"])
     root_summary_dir = root_output_dir / "summary"
     _ensure_dir(root_summary_dir)
+    strict = bool(batch_state.get('merge_strict', True))
+    validator = BatchRunValidator()
 
     samples_frames: List[pd.DataFrame] = []
     status_frames: List[pd.DataFrame] = []
@@ -629,101 +523,133 @@ def _merge_batch_outputs(
         _batch_tag(i, int(batch_state["count"]))
         for i in range(1, int(batch_state["count"]) + 1)
     ]
+    def read_batch_csv(path):
+        try:
+            return pd.read_csv(path, float_precision='round_trip')
+        except (OSError, ValueError, pd.errors.EmptyDataError, pd.errors.ParserError) as exc:
+            validator.reject({}, path.parent.parent, f'unreadable_batch_csv:{path.name}:{exc}')
+            return pd.DataFrame()
+
     for tag in expected_tags:
         batch_summary_dir = batch_root / tag / "summary"
         meta_path = batch_summary_dir / "run_meta.csv"
         if not meta_path.exists():
-            raise FileNotFoundError(f"Missing batch meta file: {meta_path}")
-        meta_df = pd.read_csv(meta_path)
+            validator.reject({}, batch_root/tag, f'Missing batch meta file: {meta_path}')
+            continue
+        meta_df = read_batch_csv(meta_path)
         if meta_df.empty:
-            raise RuntimeError(f"Empty batch meta file: {meta_path}")
+            validator.reject({}, batch_root/tag, f'Empty batch meta file: {meta_path}')
+            continue
         meta_df["batch_tag"] = tag
         meta_frames.append(meta_df)
 
         samples_path = batch_summary_dir / "samples.csv"
+        batch_samples_df = pd.DataFrame()
         if samples_path.exists():
-            batch_samples_df = pd.read_csv(samples_path)
+            batch_samples_df = read_batch_csv(samples_path)
             if not batch_samples_df.empty:
+                batch_samples_df['batch_tag'] = tag
+                batch_samples_df['batch_dir'] = str(batch_root/tag)
                 samples_frames.append(batch_samples_df)
 
         status_path = batch_summary_dir / "run_status.csv"
         if status_path.exists():
-            batch_status_df = pd.read_csv(status_path)
+            batch_status_df = read_batch_csv(status_path)
             if not batch_status_df.empty:
+                batch_status_df['batch_tag'] = tag
+                batch_status_df['batch_dir'] = str(batch_root/tag)
                 status_frames.append(batch_status_df)
 
-    merged_samples_df = pd.concat(samples_frames, ignore_index=True) if samples_frames else pd.DataFrame()
-    if not merged_samples_df.empty and "sample_id" in merged_samples_df.columns:
-        merged_samples_df = (
-            merged_samples_df.sort_values(["sample_id", "scenario_id"])
-            .drop_duplicates(subset=["sample_id"], keep="last")
-            .reset_index(drop=True)
-        )
-    merged_status_df = pd.concat(status_frames, ignore_index=True) if status_frames else pd.DataFrame()
+        if pd.to_numeric(meta_df.get('valid_samples', pd.Series([0])), errors='coerce').fillna(0).max() > 0:
+            if not samples_path.is_file() or not status_path.is_file():
+                validator.reject({}, batch_root/tag, 'missing_samples_or_status_for_reported_valid_samples')
+            if float(meta_df['valid_samples'].iloc[0]) != len(batch_samples_df):
+                validator.reject({}, batch_root/tag, 'batch_meta_valid_count_mismatch')
+
+    merged_samples_df = pd.concat(samples_frames, ignore_index=True) if samples_frames else pd.DataFrame(
+        columns=['scenario_id', 'sample_id', 'run_id', 'resume_fingerprint', 'design_signature', 'emissions_2080_gt'])
+    merged_status_df = pd.concat(status_frames, ignore_index=True) if status_frames else pd.DataFrame(
+        columns=['scenario_id', 'sample_id', 'run_id', 'resume_fingerprint', 'status', 'emissions_2080_gt'])
     if not merged_status_df.empty:
         order_cols = [c for c in ["sample_id", "scenario_id"] if c in merged_status_df.columns]
         if order_cols:
             merged_status_df = merged_status_df.sort_values(order_cols).reset_index(drop=True)
-    merged_meta_df = pd.concat(meta_frames, ignore_index=True).reset_index(drop=True)
+    merged_meta_df = pd.concat(meta_frames, ignore_index=True).reset_index(drop=True) if meta_frames else pd.DataFrame()
 
-    invalid_fast_sids: Dict[str, str] = {}
-    invalid_market_sids: Dict[str, str] = {}
+    # A sample enters the analysis only through its exact current status/run/design.
     market_gap_max_rate = float((CONFIG.get("override_cfg") or {}).get("market_gap_max_rate", 0.05) or 0.05)
+    accepted_samples = []
+    matched_sample_indices = set()
     if not merged_status_df.empty and "scenario_id" in merged_status_df.columns:
         status_col = "status" if "status" in merged_status_df.columns else (
             "run_status" if "run_status" in merged_status_df.columns else None
         )
+        if status_col is None:
+            status_col = 'status'
+            merged_status_df[status_col] = 'missing_status'
         if "message" not in merged_status_df.columns:
             merged_status_df["message"] = ""
         for idx, row in merged_status_df.iterrows():
-            if status_col and str(row.get(status_col, "")).strip().lower() not in {"valid", "ok"}:
+            if status_col and str(row.get(status_col, "")).strip().lower() not in SUCCESS_STATUSES:
                 continue
-            scenario_id = str(row.get("scenario_id", "")).strip()
-            if not scenario_id:
-                continue
-            batch_tag = str(row.get("batch_tag", "") or "").strip()
-            if not batch_tag and "batch_index" in merged_status_df.columns:
-                try:
-                    batch_tag = _batch_tag(int(row.get("batch_index")), int(batch_state["count"]))
-                except Exception:
-                    batch_tag = ""
-            if not batch_tag:
-                continue
-            run_dir = batch_root / batch_tag / "runs" / scenario_id
-            if not run_dir.exists():
-                continue
-            fast_msg = _validate_nonluc_fast_emissions(run_dir)
-            if fast_msg:
-                invalid_fast_sids[scenario_id] = fast_msg
-                if status_col:
-                    merged_status_df.at[idx, status_col] = "invalid_fast_emissions"
-                merged_status_df.at[idx, "message"] = fast_msg
-                continue
-            gap_msg = _validate_market_balance_gap(run_dir, max_gap_rate=market_gap_max_rate)
-            if gap_msg:
-                invalid_market_sids[scenario_id] = gap_msg
-                if status_col:
-                    merged_status_df.at[idx, status_col] = "invalid_market_balance"
-                merged_status_df.at[idx, "message"] = gap_msg
-        invalid_sids = set(invalid_fast_sids) | set(invalid_market_sids)
-        if invalid_sids and not merged_samples_df.empty and "scenario_id" in merged_samples_df.columns:
-            merged_samples_df = (
-                merged_samples_df[
-                    ~merged_samples_df["scenario_id"].astype(str).isin(invalid_sids)
-                ]
-                .reset_index(drop=True)
-            )
-        if invalid_fast_sids:
-            print(f"[S5_0][merge] removed invalid fast-emission samples: {len(invalid_fast_sids)}")
-        if invalid_market_sids:
-            print(f"[S5_0][merge] removed invalid market-balance samples: {len(invalid_market_sids)}")
+            batch_dir = Path(row['batch_dir'])
+            matches = merged_samples_df
+            for key in ('scenario_id', 'sample_id', 'run_id', 'resume_fingerprint', 'design_signature', 'batch_tag'):
+                if key not in matches or not text_value(row.get(key)):
+                    matches = matches.iloc[:0]
+                    break
+                matches = matches[matches[key].map(text_value).eq(text_value(row.get(key)))]
+            checked = None
+            if len(matches) != 1:
+                validator.reject(row, batch_dir, 'missing_or_ambiguous_sample_provenance')
+            else:
+                sample = matches.iloc[0].to_dict()
+                matched_sample_indices.update(matches.index)
+                if not np.isclose(pd.to_numeric(sample.get('emissions_2080_gt'), errors='coerce'),
+                                  pd.to_numeric(row.get('emissions_2080_gt'), errors='coerce'), rtol=1e-10, atol=1e-10):
+                    validator.reject(row, batch_dir, 'sample_status_emissions_mismatch')
+                else:
+                    batch_meta = merged_meta_df[merged_meta_df.batch_tag.eq(row['batch_tag'])].iloc[0]
+                    checked = validator.validate(row.to_dict(), batch_dir, total_column='emissions_2080_gt',
+                        year=batch_meta.get('year', CONFIG['year']),
+                        design_rows=[_sample_design_row(sample)], max_gap_rate=market_gap_max_rate)
+            if checked is None:
+                merged_status_df.at[idx, status_col or 'status'] = 'invalid_run_provenance'
+                merged_status_df.at[idx, 'emissions_2080_gt'] = np.nan
+                merged_status_df.at[idx, 'message'] = validator.audit[-1]['reason']
+            else:
+                merged_status_df.at[idx, 'scenario_dir'] = checked['scenario_dir']
+                accepted_samples.append(sample)
+    for idx, sample in merged_samples_df.iterrows():
+        if idx not in matched_sample_indices:
+            validator.reject(sample, sample.get('batch_dir', ''), 'sample_without_matching_valid_status')
+    merged_samples_df = pd.DataFrame(accepted_samples, columns=merged_samples_df.columns)
+    if 'sample_id' in merged_samples_df:
+        merged_samples_df = reject_conflicting_rows(merged_samples_df, validator, key='sample_id',
+            value_columns=['scenario_id', 'run_id', 'resume_fingerprint', 'emissions_2080_gt'])
+        merged_samples_df = merged_samples_df.drop_duplicates('sample_id').sort_values('sample_id').reset_index(drop=True)
+    allowed_keys = {run_key(row) for row in merged_samples_df.to_dict('records')}
+    if not merged_status_df.empty:
+        status_col = 'status' if 'status' in merged_status_df else 'run_status'
+        for idx, row in merged_status_df.iterrows():
+            if text_value(row.get(status_col)).lower() in SUCCESS_STATUSES and run_key(row) not in allowed_keys:
+                merged_status_df.at[idx, status_col] = 'invalid_run_provenance'
+                merged_status_df.at[idx, 'emissions_2080_gt'] = np.nan
+    validator.finish(root_summary_dir, strict=strict, extra={'retained_samples': len(merged_samples_df)})
+    if allowed_keys:
+        kept = merged_status_df[merged_status_df.apply(lambda row: run_key(row) in allowed_keys, axis=1)]
+        try:
+            validate_batch_response_directories(kept.batch_dir.unique().tolist(), output_dir=root_summary_dir,
+                run_directories=kept.scenario_dir.unique().tolist())
+        except ValueError as exc:
+            validator.reject({}, root_summary_dir, str(exc))
+            validator.finish(root_summary_dir, strict=True)
 
     samples_path = root_summary_dir / "samples.csv"
     status_path = root_summary_dir / "run_status.csv"
     meta_path = root_summary_dir / "run_meta.csv"
     merged_samples_df.to_csv(samples_path, index=False, encoding="utf-8-sig")
-    if not merged_status_df.empty:
-        merged_status_df.to_csv(status_path, index=False, encoding="utf-8-sig")
+    merged_status_df.to_csv(status_path, index=False, encoding="utf-8-sig")
     cost_paths = write_sensitivity_cost_summaries(
         merged_status_df,
         output_dir=root_summary_dir,
@@ -731,10 +657,12 @@ def _merge_batch_outputs(
     )
 
     first_meta = merged_meta_df.iloc[0].to_dict() if not merged_meta_df.empty else {}
-    requested_samples = int(pd.to_numeric(merged_meta_df.get("requested_samples"), errors="coerce").dropna().max())
-    assigned_samples = int(pd.to_numeric(merged_meta_df.get("assigned_samples"), errors="coerce").fillna(0).sum())
-    attempted_draws = int(pd.to_numeric(merged_meta_df.get("attempted_draws"), errors="coerce").fillna(0).sum())
-    invalid_draws = int(pd.to_numeric(merged_meta_df.get("invalid_draws"), errors="coerce").fillna(0).sum())
+    def meta_values(column):
+        return pd.to_numeric(merged_meta_df.get(column, pd.Series(dtype=float)), errors='coerce').fillna(0)
+    requested_samples = int(meta_values('requested_samples').max()) if not merged_meta_df.empty else 0
+    assigned_samples = int(meta_values('assigned_samples').sum())
+    attempted_draws = int(meta_values('attempted_draws').sum())
+    invalid_draws = max(int(meta_values('invalid_draws').sum()), attempted_draws-len(merged_samples_df))
     valid_samples = int(len(merged_samples_df))
     sampling_cfg = {
         "method": first_meta.get("sampling_method", "lhs_antithetic"),
@@ -777,20 +705,41 @@ def _merge_batch_outputs(
         run_cfg=run_cfg,
         extra_meta={
             "merge_source": "batches",
-            "completed_batches": int(len(expected_tags)),
+            "completed_batches": int(len(meta_frames)),
             "expected_batches": int(batch_state["count"]),
             "batch_assignment": str(batch_state["assignment"]),
+            "merge_complete": not any(not row['accepted'] for row in validator.audit),
+            "merge_rejected_checks": sum(not row['accepted'] for row in validator.audit),
         },
     )
-    detail_path, group_path = _write_importance_outputs(
-        samples_df=merged_samples_df,
-        summary_dir=root_summary_dir,
-        targets=targets,
-        method=method,
-        window=window,
-        sigma=sigma,
-        min_samples=min_samples,
-    )
+    detail_path = root_summary_dir/'importance_detail.csv'
+    group_path = root_summary_dir/'importance_by_variable.csv'
+    importance_reason = ''
+    if merged_samples_df.empty:
+        importance_reason = 'no_validated_samples'
+    elif not strict:
+        try:
+            eligible = _filter_samples_to_importance_range(merged_samples_df)
+            if eligible['emissions_2080_gt'].nunique() < 2:
+                importance_reason = 'fewer_than_two_distinct_validated_outcomes'
+        except RuntimeError as exc:
+            importance_reason = str(exc)
+    if importance_reason:
+        for path in (detail_path, group_path, root_summary_dir/'importance_targets.csv'):
+            pd.DataFrame(columns=['reason']).to_csv(path, index=False)
+        (root_summary_dir/'importance_status.json').write_text(
+            json.dumps({'complete': False, 'reason': importance_reason}, indent=2), encoding='utf-8')
+    else:
+        detail_path, group_path = _write_importance_outputs(
+            samples_df=merged_samples_df,
+            summary_dir=root_summary_dir,
+            targets=targets,
+            method=method,
+            window=window,
+            sigma=sigma,
+            min_samples=min_samples,
+        )
+        (root_summary_dir/'importance_status.json').write_text(json.dumps({'complete': True}), encoding='utf-8')
     return {
         "samples": samples_path,
         "run_status": status_path,
@@ -1121,12 +1070,12 @@ def _load_mc_baselines(paths: DataPaths, universe, *, base_year: int) -> Dict[st
         base_year=base_year,
         universe=universe,
     )
-    comp_path = Path(get_input_base()) / "Production_Trade" / "Demand_composition.xlsx"
+    comp_path = Path(get_data_path('demand_composition'))
     losses_raw = _load_demand_composition_losses_ratio(str(comp_path))
     losses_base: Dict[Tuple[str, str], float] = {}
     demand_item_map: Dict[str, List[str]] = {}
     try:
-        _, demand_item_map = _load_item_demand_extra_and_map(str(Path(get_src_base()) / "dict_v3.xlsx"))
+        _, demand_item_map = _load_item_demand_extra_and_map(get_data_path('dict_v3_path'))
     except Exception:
         demand_item_map = {}
     item_to_comms: Dict[str, List[str]] = {}
@@ -1164,10 +1113,9 @@ def _load_mc_baselines(paths: DataPaths, universe, *, base_year: int) -> Dict[st
 
     ef_base: Dict[Tuple[str, str, str, str], float] = {}
     ef_unit: Dict[Tuple[str, str, str, str], str] = {}
-    src_base = Path(get_src_base())
-    gle_df = _load_ef_params(src_base / "GLE_parameters.xlsx", sheet_name=0, base_year=base_year)
-    gce_df = _load_ef_params(src_base / "GCE_parameters.xlsx", sheet_name="GCE_parameters", base_year=base_year)
-    soil_df = _load_ef_params(src_base / "Soil_parameters.xlsx", sheet_name=0, base_year=base_year)
+    gle_df = _load_ef_params(Path(get_data_path("gle_parameters_xlsx")), sheet_name=0, base_year=base_year)
+    gce_df = _load_ef_params(Path(get_data_path("gce_parameters_xlsx")), sheet_name="GCE_parameters", base_year=base_year)
+    soil_df = _load_ef_params(Path(get_data_path("soil_parameters_xlsx")), sheet_name=0, base_year=base_year)
     for df in (gle_df, gce_df, soil_df):
         if df is None or df.empty:
             continue
@@ -1186,7 +1134,7 @@ def _load_mc_baselines(paths: DataPaths, universe, *, base_year: int) -> Dict[st
                         ef_unit[key] = str(r.__unit)
                     except Exception:
                         continue
-    fish_panel = Path(get_input_base()) / "Aquaculture" / "fish_seafood_country_panel_2000_present.xlsx"
+    fish_panel = Path(get_data_path('fish_panel'))
     ef_base.update(_load_fish_ef_base(fish_panel, base_year=base_year))
     fish_units = _load_fish_ef_units(fish_panel)
     for (item, proc, ghg), u in fish_units.items():
@@ -1530,7 +1478,11 @@ def _write_mc_sample_xlsx(out_dir: Path,
 def _read_validated_fast_csv(
     path: Path,
     validation: ResumeValidation,
+    summary_sink: Optional[dict] = None,
 ) -> pd.DataFrame:
+    memory = validated_summary_frame(summary_sink, validation, path, artifact_matches_validated_run)
+    if memory is not None:
+        return memory
     if not artifact_matches_validated_run(path, validation):
         return pd.DataFrame()
     try:
@@ -1568,19 +1520,31 @@ def _validated_fast_outputs_ready(
     )
 
 
-def _sample_resume_fingerprint(
+def _sample_design_row(row):
+    return {key: value for key, value in row.items() if key not in {
+        'emissions_2080_gt', 'scenario_dir', 'batch_dir', 'batch_tag', 'batch_index', 'batch_count'}}
+
+
+def _sample_resume_payload(
     *,
     scenario_id: str,
     param_rows: List[Dict[str, object]],
     run_cfg: Dict[str, object],
     year: int,
-) -> str:
-    return build_resume_fingerprint(
+    design_rows=None,
+    response_options=None,
+    experiment_inputs=None,
+) -> dict:
+    return (
         {
+            "model_response_identity": model_response_identity(CFG, run_cfg.get("override_cfg"), options=response_options),
+            "mc_inputs": experiment_inputs,
+            "luc_accounting_identity": build_luc_response_identity(CFG, run_cfg.get("override_cfg")),
             "schema": 1,
             "runner": "S5_0_1_sensitivity_mc_levels",
             "scenario_id": str(scenario_id),
             "param_rows": [dict(row) for row in param_rows],
+            'design_signature': design_signature(design_rows) if design_rows is not None else None,
             "model_options": {
                 "year": int(year),
                 "fast_emis_only": bool(run_cfg.get("fast_emis_only", True)),
@@ -1596,19 +1560,25 @@ def _sample_resume_fingerprint(
     )
 
 
+def _sample_resume_fingerprint(*, scenario_id, param_rows, run_cfg, year, design_rows=None):
+    return build_resume_fingerprint(_sample_resume_payload(scenario_id=scenario_id,
+        param_rows=param_rows, run_cfg=run_cfg, year=year, design_rows=design_rows))
+
+
 def _read_global_emissions_2080_gt(
     emis_xlsx: Path,
     *,
     year: int,
     unit_scale: float,
     validation: Optional[ResumeValidation] = None,
+    summary_sink: Optional[dict] = None,
 ) -> float:
     fast_csv = emis_xlsx.parent / "emissions_fast_summary.csv"
     if fast_csv.exists():
         if validation is None:
             df = pd.read_csv(fast_csv)
         else:
-            df = _read_validated_fast_csv(fast_csv, validation)
+            df = _read_validated_fast_csv(fast_csv, validation, summary_sink)
             if df.empty:
                 return float("nan")
         if "year" in df.columns:
@@ -1845,7 +1815,7 @@ def main() -> None:
         default=str(CONFIG.get("nutrition_profile_sheet", "low_land_new")),
         help="Nutrition profile sheet. Default: low_land_new.",
     )
-    parser.add_argument("--output-dir", type=str, default="",
+    parser.add_argument("--output-dir", type=str, default=CONFIG["output_dir"],
                         help="Root output dir. Default: <NZF_OUTPUT_DIR>/MC_Sensitivity")
     parser.add_argument("--resume", action="store_true", default=bool(CONFIG["resume"]),
                         help="Skip runs if emissions_summary.xlsx already exists.")
@@ -1913,7 +1883,7 @@ def main() -> None:
     _configure_cfg(run_cfg)
     batch_state = _resolve_batch_settings(run_cfg)
 
-    base_out = Path(args.output_dir) if args.output_dir else Path(get_results_base()) / "MC_Sensitivity"
+    base_out = Path(args.output_dir) if args.output_dir else workflow_output('s50')
     output_paths = _resolve_output_paths(base_out, batch_state)
     runs_dir = output_paths["runs_dir"]
     summary_dir = output_paths["summary_dir"]
@@ -1940,7 +1910,7 @@ def main() -> None:
     _ensure_dir(summary_dir)
     _ensure_dir(mc_samples_dir)
 
-    paths = DataPaths()
+    paths = copy.copy(model_paths)
     cfg = ScenarioConfig()
     universe = build_universe_from_dict_v3(paths.dict_v3_path, cfg)
     base_year = int(cfg.years_hist_end or 2020)
@@ -1963,13 +1933,14 @@ def main() -> None:
         cfg_backup[key] = CFG.get(key)
         CFG[key] = value
 
-    shared_run_cache = build_run_baseline_cache(
-        paths,
-        cfg,
-        universe,
-        future_last_only=bool(run_cfg.get("future_last_only", True)),
+    settings, response_options, shared_run_cache = prepare_mc_runtime(
+        paths, CFG, seed=int(args.seed), output_dir=base_out, pipeline=run_one_pipeline,
+        baseline_factory=build_run_baseline_cache, config=cfg, universe=universe,
+        prepare_missing=int(batch_state["index"]) == 1,
     )
-    baselines = _load_mc_baselines(paths, universe, base_year=base_year)
+    experiment_inputs = mc_input_identity(paths, settings)
+    baselines = (_load_mc_baselines(paths, universe, base_year=base_year)
+                 if bool(CONFIG.get("save_sample_workbook", False)) else {})
     mc_mode_default = str(CFG.get("mc_y2020_non_ef_mode", "shared")).strip().lower() or "shared"
     mc_mode_non_ef = str(run_cfg.get("mc_non_ef_mode", "shared")).strip().lower() or "shared"
     mc_mode_ef = str(run_cfg.get("mc_ef_mode", "shared")).strip().lower() or "shared"
@@ -2008,16 +1979,18 @@ def main() -> None:
     )
 
     param_groups: Dict[str, str] = {}
-    _reset_output_file(samples_path)
-    _reset_output_file(status_path)
-    _reset_output_file(meta_path)
+    _reset_output_file(samples_path, response_options)
+    _reset_output_file(status_path, response_options)
+    _reset_output_file(meta_path, response_options)
 
     valid_samples = 0
     invalid_draws = 0
+    output_buffer = CsvRowBuffer(int(CONFIG.get("flush_every_n_runs", 10)))
     try:
         for local_idx, sample_idx in enumerate(sample_indices, start=1):
             sample_id = sample_idx + 1
             scenario_id = _scenario_id(sample_id)
+            summary_sink = {}
             unit_row = None
             param_rows = None
             effects = None
@@ -2052,29 +2025,35 @@ def main() -> None:
             )
             params, groups = _effects_to_param_values(effects)
             param_groups.update(groups)
-            scenario_resume_fingerprint = _sample_resume_fingerprint(
+            sample_design = {'scenario_id': scenario_id, 'sample_id': sample_id, 'target_year': int(args.year), **params}
+            fingerprint_payload = _sample_resume_payload(
                 scenario_id=scenario_id,
                 param_rows=param_rows,
                 run_cfg=run_cfg,
                 year=int(args.year),
+                design_rows=[sample_design],
+                response_options=response_options,
+                experiment_inputs=experiment_inputs,
             )
+            scenario_resume_fingerprint = build_resume_fingerprint(fingerprint_payload)
 
-            rows_by_kind = _build_mc_sample_rows(
-                effects,
-                universe=universe,
-                baselines=baselines,
-                scenario_id=scenario_id,
-                sample_id=sample_id,
-                attempt=1,
-                mc_mode_default=mc_mode_default,
-            )
-            _write_mc_sample_xlsx(
-                mc_samples_dir,
-                scenario_id=scenario_id,
-                sample_id=sample_id,
-                attempt=1,
-                rows_by_kind=rows_by_kind,
-            )
+            if bool(CONFIG.get("save_sample_workbook", False)):
+                rows_by_kind = _build_mc_sample_rows(
+                    effects,
+                    universe=universe,
+                    baselines=baselines,
+                    scenario_id=scenario_id,
+                    sample_id=sample_id,
+                    attempt=1,
+                    mc_mode_default=mc_mode_default,
+                )
+                _write_mc_sample_xlsx(
+                    mc_samples_dir,
+                    scenario_id=scenario_id,
+                    sample_id=sample_id,
+                    attempt=1,
+                    rows_by_kind=rows_by_kind,
+                )
 
             run_dir = runs_dir / scenario_id
             emis_dir = run_dir / "Emis"
@@ -2084,8 +2063,11 @@ def main() -> None:
                 "sample_id": sample_id,
                 "scenario_id": scenario_id,
                 "scenario_dir": str(run_dir),
+                'run_id': '', 'resume_fingerprint': scenario_resume_fingerprint,
+                'design_signature': fingerprint_payload['design_signature'], 'target_year': int(args.year),
                 "status": "unknown",
                 "solver_status": np.nan,
+                **mc_bioenergy_status({}),
                 "emissions_2080_gt": np.nan,
                 "valid_sample_count_after_sample": int(valid_samples),
                 "message": "",
@@ -2114,6 +2096,7 @@ def main() -> None:
                 if not reuse_allowed:
                     run_one_pipeline(
                         paths,
+                        summary_sink=summary_sink,
                         pre_macc_e0=CFG["premacc_e0"],
                         scenario_id=scenario_id,
                         scenario_params=None,
@@ -2129,6 +2112,10 @@ def main() -> None:
                         prebuilt_config=cfg,
                         prebuilt_universe=universe,
                         prebuilt_run_cache=shared_run_cache,
+                        response_options=response_options,
+                        runtime_config=RunConfiguration.capture(mc_bioenergy_settings(
+                            settings, seed=int(args.seed), sample_id=sample_id,
+                        )),
                     )
 
                     resume_validation = validate_run_for_resume(
@@ -2144,6 +2131,8 @@ def main() -> None:
                         expected_resume_fingerprint=scenario_resume_fingerprint,
                     )
                 solver_meta = (resume_validation.payload or {}).get("solver") or {}
+                status_row['run_id'] = resume_validation.run_id
+                status_row.update(mc_bioenergy_status(resume_validation.payload or {}))
                 solver_status = solver_meta.get("status_code")
                 solver_message = (
                     "validated structured run status"
@@ -2161,7 +2150,7 @@ def main() -> None:
                     )
                     continue
 
-                neg_msg = _validate_nonluc_fast_emissions(run_dir)
+                neg_msg = _validate_nonluc_fast_emissions(run_dir, validation=resume_validation, summary_sink=summary_sink)
                 if neg_msg:
                     invalid_draws += 1
                     status_row["status"] = "invalid_fast_emissions"
@@ -2182,6 +2171,7 @@ def main() -> None:
 
                 emis_gt = _read_global_emissions_2080_gt(
                     emis_path,
+                    summary_sink=summary_sink,
                     year=args.year,
                     unit_scale=args.unit_scale,
                     validation=resume_validation,
@@ -2192,9 +2182,12 @@ def main() -> None:
                         "sample_id": sample_id,
                         "scenario_id": scenario_id,
                         "emissions_2080_gt": emis_gt,
+                        'run_id': resume_validation.run_id, 'resume_fingerprint': scenario_resume_fingerprint,
+                        'design_signature': fingerprint_payload['design_signature'], 'target_year': int(args.year),
                     }
                     row.update(params)
-                    _append_rows_csv([row], samples_path)
+                    write_design_record(run_dir, status_row, fingerprint_payload, [_sample_design_row(row)])
+                    output_buffer.append([row], samples_path)
                     valid_samples += 1
                     status_row["status"] = "valid"
                     status_row["valid_sample_count_after_sample"] = int(valid_samples)
@@ -2214,7 +2207,7 @@ def main() -> None:
                 status_row["message"] = str(exc)
                 print(f"[MC] skip failed draw {scenario_id}: {exc}")
             finally:
-                _append_rows_csv([status_row], status_path)
+                output_buffer.append([status_row], status_path)
                 unit_row = None
                 param_rows = None
                 effects = None
@@ -2223,8 +2216,11 @@ def main() -> None:
                 rows_by_kind = None
                 gc.collect()
     finally:
-        for key, value in cfg_backup.items():
-            CFG[key] = value
+        try:
+            output_buffer.flush()
+        finally:
+            for key, value in cfg_backup.items():
+                CFG[key] = value
 
     _write_run_meta(
         meta_path,

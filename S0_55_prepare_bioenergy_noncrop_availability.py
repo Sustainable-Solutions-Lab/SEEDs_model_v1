@@ -12,6 +12,7 @@ should still be imposed downstream through scenario-specific fractions/caps.
 """
 
 from __future__ import annotations
+from config_paths import get_data_path
 
 import argparse
 import json
@@ -160,27 +161,45 @@ def _latest_window_sum(
     dry_matter_fraction: float,
     tonnes_multiplier: float = 1.0,
     pool: str,
+    component_cols: Sequence[str],
 ) -> pd.DataFrame:
     work = _assign_m49(df, area_to_m49=area_to_m49, name_to_m49=name_to_m49)
-    if work.empty or value_col not in work.columns or year_col not in work.columns:
-        return pd.DataFrame()
+    required = [value_col, year_col, *component_cols]
+    missing = [c for c in required if c not in work]
+    if missing or work.empty:
+        raise ValueError(f"{source_file}: missing resource input columns {missing} or no mapped countries")
     work["year"] = pd.to_numeric(work[year_col], errors="coerce")
     work["value_t"] = pd.to_numeric(work[value_col], errors="coerce") * float(tonnes_multiplier)
-    work = work.dropna(subset=["year", "value_t"])
-    work = work[work["value_t"] > 0].copy()
-    if work.empty:
-        return pd.DataFrame()
+    invalid = (~np.isfinite(work["year"]) | ~np.isfinite(work["value_t"])
+               | work["value_t"].lt(0) | work["year"].mod(1).ne(0)
+               | work[list(component_cols)].isna().any(axis=1))
+    if invalid.any():
+        rows = work.loc[invalid, ["M49_Country_Code", *required]].head(10).to_dict("records")
+        raise ValueError(f"{source_file}: {int(invalid.sum())} invalid or missing resource observations; {rows}")
     work["year"] = work["year"].astype(int)
+    keys = ["M49_Country_Code", *component_cols]
+    duplicate = work.duplicated(keys + ["year"], keep=False)
+    if duplicate.any():
+        rows = work.loc[duplicate, keys + ["year", "value_t"]].head(10).to_dict("records")
+        raise ValueError(f"{source_file}: conflicting or duplicate resource observations; {rows}")
     latest = work.groupby("M49_Country_Code")["year"].transform("max")
     work = work[work["year"] >= latest - 2].copy()
-    grouped = (
-        work.groupby("M49_Country_Code", as_index=False)
-        .agg(
-            gross_availability_t=("value_t", "mean"),
-            source_year_start=("year", "min"),
-            source_year_end=("year", "max"),
-            n_source_rows=("value_t", "size"),
-        )
+    # Separate species/products are additive. Average only the available
+    # annual observations of each component, then sum their annual means.
+    # A component missing in one year is not an observed zero; explicit
+    # zero observations do remain in that component's annual mean.
+    components = work.groupby(keys, as_index=False).agg(
+        component_annual_t=("value_t", "mean"),
+        source_year_start=("year", "min"),
+        source_year_end=("year", "max"),
+        n_source_rows=("year", "size"),
+    )
+    grouped = components.groupby("M49_Country_Code", as_index=False).agg(
+        gross_availability_t=("component_annual_t", "sum"),
+        source_year_start=("source_year_start", "min"),
+        source_year_end=("source_year_end", "max"),
+        n_source_rows=("n_source_rows", "sum"),
+        n_components=("component_annual_t", "size"),
     )
     grouped["resource_available_tdm"] = grouped["gross_availability_t"] * float(dry_matter_fraction)
     grouped["source_file"] = source_file
@@ -199,15 +218,37 @@ def _read_agroprocessing(path: Path, *, area_to_m49: Mapping[int, str], name_to_
             raw = raw.iloc[header + 1 :].copy()
             raw.columns = cols
     value_col = "Total (tonnes)"
+    # This source already includes the coffee/cocoa/oilpalm component in
+    # its Bran column. Reconcile overlapping observations before aggregation
+    # instead of counting the same component again as another source pool.
+    supplemental_path = path.with_name("Coffee cocoa and oilpalm residues.csv")
+    supplemental = pd.read_csv(supplemental_path, low_memory=False)
+    raw = _assign_m49(raw, area_to_m49=area_to_m49, name_to_m49=name_to_m49)
+    supplemental = _assign_m49(supplemental, area_to_m49=area_to_m49, name_to_m49=name_to_m49)
+    keys = ["M49_Country_Code", "Item", "Year"]
+    raw["Year"] = pd.to_numeric(raw["Year"], errors="raise")
+    supplemental["Year"] = pd.to_numeric(supplemental["Year"], errors="raise")
+    raw["Bran (tonnes)"] = pd.to_numeric(raw["Bran (tonnes)"], errors="raise")
+    overlap = supplemental.merge(raw[keys + ["Bran (tonnes)"]], on=keys,
+                                 how="left", validate="one_to_one", indicator=True)
+    present = overlap["_merge"].eq("both")
+    estimated = "Estimated residue production (tonnes/year)"
+    mismatch = present & ~np.isclose(overlap[estimated], overlap["Bran (tonnes)"], rtol=1e-10, atol=1e-6)
+    if mismatch.any():
+        rows = overlap.loc[mismatch, keys + [estimated, "Bran (tonnes)"]].head(10).to_dict("records")
+        raise ValueError(f"Overlapping agroprocessing sources disagree; {rows}")
+    extra = overlap.loc[~present, keys + [estimated]].rename(columns={estimated: value_col})
+    raw = pd.concat([raw, extra], ignore_index=True)
     return _latest_window_sum(
         raw,
         value_col=value_col,
         year_col="Year",
-        source_file=path.name,
+        source_file=path.name + "; unique observations from " + supplemental_path.name,
         area_to_m49=area_to_m49,
         name_to_m49=name_to_m49,
         dry_matter_fraction=0.88,
         pool="processing_residue_pool",
+        component_cols=["Item"],
     )
 
 
@@ -222,6 +263,7 @@ def _pool_tables(raw_dir: Path, *, area_to_m49: Mapping[int, str], name_to_m49: 
         name_to_m49=name_to_m49,
         dry_matter_fraction=0.85,
         pool="wood_residue_pool",
+        component_cols=["Item"],
     )
     tables["manure_pool"] = _latest_window_sum(
         pd.read_csv(raw_dir / "Manure.csv", low_memory=False),
@@ -232,6 +274,7 @@ def _pool_tables(raw_dir: Path, *, area_to_m49: Mapping[int, str], name_to_m49: 
         name_to_m49=name_to_m49,
         dry_matter_fraction=1.0,
         pool="manure_pool",
+        component_cols=["Item"],
     )
     tables["bagasse_pool"] = _latest_window_sum(
         pd.read_csv(raw_dir / "Sugarcane bagase.csv", low_memory=False),
@@ -243,19 +286,10 @@ def _pool_tables(raw_dir: Path, *, area_to_m49: Mapping[int, str], name_to_m49: 
         dry_matter_fraction=0.50,
         tonnes_multiplier=1000.0,
         pool="bagasse_pool",
+        component_cols=[],  # One explicitly named sugarcane-bagasse component.
     )
     processing_parts = [
         _read_agroprocessing(raw_dir / "Agroprocessing residues.csv", area_to_m49=area_to_m49, name_to_m49=name_to_m49),
-        _latest_window_sum(
-            pd.read_csv(raw_dir / "Coffee cocoa and oilpalm residues.csv", low_memory=False),
-            value_col="Estimated residue production (tonnes/year)",
-            year_col="Year",
-            source_file="Coffee cocoa and oilpalm residues.csv",
-            area_to_m49=area_to_m49,
-            name_to_m49=name_to_m49,
-            dry_matter_fraction=0.88,
-            pool="processing_residue_pool",
-        ),
         _latest_window_sum(
             pd.read_csv(raw_dir / "Fish processing byproducts.csv", low_memory=False),
             value_col="By-product production (tons DM/year)",
@@ -265,6 +299,7 @@ def _pool_tables(raw_dir: Path, *, area_to_m49: Mapping[int, str], name_to_m49: 
             name_to_m49=name_to_m49,
             dry_matter_fraction=1.0,
             pool="processing_residue_pool",
+            component_cols=["SPECIES_CODE", "AREA"],
         ),
         _latest_window_sum(
             pd.read_csv(raw_dir / "Meat processing residues.csv", low_memory=False),
@@ -275,6 +310,7 @@ def _pool_tables(raw_dir: Path, *, area_to_m49: Mapping[int, str], name_to_m49: 
             name_to_m49=name_to_m49,
             dry_matter_fraction=0.30,
             pool="processing_residue_pool",
+            component_cols=["Item"],
         ),
         _latest_window_sum(
             pd.read_csv(raw_dir / "Poultry slaughterhouse residues.csv", low_memory=False),
@@ -285,6 +321,7 @@ def _pool_tables(raw_dir: Path, *, area_to_m49: Mapping[int, str], name_to_m49: 
             name_to_m49=name_to_m49,
             dry_matter_fraction=0.30,
             pool="processing_residue_pool",
+            component_cols=["Item"],
         ),
     ]
     processing = pd.concat([x for x in processing_parts if not x.empty], ignore_index=True)
@@ -363,6 +400,7 @@ def _allocate_pool(
                 "allocation_pool": row.get("allocation_pool", ""),
                 "allocation_share": share,
                 "source_file": row.get("source_file", ""),
+                "aggregation_basis": "sum_of_component_annual_means",
                 "source_year_start": int(row.get("source_year_start", 0)),
                 "source_year_end": int(row.get("source_year_end", 0)),
                 "n_source_rows": int(row.get("n_source_rows", 0)),
@@ -377,7 +415,7 @@ def build_availability(args: argparse.Namespace) -> Tuple[pd.DataFrame, pd.DataF
     raw_dir = Path(args.raw_omd_dir) if args.raw_omd_dir else input_base / "Bioenergy" / "raw_omd"
     if args.download_omd:
         _download_omd_files(raw_dir, REQUIRED_OMD_FILES)
-    dict_xlsx = Path(args.dict_xlsx) if args.dict_xlsx else Path(get_src_base()) / "dict_v3.xlsx"
+    dict_xlsx = Path(args.dict_xlsx) if args.dict_xlsx else Path(get_data_path('dict_v3_path'))
     profile_csv = Path(args.profile_csv) if args.profile_csv else input_base / "Bioenergy" / "bioenergy_country_profiles.csv"
     area_to_m49, name_to_m49, m49_to_name = _country_maps(dict_xlsx)
     pools = _pool_tables(raw_dir, area_to_m49=area_to_m49, name_to_m49=name_to_m49)
@@ -418,6 +456,7 @@ def build_availability(args: argparse.Namespace) -> Tuple[pd.DataFrame, pd.DataF
         manure["country_name"] = manure["M49_Country_Code"].map(m49_to_name).fillna("")
         manure["allocation_share"] = 1.0
         manure["source"] = f"{OMD_DOI}; {OMD_PAPER_DOI}"
+        manure["aggregation_basis"] = "sum_of_component_annual_means"
         manure["notes"] = "OMD manure production in tonnes dry matter per year."
         frames.append(manure)
     bagasse = pools["bagasse_pool"].copy()
@@ -427,6 +466,7 @@ def build_availability(args: argparse.Namespace) -> Tuple[pd.DataFrame, pd.DataF
         bagasse["country_name"] = bagasse["M49_Country_Code"].map(m49_to_name).fillna("")
         bagasse["allocation_share"] = 1.0
         bagasse["source"] = f"{OMD_DOI}; {OMD_PAPER_DOI}"
+        bagasse["aggregation_basis"] = "sum_of_component_annual_means"
         bagasse["notes"] = "OMD sugarcane bagasse gross availability; converted from 1000 tonnes with dry matter fraction 0.50."
         frames.append(bagasse)
 
@@ -446,6 +486,7 @@ def build_availability(args: argparse.Namespace) -> Tuple[pd.DataFrame, pd.DataF
         "allocation_pool",
         "allocation_share",
         "source_file",
+        "aggregation_basis",
         "source_year_start",
         "source_year_end",
         "n_source_rows",
@@ -472,12 +513,12 @@ def build_availability(args: argparse.Namespace) -> Tuple[pd.DataFrame, pd.DataF
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    default_input = Path(get_input_base()) / "Bioenergy"
+    default_input = Path(get_data_path('bioenergy'))
     parser.add_argument("--raw-omd-dir", default=str(default_input / "raw_omd"))
     parser.add_argument("--output-csv", default=str(default_input / "bioenergy_noncrop_resource_availability_country.csv"))
     parser.add_argument("--diagnostics-csv", default=str(default_input / "bioenergy_noncrop_resource_availability_diagnostics.csv"))
     parser.add_argument("--profile-csv", default=str(default_input / "bioenergy_country_profiles.csv"))
-    parser.add_argument("--dict-xlsx", default=str(Path(get_src_base()) / "dict_v3.xlsx"))
+    parser.add_argument("--dict-xlsx", default=get_data_path('dict_v3_path'))
     parser.add_argument("--download-omd", action="store_true")
     return parser.parse_args(argv)
 

@@ -22,7 +22,7 @@ Data flow:
 Key data sources:
   - Historical production: Production_Crops_Livestock_E_All_Data_NOFLAG.csv.
   - Historical emissions: Emissions_crops_E_All_Data_NOFLAG.csv.
-  - Parameters: Code/src/GCE_parameters.xlsx (GCE_parameters sheet).
+  - Parameters: Code/input/Model_config/GCE_parameters.xlsx (GCE_parameters sheet).
   - dict_v3: Item-name mapping and M49 country filtering.
 """
 
@@ -34,8 +34,6 @@ import os
 import sys
 import builtins
 from runtime_data_cache import read_excel_cached, read_csv_cached
-
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', '..', 'src'))
 
 from config_paths import get_input_base, get_src_base
 
@@ -850,7 +848,8 @@ class CropEmissionsCalculator:
     def compute_synthetic_fert_n2o(self,
                                   fert_df: pd.DataFrame,
                                   year: int,
-                                  scenario_params: Optional[Dict] = None) -> pd.DataFrame:
+                                  scenario_params: Optional[Dict] = None,
+                                  fertilizer_inputs: Optional[List[pd.DataFrame]] = None) -> pd.DataFrame:
         """
         Calculate future N2O emissions from synthetic fertilizers.
         
@@ -886,9 +885,6 @@ class CropEmissionsCalculator:
         ef_df = self._get_parameter_matrix(process_display, "Emission factor", year, value_col='ef')
         work = self._merge_parameter(work, fert_rate_df, 'fert_rate')
         work = self._merge_parameter(work, ef_df, 'ef')
-        work = work.dropna(subset=['fert_rate', 'ef'])
-        if work.empty:
-            return self._standardize_results([])
 
         if scenario_params and 'fertilizer_rate_multiplier' in scenario_params:
             fert_mult_dict = scenario_params['fertilizer_rate_multiplier']
@@ -907,6 +903,13 @@ class CropEmissionsCalculator:
                         fert_mult = fert_mult_dict.get((country, 'All', year), 1.0)
                 fert_mults.append(fert_mult)
             work['fert_rate'] = work['fert_rate'].to_numpy(dtype=float) * np.asarray(fert_mults, dtype=float)
+
+        fert_absolute = (scenario_params or {}).get('fertilizer_efficiency_absolute_by')
+        if fert_absolute:
+            work['fert_rate'] = [
+                fert_absolute.get((m49, item, year), fert_absolute.get((country, item, year), rate))
+                for m49, country, item, rate in zip(work['M49_norm'], work['country'], work['Item_Emis'], work['fert_rate'])
+            ]
 
         if scenario_params:
             adjusted_ef = []
@@ -945,6 +948,13 @@ class CropEmissionsCalculator:
                 adjusted_ef.append(ef_val)
             work['ef'] = np.asarray(adjusted_ef, dtype=float)
 
+        work = work.dropna(subset=['fert_rate', 'ef'])
+        if fertilizer_inputs is not None:
+            activity = work[['M49_Country_Code', 'Item', 'area_ha', 'fert_rate', 'ef']].rename(columns={
+                'Item': 'commodity', 'area_ha': 'crop_area_ha', 'fert_rate': 'fertilizer_efficiency_kgN_per_ha',
+                'ef': 'ef_kg_n2o_per_kg_n'}).assign(year=int(year))
+            activity['fertilizer_n_input_t'] = activity.crop_area_ha * activity.fertilizer_efficiency_kgN_per_ha / 1000.
+            fertilizer_inputs.append(activity)
         work['N2O_kt'] = (work['area_ha'] * work['fert_rate'] * work['ef']) / 1e6
         result_df = pd.DataFrame({
             'M49_Country_Code': work['M49_Country_Code'],
@@ -1220,7 +1230,8 @@ class CropEmissionsCalculator:
                             production_df: pd.DataFrame,
                             harvest_area_df: pd.DataFrame,
                             years: List[int],
-                            scenario_params: Optional[Dict] = None) -> Dict[str, pd.DataFrame]:
+                            scenario_params: Optional[Dict] = None,
+                            fertilizer_inputs: Optional[List[pd.DataFrame]] = None) -> Dict[str, pd.DataFrame]:
         """
         Run the full crop emissions calculation.
         
@@ -1284,7 +1295,7 @@ class CropEmissionsCalculator:
                         all_results.setdefault('Rice cultivation', []).append(rice)
                     
                     # 4. Synthetic fertilizers N2O
-                    fert = self.compute_synthetic_fert_n2o(area_year, year, scenario_params)
+                    fert = self.compute_synthetic_fert_n2o(area_year, year, scenario_params, fertilizer_inputs)
                     if not fert.empty:
                         all_results.setdefault('Synthetic fertilizers', []).append(fert)
         
@@ -1306,7 +1317,8 @@ def run_crop_emissions(production_df: pd.DataFrame,
                       dict_v3_path: str,
                       hist_emissions_crop_path: str,
                       fertilizer_efficiency_path: Optional[str] = None,
-                      scenario_params: Optional[Dict] = None) -> Dict[str, pd.DataFrame]:
+                      scenario_params: Optional[Dict] = None,
+                      fertilizer_inputs: Optional[List[pd.DataFrame]] = None) -> Dict[str, pd.DataFrame]:
     """
     Main function: run crop emissions calculations.
     
@@ -1334,7 +1346,8 @@ def run_crop_emissions(production_df: pd.DataFrame,
         production_df=production_df,
         harvest_area_df=harvest_area_df,
         years=years,
-        scenario_params=scenario_params
+        scenario_params=scenario_params,
+        fertilizer_inputs=fertilizer_inputs
     )
 
 

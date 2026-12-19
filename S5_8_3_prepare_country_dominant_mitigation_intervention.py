@@ -13,6 +13,7 @@ draft.  A global-system metric is available as an explicit leakage/trade
 sensitivity diagnostic; it is never substituted silently.
 """
 from __future__ import annotations
+from config_paths import workflow_output
 
 import argparse
 import hashlib
@@ -25,11 +26,13 @@ from typing import Dict, Iterable, Mapping, Optional, Sequence, Tuple
 import numpy as np
 import pandas as pd
 
+from config_paths import get_code_root, get_results_base, require_results_child
 
-CODE_ROOT = Path(__file__).resolve().parents[2]
+
+CODE_ROOT = Path(get_code_root())
 ALLOWED_OUTPUT_ROOT = (CODE_ROOT / "output").resolve()
-DEFAULT_INPUT_DIR = ALLOWED_OUTPUT_ROOT / "Country_Strategy_Map_Sensitivity" / "merged"
-DEFAULT_OUTPUT_DIR = ALLOWED_OUTPUT_ROOT / "Country_Dominant_Mitigation_Intervention"
+DEFAULT_INPUT_DIR = workflow_output('s58') / 'merged'
+DEFAULT_OUTPUT_DIR = workflow_output('s58_prepare')
 
 USABLE_RUN_STATUSES = frozenset({"ok", "resumed"})
 EXPECTED_STRATEGY_KINDS: Tuple[str, ...] = (
@@ -137,24 +140,9 @@ def _as_bool(series: pd.Series) -> pd.Series:
     )
 
 
-def _is_within(path: Path, parent: Path) -> bool:
-    try:
-        path.relative_to(parent)
-        return True
-    except ValueError:
-        return False
-
-
 def ensure_output_child(path: Path) -> Path:
-    resolved = Path(path).expanduser().resolve()
-    if resolved == ALLOWED_OUTPUT_ROOT or not _is_within(
-        resolved, ALLOWED_OUTPUT_ROOT
-    ):
-        raise ValueError(
-            "Figure 3d output must be a strict child of Code/output; "
-            f"got {resolved}"
-        )
-    return resolved
+    """Use the shared local-output policy while retaining explicit Code/output targets."""
+    return require_results_child(path, legacy_output_root=ALLOWED_OUTPUT_ROOT)
 
 
 def _sha256(path: Path) -> str:

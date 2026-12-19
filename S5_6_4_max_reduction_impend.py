@@ -8,6 +8,8 @@ away from its reduction endpoint and reruns the model. The first feasible run
 is recorded as the feasible maximum-reduction incumbent.
 """
 from __future__ import annotations
+from response_identity import guard_summary_replacement, validate_response_output_identity
+from model_response import resolve_model_options
 
 import argparse
 import copy
@@ -26,62 +28,9 @@ import S5_4_1_monte_carlo_full_variables as fullmc
 import S5_6_1_max_emission_reduction_potential as maxred
 
 
-CONFIG: Dict[str, object] = {
-    "year": 2080,
-    "output_dir": "",  # empty -> <NZF_OUTPUT_DIR>/Max_Emission_Reduction_Impend
-    "runs_subdir": "runs",
-    "scenario_prefix": "S5_6_4_IMPEND",
-    "nutrition_profile_sheet": "low_land_new",
-    "mc_sheet_prefer": "MC_effect_low_land_new",
-    "aggregate_non_ef": False,
-    "eligible_kinds": list(maxred.MAX_REDUCTION_KIND_ORDER),
-    "endpoint_u_by_kind": copy.deepcopy(maxred.CONFIG.get("endpoint_u_by_kind", {}) or {}),
-    "unknown_kind_u": 0.5,
-    "step_u": 0.01,
-    "max_attempts": 500,
-    "relax_order": "sheet",  # sheet | kind_order
-    "resume": False,
-    "clear_existing_run_dirs_when_no_resume": False,
-    "stop_on_error": False,
-    "continue_after_statuses": [
-        "infeasible",
-        "nonoptimal",
-        "precheck_failed",
-        "invalid_fast_emissions",
-        "invalid_market_balance",
-    ],
-    "dry_run": False,
-    "fast_emis_only": False,
-    "validate_fast_nonluc_emissions": True,
-    "validate_market_balance": True,
-    "market_gap_max_rate": 0.10,
-    "baseline_summary_csv": "",
-    "baseline_scenario_id": "S5_6_BASE",
-    "sampling": {
-        **copy.deepcopy(fullmc.CONFIG.get("sampling", {}) or {}),
-        "method": "endpoint",
-        "scope": "row",
-        "shuffle": False,
-        "quantile_bounds": (0.0, 1.0),
-    },
-    "override_cfg": {
-        **copy.deepcopy(maxred.CONFIG.get("override_cfg", {}) or {}),
-        "nutrition_profile_sheet": "low_land_new",
-        "cost_calculation_method": "unit_cost",
-        "debug_level": 0,
-        "batch_mode": False,
-        "linear_enable_infeasible_iis": False,
-        "linear_enable_violation_iis": False,
-        "linear_enable_output_diagnostics": True,
-        "linear_enable_verbose_logging": False,
-        "max_slack_rate": 0.1,
-        "max_shortage_slack_rate": 0.1,
-        "max_excess_slack_rate": 0.1,
-        "market_gap_max_rate": 0.10,
-        "domestic_supply_simulation_mode": "hard_equation",
-        "supply_curtailment_enabled": False,
-    },
-}
+from run_settings import workflow_config
+
+CONFIG = workflow_config("S5_6_4_max_reduction_impend")
 
 
 def _default_output_dir() -> Path:
@@ -652,11 +601,14 @@ def _clear_scenario_dir(scenario_dir: Path, runs_dir: Path) -> None:
     if not str(scenario_resolved).startswith(str(runs_resolved)):
         raise RuntimeError(f"Refuse to clear path outside runs root: {scenario_resolved}")
     if scenario_dir.exists():
+        validate_response_output_identity(scenario_dir, resolve_model_options(CFG))
         shutil.rmtree(scenario_dir)
 
 
-def _can_resume_attempt(plan: maxred.ScenarioPlan, scenario_dir: Path) -> bool:
-    if not maxred._can_resume(plan, scenario_dir):
+def _can_resume_attempt(plan: maxred.ScenarioPlan, scenario_dir: Path, *, expected_resume_fingerprint=None,
+                        expected_design_rows=None) -> bool:
+    if not maxred._can_resume(plan, scenario_dir, expected_resume_fingerprint=expected_resume_fingerprint,
+                             expected_design_rows=expected_design_rows):
         return False
     if not bool(getattr(plan, "fast_emis_only", True)) and not (scenario_dir / "cost_summary.csv").exists():
         return False
@@ -691,12 +643,20 @@ def _run_attempt(
         status["run_status"] = "dry_run"
         return status
 
-    if bool(cfg.get("resume", True)) and _can_resume_attempt(plan, scenario_dir):
+    design_rows = maxred._strategy_design_rows(plan, param_rows, shared_universe)
+    payload = maxred._scenario_resume_payload(plan, param_rows, design_rows, cfg, paths, shared_cfg)
+    status['resume_fingerprint'] = maxred.build_resume_fingerprint(payload)
+    status['design_signature'] = payload['design_signature']
+    status['target_year'] = int(cfg.get('year', 2080) or 2080)
+    if bool(cfg.get("resume", True)) and _can_resume_attempt(
+        plan, scenario_dir, expected_resume_fingerprint=status['resume_fingerprint'],
+        expected_design_rows=design_rows,
+    ):
         status["run_status"] = "resumed"
         status = maxred._finalize_status_from_outputs(status, scenario_dir, cfg)
         if status["run_status"] == "ok":
             status["run_status"] = "resumed"
-        return status
+        return maxred._bind_design_to_run(status, design_rows, payload, scenario_dir)[0]
 
     if not bool(cfg.get("resume", True)) and bool(cfg.get("clear_existing_run_dirs_when_no_resume", False)):
         _clear_scenario_dir(scenario_dir, runs_dir)
@@ -715,11 +675,13 @@ def _run_attempt(
             use_linear=True,
             fast_emis_only=bool(cfg.get("fast_emis_only", True)),
             fast_emis_year=int(cfg.get("year", 2080) or 2080),
+            resume_fingerprint=status['resume_fingerprint'],
             prebuilt_config=shared_cfg,
             prebuilt_universe=shared_universe,
             prebuilt_run_cache=shared_run_cache,
         )
         status["scenario_dir"] = str(outdir)
+        scenario_dir = Path(outdir)
         status = maxred._finalize_status_from_outputs(status, Path(outdir), cfg)
     except MCPrecheckFailed as exc:
         status["run_status"] = "precheck_failed"
@@ -731,7 +693,7 @@ def _run_attempt(
         status["error_message"] = str(exc)
         if bool(cfg.get("stop_on_error", False)):
             raise
-    return status
+    return maxred._bind_design_to_run(status, design_rows, payload, scenario_dir)[0]
 
 
 def parse_args(argv: Optional[Iterable[str]] = None) -> argparse.Namespace:

@@ -16,11 +16,13 @@ The runner supports three execution modes:
 ``exact``
     Run the full nine-measure Shapley design (512 evaluations per panel).
 
-Persistent runtime output is rejected unless it is a child of ``Code/output``.
+Persistent runtime output follows the configured results root; explicit legacy ``Code/output`` targets remain supported.
 The source tree is used only for code and is never a result destination.
 """
 
 from __future__ import annotations
+from run_settings import settings as get_setting
+from config_paths import workflow_output
 
 import argparse
 import copy
@@ -37,10 +39,12 @@ from typing import Dict, Iterable, List, Mapping, MutableMapping, Optional, Sequ
 
 import pandas as pd
 
+from config_paths import get_code_root, get_results_base, require_results_child
 
-CODE_ROOT = Path(__file__).resolve().parents[2]
+
+CODE_ROOT = Path(get_code_root())
 ALLOWED_OUTPUT_ROOT = (CODE_ROOT / "output").resolve()
-DEFAULT_OUTPUT_ROOT = ALLOWED_OUTPUT_ROOT / "Bioenergy_Scenario_MACC"
+DEFAULT_OUTPUT_ROOT = workflow_output('s59')
 PLOT_SCRIPT = Path(__file__).resolve().with_name("SP_M3a_Figure_macc_stock_v3.1.py")
 
 COST_DATABASE_VERSION = "v2.0-2026-09-04"
@@ -115,24 +119,10 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _is_within(path: Path, parent: Path) -> bool:
-    try:
-        path.relative_to(parent)
-        return True
-    except ValueError:
-        return False
-
-
 def resolve_output_root(raw: object) -> Path:
-    """Return a safe experiment directory strictly below ``Code/output``."""
-
-    output_root = Path(str(raw or DEFAULT_OUTPUT_ROOT)).expanduser().resolve()
-    if output_root == ALLOWED_OUTPUT_ROOT or not _is_within(output_root, ALLOWED_OUTPUT_ROOT):
-        raise ValueError(
-            "Figure 3 full-chain output must be a child directory of "
-            f"{ALLOWED_OUTPUT_ROOT}; got {output_root}"
-        )
-    return output_root
+    """Resolve an experiment under the configured results root or legacy Code/output."""
+    target = Path(str(raw)) if raw else workflow_output('s59')
+    return require_results_child(target, legacy_output_root=ALLOWED_OUTPUT_ROOT)
 
 
 def parse_cases(raw: object) -> Tuple[PanelCase, ...]:
@@ -773,7 +763,8 @@ def _write_run_manifest(
         "mode": mode,
         "cases": [case.scenario for case in cases],
         "output_root": str(output_root),
-        "allowed_output_root": str(ALLOWED_OUTPUT_ROOT),
+        "legacy_output_root": str(ALLOWED_OUTPUT_ROOT),
+        "output_policy": "configured results root or explicit legacy Code/output child",
         "threads": int(args.threads),
         "resume": bool(args.resume),
         "input_audit": bool(args.input_audit),
@@ -795,31 +786,32 @@ def _write_run_manifest(
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
+    defaults = get_setting("workflows","S5_9")
     parser.add_argument("--output-root", default=str(DEFAULT_OUTPUT_ROOT))
-    parser.add_argument("--mode", choices=("preflight", "quick", "exact"), default="preflight")
-    parser.add_argument("--cases", default="low,medium,high")
-    parser.add_argument("--threads", type=int, default=4)
-    parser.add_argument("--resume", action=argparse.BooleanOptionalAction, default=True)
-    parser.add_argument("--stop-on-error", action=argparse.BooleanOptionalAction, default=True)
-    parser.add_argument("--input-audit", action=argparse.BooleanOptionalAction, default=True)
-    parser.add_argument("--module-smoke", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--mode", choices=("preflight", "quick", "exact"), default=defaults["mode"])
+    parser.add_argument("--cases", default=get_setting("slurm","bioenergy_cases"))
+    parser.add_argument("--threads", type=int, default=defaults["threads"])
+    parser.add_argument("--resume", action=argparse.BooleanOptionalAction, default=defaults["resume"])
+    parser.add_argument("--stop-on-error", action=argparse.BooleanOptionalAction, default=defaults["stop_on_error"])
+    parser.add_argument("--input-audit", action=argparse.BooleanOptionalAction, default=defaults["input_audit"])
+    parser.add_argument("--module-smoke", action=argparse.BooleanOptionalAction, default=defaults["module_smoke"])
     parser.add_argument(
         "--solver-smoke",
         action=argparse.BooleanOptionalAction,
-        default=False,
+        default=defaults["solver_smoke"],
         help="Run an additional three-case full-regression smoke before S5.7.",
     )
-    parser.add_argument("--plot", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--plot", action=argparse.BooleanOptionalAction, default=defaults["plot"])
     parser.add_argument(
         "--cdr-target",
         action="append",
         type=float,
-        default=[],
+        default=defaults["cdr_target"],
         help="Optional residual-emissions target in Gt CO2e/yr. Repeat for multiple targets.",
     )
     parser.add_argument(
         "--cdr-land-price-grid",
-        default="",
+        default=defaults["cdr_land_price_grid"],
         help="Optional comma-separated land carbon price grid passed to S5_7_3.",
     )
     return parser

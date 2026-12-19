@@ -23,17 +23,20 @@ Output:
   - /mnt/data/EF_recalculated_filled_2000_2022_final_v4.csv
     Columns: M49, Area, Item, Process, Species, Unit, Y2000..Y2022
 """
+from config_paths import get_data_path
 
 import sys
 from itertools import product
 import numpy as np
 import pandas as pd
+from pathlib import Path
+from config_paths import get_src_base
 
 # Hard-coded paths
-EMIS_CSV  = "../../input/Emission/Emissions_livestock_E_All_Data_NOFLAG.csv"
-ENV_CSV   = "../../input/Manure_Stock/Environment_LivestockManure_E_All_Data_NOFLAG.csv"
-DICT_XLSX = "../../src/dict_v3.xlsx"
-OUT_CSV   = "../../src/retired_and_raw/EF_recalculated_filled_2000_2022_livestock.csv"
+EMIS_CSV  = "input/Emission/Emissions_livestock_E_All_Data_NOFLAG.csv"
+ENV_CSV   = "input/Manure_Stock/Environment_LivestockManure_E_All_Data_NOFLAG.csv"
+DICT_XLSX = get_data_path('dict_v3_path')
+OUT_CSV   = get_data_path('ef_recalculated_filled_2000_2022_livestock_csv')
 
 # helpers: IO/cols
 def pick_cols(cols):

@@ -20,6 +20,10 @@ import numpy as np
 import pandas as pd
 
 from model_run_status import normalize_solver_status
+from bioenergy_resource_contract import (allocate_shared_resource_limits, validate_unique_resource_rows,
+    collapse_resource_pool_rows)
+from bioenergy_physical_contract import (energy_basis_series, validate_physical_parameters,
+    usable_energy_gj_per_tdm, validate_aggregation_energy_basis)
 from S1_0_schema import Universe
 try:
     from runtime_data_cache import read_csv_cached, read_excel_cached
@@ -34,6 +38,10 @@ except ImportError:
 
 
 COUNTRY_COMM_YEAR = Tuple[str, str, int]
+RESOURCE_POOL_ALLOCATION_COLUMNS = [
+    'resource_pool_allocation_share', 'resource_pool_capacity_tdm',
+    'allocated_eligible_land_ha', 'allocated_cropland_target_ha',
+]
 
 RESIDUE_QUALITY_COLUMNS = [
     "residue_carbon_pct",
@@ -76,6 +84,7 @@ DETAIL_COLUMNS = [
     "model_commodity",
     "market_link",
     "energy_basis",
+    "upstream_primary_energy_gj_per_tdm",
     "energy_target_tj",
     "feedstock_demand_t",
     "feedstock_demand_tdm",
@@ -95,7 +104,9 @@ DETAIL_COLUMNS = [
     "resource_gap_tdm",
     "unmet_energy_tj",
     "resource_use_ratio",
+    *RESOURCE_POOL_ALLOCATION_COLUMNS,
     "resource_status",
+    "solver_supply_control",
     "yield_tdm_per_ha",
     "eligible_land_area_ha",
     "energy_crop_area_target_ha",
@@ -182,6 +193,7 @@ P1_NUMERIC_COLUMNS = [
     "resource_gap_tdm",
     "unmet_energy_tj",
     "resource_use_ratio",
+    *RESOURCE_POOL_ALLOCATION_COLUMNS,
     "yield_tdm_per_ha",
     "eligible_land_area_ha",
     "land_requirement_ha",
@@ -240,17 +252,33 @@ DEDICATED_ENERGY_CROP_CATEGORIES = {
 class BioenergyBundle:
     scenario: str
     historical_detail: pd.DataFrame = field(default_factory=lambda: pd.DataFrame(columns=DETAIL_COLUMNS))
+    historical_reference_audit: pd.DataFrame = field(default_factory=pd.DataFrame)
+    historical_reference_identity: dict = field(default_factory=dict)
+    quantity_basis_audit: pd.DataFrame = field(default_factory=pd.DataFrame)
+    joint_residue_ledger: pd.DataFrame = field(default_factory=pd.DataFrame)
+    residue_boundary_audit: pd.DataFrame = field(default_factory=pd.DataFrame)
+    residue_mix_audit: pd.DataFrame = field(default_factory=pd.DataFrame)
+    wood_energy_conversion_audit: pd.DataFrame = field(default_factory=pd.DataFrame)
+    wood_physical_ledger: pd.DataFrame = field(default_factory=pd.DataFrame)
+    wood_allocation_audit: pd.DataFrame = field(default_factory=pd.DataFrame)
+    noncrop_activity_audit: pd.DataFrame = field(default_factory=pd.DataFrame)
     scenario_detail: pd.DataFrame = field(default_factory=lambda: pd.DataFrame(columns=DETAIL_COLUMNS))
     crop_demand_by_country_comm_year: Dict[COUNTRY_COMM_YEAR, float] = field(default_factory=dict)
     historical_crop_demand_by_country_comm_year: Dict[COUNTRY_COMM_YEAR, float] = field(default_factory=dict)
     historical_crop_base_by_country_comm: Dict[Tuple[str, str], float] = field(default_factory=dict)
     energy_balance: pd.DataFrame = field(default_factory=pd.DataFrame)
     resource_balance: pd.DataFrame = field(default_factory=pd.DataFrame)
+    resource_pool_audit: pd.DataFrame = field(default_factory=pd.DataFrame)
     target_feasibility: pd.DataFrame = field(default_factory=pd.DataFrame)
     emissions_handoff: pd.DataFrame = field(default_factory=pd.DataFrame)
+    beccs_storage_audit: pd.DataFrame = field(default_factory=pd.DataFrame)
+    beccs_source_identity: dict = field(default_factory=dict)
+    geological_storage_accounts: Any = None
     land_handoff: pd.DataFrame = field(default_factory=pd.DataFrame)
     residue_management_handoff: pd.DataFrame = field(default_factory=pd.DataFrame)
     coproduct_feed_handoff: pd.DataFrame = field(default_factory=pd.DataFrame)
+    coproduct_process_audit: pd.DataFrame = field(default_factory=pd.DataFrame)
+    coproduct_source_identity: dict = field(default_factory=dict)
     residue_feed_competition_handoff: pd.DataFrame = field(default_factory=pd.DataFrame)
     energy_crop_land_requirement_by_country_year: Dict[Tuple[str, int], float] = field(default_factory=dict)
     crop_residue_management_multiplier: Dict[Tuple[str, str, str, int], float] = field(default_factory=dict)
@@ -446,6 +474,7 @@ def load_feedstock_parameters(path: Optional[str]) -> pd.DataFrame:
     _copy_alias(df, "source", ["source_url", "reference"], "")
     _copy_alias(df, "notes", ["comment"], "")
 
+    validate_physical_parameters(df)
     df["feedstock"] = df["feedstock"].fillna("").astype(str).str.strip()
     df = df[df["feedstock"] != ""].copy()
     df["feedstock_category"] = df["feedstock_category"].fillna("").astype(str).str.strip().str.lower()
@@ -466,9 +495,6 @@ def load_feedstock_parameters(path: Optional[str]) -> pd.DataFrame:
         *[(q_col, np.nan) for q_col in RESIDUE_QUALITY_COLUMNS],
     ]:
         df[col] = pd.to_numeric(df[col], errors="coerce").fillna(default)
-    df["conversion_efficiency"] = df["conversion_efficiency"].clip(lower=0.0, upper=1.0)
-    df["dry_matter_fraction"] = df["dry_matter_fraction"].clip(lower=1e-9, upper=1.0)
-    df["sustainable_fraction"] = df["sustainable_fraction"].clip(lower=0.0, upper=1.0)
     inferred_market = df["model_commodity"].ne("") & df["feedstock_category"].isin(
         {"crop", "food_crop", "feed_crop", "conventional_crop", "first_generation_crop"}
     )
@@ -484,8 +510,9 @@ def _normalize_demand_rows(
     *,
     universe: Universe,
     default_scenario: str,
+    prepared: Optional[pd.DataFrame] = None,
 ) -> pd.DataFrame:
-    raw = _read_table(path)
+    raw = _read_table(path) if prepared is None else prepared
     if raw.empty:
         return pd.DataFrame()
     df = raw.copy()
@@ -530,6 +557,7 @@ def _normalize_demand_rows(
     _copy_alias(df, "notes", ["comment"], "")
 
     df["scenario"] = df["scenario"].fillna(default_scenario).astype(str).str.strip()
+    validate_physical_parameters(df)
     df["feedstock"] = df["feedstock"].fillna("").astype(str).str.strip()
     df["year"] = pd.to_numeric(df["year"], errors="coerce")
     df = df[(df["feedstock"] != "") & df["year"].notna()].copy()
@@ -571,7 +599,8 @@ def _normalize_demand_rows(
         "residue_feed_competition_tdm",
     ]:
         df[col] = pd.to_numeric(df[col], errors="coerce")
-    df["share"] = df["share"].fillna(1.0).clip(lower=0.0)
+    df["share"] = df["share"].fillna(1.0)
+    df["energy_basis"] = energy_basis_series(df)
     df["parent_commodity"] = df["parent_commodity"].fillna("").astype(str).str.strip()
     df["coproduct_feed_commodity"] = df["coproduct_feed_commodity"].fillna("").astype(str).str.strip()
     return df
@@ -613,6 +642,7 @@ def _normalize_resource_rows(
     _copy_alias(df, "notes", ["comment"], "")
 
     df["scenario"] = df["scenario"].fillna(default_scenario).astype(str).str.strip()
+    validate_physical_parameters(df)
     df["feedstock"] = df["feedstock"].fillna("").astype(str).str.strip()
     df["feedstock_category"] = df["feedstock_category"].fillna("").astype(str).str.strip().str.lower()
     df["parent_commodity"] = df["parent_commodity"].fillna("").astype(str).str.strip()
@@ -643,12 +673,15 @@ def _normalize_resource_rows(
     }])
     for col in ["source", "notes"]:
         _fill_text_column(df, col)
+    validate_unique_resource_rows(df)
     return df[P1_RESOURCE_COLUMNS].reset_index(drop=True)
 
 
 def _merge_parameters(rows: pd.DataFrame, parameters: pd.DataFrame) -> pd.DataFrame:
     if rows.empty:
         return rows
+    validate_physical_parameters(rows)
+    validate_physical_parameters(parameters)
     if parameters.empty:
         out = rows.copy()
     else:
@@ -704,7 +737,7 @@ def _merge_parameters(rows: pd.DataFrame, parameters: pd.DataFrame) -> pd.DataFr
     out["model_commodity"] = out["model_commodity"].fillna("").astype(str).str.strip()
     out["carrier"] = out["carrier"].fillna("").astype(str).str.strip()
     _fill_text_column(out, "parent_commodity")
-    out["energy_basis"] = out["energy_basis"].fillna("final").astype(str).str.strip().str.lower()
+    out["energy_basis"] = energy_basis_series(out)
     out["conversion_efficiency"] = pd.to_numeric(out["conversion_efficiency"], errors="coerce").fillna(1.0)
     out["dry_matter_fraction"] = pd.to_numeric(out["dry_matter_fraction"], errors="coerce").fillna(1.0)
     out["lhv_gj_per_tdm"] = pd.to_numeric(out["lhv_gj_per_tdm"], errors="coerce")
@@ -717,9 +750,6 @@ def _merge_parameters(rows: pd.DataFrame, parameters: pd.DataFrame) -> pd.DataFr
         "fossil_displacement_kgco2e_per_tj",
         "beccs_capture_kgco2_per_tdm",
     ])
-    out["conversion_efficiency"] = out["conversion_efficiency"].clip(lower=0.0, upper=1.0)
-    out["dry_matter_fraction"] = out["dry_matter_fraction"].clip(lower=1e-9, upper=1.0)
-    out["sustainable_fraction"] = out["sustainable_fraction"].clip(lower=0.0, upper=1.0)
     inferred_market = out["model_commodity"].ne("") & out["feedstock_category"].isin(
         {"crop", "food_crop", "feed_crop", "conventional_crop", "first_generation_crop"}
     )
@@ -733,19 +763,20 @@ def _merge_parameters(rows: pd.DataFrame, parameters: pd.DataFrame) -> pd.DataFr
 def _calculate_physical_quantities(rows: pd.DataFrame) -> pd.DataFrame:
     if rows.empty:
         return _empty_detail()
+    validate_physical_parameters(rows)
     out = rows.copy()
+    if "upstream_primary_energy_gj_per_tdm" not in out:out["upstream_primary_energy_gj_per_tdm"]=np.nan
     _fill_text_column(out, "parent_commodity")
     _fill_numeric_columns(out, P1_NUMERIC_COLUMNS)
     allocated_energy = pd.to_numeric(out["energy_target_tj"], errors="coerce") * out["share"].fillna(1.0)
     wet_t = pd.to_numeric(out["feedstock_demand_t"], errors="coerce")
     dry_t = pd.to_numeric(out["feedstock_demand_tdm"], errors="coerce")
-    dm_fraction = out["dry_matter_fraction"].clip(lower=1e-9)
+    dm_fraction = out["dry_matter_fraction"]
     lhv = out["lhv_gj_per_tdm"]
-    efficiency = out["conversion_efficiency"].clip(lower=0.0)
 
     dry_t = dry_t.where(dry_t.notna(), wet_t * dm_fraction)
     wet_t = wet_t.where(wet_t.notna(), dry_t / dm_fraction)
-    usable_gj_per_tdm = lhv * efficiency
+    usable_gj_per_tdm = usable_energy_gj_per_tdm(out)
     derived_dry = allocated_energy * 1000.0 / usable_gj_per_tdm.replace(0.0, np.nan)
     dry_t = dry_t.where(dry_t.notna(), derived_dry)
     wet_t = wet_t.where(wet_t.notna(), dry_t / dm_fraction)
@@ -824,6 +855,7 @@ def _interpolate_detail(detail: pd.DataFrame, years: Iterable[int]) -> pd.DataFr
         "notes",
     ]
     value_cols = [
+        "upstream_primary_energy_gj_per_tdm",
         "energy_target_tj",
         "feedstock_demand_t",
         "feedstock_demand_tdm",
@@ -956,15 +988,18 @@ def _fill_from_resource_columns(out: pd.DataFrame, columns: Iterable[str], suffi
     return out.drop(columns=[c for c in out.columns if c.endswith(suffix)], errors="ignore")
 
 
-def _apply_resource_rows(detail: pd.DataFrame, resources: pd.DataFrame) -> pd.DataFrame:
+def _apply_resource_rows(detail: pd.DataFrame, resources: pd.DataFrame, *, dedicated_supply_mode="eligible_only", residue_supply_mode="reference_cap") -> pd.DataFrame:
     if detail.empty:
         return detail
     out = detail.copy()
     _fill_text_column(out, "parent_commodity")
     _fill_numeric_columns(out, P1_NUMERIC_COLUMNS)
     if resources.empty:
-        return _apply_resource_constraints(out)
+        return _apply_resource_constraints(out,dedicated_supply_mode=dedicated_supply_mode,residue_supply_mode=residue_supply_mode)
 
+    validate_unique_resource_rows(resources)
+    if resources['scenario'].nunique()>1:
+        raise ValueError('Select one bioenergy resource scenario before applying country/feedstock limits')
     res = resources.copy()
     _fill_numeric_columns(res, [c for c in P1_RESOURCE_COLUMNS if c not in {
         "scenario",
@@ -1023,7 +1058,7 @@ def _apply_resource_rows(detail: pd.DataFrame, resources: pd.DataFrame) -> pd.Da
         )
         out = _fill_from_resource_columns(out, P1_RESOURCE_RATE_COLUMNS)
 
-    return _apply_resource_constraints(out)
+    return _apply_resource_constraints(out,dedicated_supply_mode=dedicated_supply_mode,residue_supply_mode=residue_supply_mode)
 
 
 def _downscale_world_rows(
@@ -1097,19 +1132,20 @@ def _is_dedicated_energy_crop_category(value: Any) -> bool:
     return "energy_crop" in text or "dedicated" in text
 
 
-def _apply_resource_constraints(detail: pd.DataFrame) -> pd.DataFrame:
+def _apply_resource_constraints(detail: pd.DataFrame, *, dedicated_supply_mode="eligible_only", residue_supply_mode="reference_cap") -> pd.DataFrame:
     if detail.empty:
         return detail
+    validate_physical_parameters(detail)
     out = detail.copy()
     _fill_text_column(out, "parent_commodity")
     _fill_numeric_columns(out, P1_NUMERIC_COLUMNS)
 
     demand_dry = pd.to_numeric(out["feedstock_demand_tdm"], errors="coerce")
     demand_wet = pd.to_numeric(out["feedstock_demand_t"], errors="coerce")
-    dm_fraction = pd.to_numeric(out["dry_matter_fraction"], errors="coerce").fillna(1.0).clip(lower=1e-9)
+    dm_fraction = pd.to_numeric(out["dry_matter_fraction"], errors="coerce").fillna(1.0)
     lhv = pd.to_numeric(out["lhv_gj_per_tdm"], errors="coerce")
     efficiency = pd.to_numeric(out["conversion_efficiency"], errors="coerce").fillna(1.0).clip(lower=0.0)
-    usable_gj_per_tdm = lhv * efficiency
+    usable_gj_per_tdm = usable_energy_gj_per_tdm(out)
     energy_target = pd.to_numeric(out["energy_target_tj"], errors="coerce")
     energy_demand = energy_target.where(
         energy_target.notna(),
@@ -1119,6 +1155,16 @@ def _apply_resource_constraints(detail: pd.DataFrame) -> pd.DataFrame:
     resource_available_dry = pd.to_numeric(out["resource_available_tdm"], errors="coerce")
     resource_available_wet = pd.to_numeric(out["resource_available_t"], errors="coerce")
     dedicated = out["feedstock_category"].map(_is_dedicated_energy_crop_category)
+    if dedicated_supply_mode not in {'eligible_only','cropland_trade'}:
+        raise ValueError('Unknown dedicated energy crop supply mode')
+    solver_land=dedicated & (dedicated_supply_mode=='cropland_trade')
+    if residue_supply_mode not in {'reference_cap','parent_output'}:
+        raise ValueError('Unknown crop residue supply mode')
+    solver_residue=(out.feedstock_category.eq('crop_residue') & out.parent_commodity.fillna('').str.strip().ne('')
+                    & demand_dry.fillna(0.).gt(0.) & (residue_supply_mode=='parent_output'))
+    if (solver_residue & resource_available_dry.isna()).any():
+        raise ValueError('Parent-output residue supply requires an explicit gross resource inventory')
+    out['solver_supply_control']=np.select([solver_land,solver_residue],['cropland_trade','parent_output'],default='')
     energy_crop_yield = pd.to_numeric(out["yield_tdm_per_ha"], errors="coerce")
     eligible_land = pd.to_numeric(out["eligible_land_area_ha"], errors="coerce")
     implied_energy_crop_supply = (eligible_land * energy_crop_yield).where(dedicated)
@@ -1145,22 +1191,25 @@ def _apply_resource_constraints(detail: pd.DataFrame) -> pd.DataFrame:
     out["competing_use_t"] = competing_wet
 
     sustainable_fraction = pd.to_numeric(out["sustainable_fraction"], errors="coerce").fillna(1.0)
-    sustainable_fraction = sustainable_fraction.clip(lower=0.0, upper=1.0)
     sustainable_supply = (resource_available_dry * sustainable_fraction - competing_dry.fillna(0.0)).clip(lower=0.0)
     out["sustainable_fraction"] = sustainable_fraction
     out["sustainable_supply_tdm"] = sustainable_supply
 
     market_link = _is_market_linked(out["market_link"])
     has_resource = resource_available_dry.notna()
-    constrained = has_resource & ~market_link
-    feasible_dry = demand_dry.copy()
-    feasible_dry = feasible_dry.where(~constrained, np.minimum(demand_dry, sustainable_supply))
+    constrained = has_resource & ~market_link & ~solver_land & ~solver_residue
+    allocation, _ = allocate_shared_resource_limits(out,demand_dry,sustainable_supply,constrained)
+    feasible_dry = allocation['feasible_tdm']
+    out['resource_pool_allocation_share'] = allocation['allocation_share']
+    out['resource_pool_capacity_tdm'] = allocation['effective_pool_capacity_tdm']
+    out['allocated_eligible_land_ha'] = allocation['allocated_eligible_land_ha']
+    out['allocated_cropland_target_ha'] = allocation['allocated_cropland_target_ha']
     feasible_wet = feasible_dry / dm_fraction
     feasible_energy = feasible_dry * usable_gj_per_tdm / 1000.0
-    resource_gap_dry = (demand_dry - sustainable_supply).clip(lower=0.0).where(constrained)
+    resource_gap_dry = allocation['resource_gap_tdm']
     resource_gap_wet = resource_gap_dry / dm_fraction
     unmet_energy = (energy_demand - feasible_energy).clip(lower=0.0).where(constrained, 0.0)
-    use_ratio = demand_dry / sustainable_supply.replace(0.0, np.nan)
+    use_ratio = allocation['resource_use_ratio']
 
     out["feasible_feedstock_demand_tdm"] = feasible_dry
     out["feasible_feedstock_demand_t"] = feasible_wet
@@ -1175,10 +1224,12 @@ def _apply_resource_constraints(detail: pd.DataFrame) -> pd.DataFrame:
     status = np.where(has_resource & ~market_link, "within_resource_limit", status)
     status = np.where(constrained & resource_gap_dry.fillna(0.0).gt(0.0), "resource_overdraw", status)
     status = np.where(demand_dry.fillna(0.0).le(0.0), "no_positive_demand", status)
-    out["resource_status"] = status
+    out["resource_status"] = np.select([solver_land,solver_residue],
+        ["land_trade_solver_required","residue_parent_solver_required"],default=status)
 
     land_requirement = demand_dry / energy_crop_yield.replace(0.0, np.nan)
-    cropland_target = pd.to_numeric(out["energy_crop_area_target_ha"], errors="coerce")
+    cropland_target = allocation['allocated_cropland_target_ha']
+    allocated_eligible_land = allocation['allocated_eligible_land_ha']
     cropland_reallocation = np.minimum(land_requirement, cropland_target).where(
         dedicated & cropland_target.notna()
     )
@@ -1195,8 +1246,8 @@ def _apply_resource_constraints(detail: pd.DataFrame) -> pd.DataFrame:
     out["cropland_reallocation_area_ha"] = cropland_reallocation
     out["additional_land_expansion_ha"] = additional_expansion
     out["feasible_additional_land_expansion_ha"] = feasible_additional_expansion
-    out["land_gap_ha"] = (out["land_requirement_ha"] - eligible_land).clip(lower=0.0).where(
-        dedicated & eligible_land.notna()
+    out["land_gap_ha"] = (out["land_requirement_ha"] - allocated_eligible_land).clip(lower=0.0).where(
+        dedicated & eligible_land.notna() & ~solver_land
     )
     return out[DETAIL_COLUMNS]
 
@@ -1233,6 +1284,7 @@ def _energy_balance(detail: pd.DataFrame) -> pd.DataFrame:
                 "M49_Country_Code",
                 "year",
                 "carrier",
+                "energy_basis",
                 "energy_target_tj",
                 "energy_supplied_tj",
                 "energy_gap_tj",
@@ -1240,10 +1292,11 @@ def _energy_balance(detail: pd.DataFrame) -> pd.DataFrame:
             ]
         )
     work = detail.copy()
+    work["energy_basis"] = validate_aggregation_energy_basis(work)
     for col in ["energy_target_tj", "energy_supplied_tj", "energy_gap_tj"]:
         work[col] = pd.to_numeric(work[col], errors="coerce").fillna(0.0)
     grouped = work.groupby(
-        ["scenario", "M49_Country_Code", "year", "carrier"],
+        ["scenario", "M49_Country_Code", "year", "carrier", "energy_basis"],
         as_index=False,
     )[["energy_target_tj", "energy_supplied_tj", "energy_gap_tj"]].sum()
     denom = grouped["energy_target_tj"].abs().replace(0.0, np.nan)
@@ -1308,6 +1361,10 @@ def _is_crop_residue_like(feedstock: Any, category: Any) -> bool:
     feedstock_text = str(feedstock or "").strip().lower()
     if _is_dedicated_energy_crop_category(category_text):
         return False
+    # Forestry residues remain in the bioenergy resource balance, but cannot
+    # consume a crop-straw pool or reduce crop-residue emissions.
+    if any(token in category_text for token in ('forest', 'wood')):
+        return False
     residue_tokens = (
         "crop_residue",
         "agricultural_residue",
@@ -1339,6 +1396,7 @@ def _target_feasibility(detail: pd.DataFrame) -> pd.DataFrame:
         "country_name",
         "year",
         "carrier",
+        "energy_basis",
         "feedstock_category_group",
         "target_energy_tj",
         "target_energy_ej",
@@ -1348,6 +1406,7 @@ def _target_feasibility(detail: pd.DataFrame) -> pd.DataFrame:
         "unmet_energy_ej",
         "non_crop_cap_unmet_tj",
         "non_crop_cap_unmet_ej",
+        "activity_balance_residual_tj",
         "crop_residue_cap_unmet_tj",
         "crop_residue_cap_unmet_ej",
         "eligible_land_cap_unmet_tj",
@@ -1364,12 +1423,16 @@ def _target_feasibility(detail: pd.DataFrame) -> pd.DataFrame:
         "resource_overdraw_rows",
         "eligible_land_overdraw_rows",
         "market_linked_rows",
+        "land_trade_solver_required_rows",
+        "residue_parent_solver_required_rows",
         "uncapped_missing_resource_rows",
         "notes",
     ]
     if not isinstance(detail, pd.DataFrame) or detail.empty:
         return pd.DataFrame(columns=columns)
     work = detail.copy()
+    work["energy_basis"] = validate_aggregation_energy_basis(work)
+    physical_energy_per_tdm = usable_energy_gj_per_tdm(work)
     for col in [
         "energy_target_tj",
         "feasible_energy_supplied_tj",
@@ -1382,8 +1445,7 @@ def _target_feasibility(detail: pd.DataFrame) -> pd.DataFrame:
         work[col] = pd.to_numeric(work.get(col), errors="coerce").fillna(0.0)
     implied_target_tj = (
         work["feedstock_demand_tdm"]
-        * work["lhv_gj_per_tdm"]
-        * work["conversion_efficiency"].clip(lower=0.0)
+        * physical_energy_per_tdm
         / 1000.0
     )
     work["target_energy_for_feasibility_tj"] = work["energy_target_tj"].where(
@@ -1428,17 +1490,25 @@ def _target_feasibility(detail: pd.DataFrame) -> pd.DataFrame:
         ],
         default="non_crop_feedstock",
     )
-    work["non_crop_cap_unmet_tj"] = work["unmet_energy_tj"].where(work["non_crop_overdraw"], 0.0)
-    work["crop_residue_cap_unmet_tj"] = work["unmet_energy_tj"].where(work["crop_residue_overdraw"], 0.0)
-    work["eligible_land_cap_unmet_tj"] = work["unmet_energy_tj"].where(work["eligible_land_overdraw"], 0.0)
+    resource_unmet = pd.to_numeric(work.get('unmet_energy_before_capture_tj', work['unmet_energy_tj']),errors='coerce').fillna(work['unmet_energy_tj'])
+    # The activity ledger retains actual annual supply and small balance
+    # residuals after its source-level precision check. Include only its
+    # original mass discrepancy, before any separate BECCS energy penalty.
+    audited_activity = work["resource_status_text"].eq("within_audited_activity_energy_allocation")
+    work["activity_balance_residual_tj"] = resource_unmet.clip(lower=0.).where(audited_activity, 0.)
+    work["non_crop_cap_unmet_tj"] = resource_unmet.where(work["non_crop_overdraw"], 0.0)
+    work["crop_residue_cap_unmet_tj"] = resource_unmet.where(work["crop_residue_overdraw"], 0.0)
+    work["eligible_land_cap_unmet_tj"] = resource_unmet.where(work["eligible_land_overdraw"], 0.0)
     work["market_land_solver_unmet_tj"] = 0.0
     work["resource_overdraw_row"] = work["resource_status_text"].eq("resource_overdraw").astype(int)
     work["eligible_land_overdraw_row"] = work["eligible_land_overdraw"].astype(int)
     work["market_linked_row"] = work["market_link_bool"].astype(int)
+    work["land_trade_solver_required_row"]=work.resource_status_text.eq("land_trade_solver_required").astype(int)
+    work["residue_parent_solver_required_row"]=work.resource_status_text.eq("residue_parent_solver_required").astype(int)
     work["uncapped_missing_resource_row"] = work["resource_status_text"].eq("uncapped_missing_resource").astype(int)
 
     grouped = work.groupby(
-        ["scenario", "M49_Country_Code", "country_name", "year", "carrier", "feedstock_category_group"],
+        ["scenario", "M49_Country_Code", "country_name", "year", "carrier", "energy_basis", "feedstock_category_group"],
         dropna=False,
         as_index=False,
     ).agg(
@@ -1446,12 +1516,15 @@ def _target_feasibility(detail: pd.DataFrame) -> pd.DataFrame:
         feasible_supplied_tj=("feasible_energy_supplied_tj", "sum"),
         unmet_energy_tj=("unmet_energy_tj", "sum"),
         non_crop_cap_unmet_tj=("non_crop_cap_unmet_tj", "sum"),
+        activity_balance_residual_tj=("activity_balance_residual_tj", "sum"),
         crop_residue_cap_unmet_tj=("crop_residue_cap_unmet_tj", "sum"),
         eligible_land_cap_unmet_tj=("eligible_land_cap_unmet_tj", "sum"),
         market_land_solver_unmet_tj=("market_land_solver_unmet_tj", "sum"),
         resource_overdraw_rows=("resource_overdraw_row", "sum"),
         eligible_land_overdraw_rows=("eligible_land_overdraw_row", "sum"),
         market_linked_rows=("market_linked_row", "sum"),
+        land_trade_solver_required_rows=("land_trade_solver_required_row","sum"),
+        residue_parent_solver_required_rows=("residue_parent_solver_required_row","sum"),
         uncapped_missing_resource_rows=("uncapped_missing_resource_row", "sum"),
     )
     attribution_cols = [
@@ -1462,6 +1535,7 @@ def _target_feasibility(detail: pd.DataFrame) -> pd.DataFrame:
     grouped["unmet_energy_tj"] = (
         grouped["target_energy_tj"] - grouped["feasible_supplied_tj"]
     ).clip(lower=0.0)
+    grouped["activity_balance_residual_tj"] = np.minimum(grouped["activity_balance_residual_tj"], grouped["unmet_energy_tj"])
     for col in attribution_cols:
         grouped[col] = grouped[col].clip(lower=0.0)
     known_attribution = grouped[attribution_cols].sum(axis=1)
@@ -1538,7 +1612,7 @@ def _target_feasibility(detail: pd.DataFrame) -> pd.DataFrame:
     grouped["dominant_gap_reason"] = reasons
     grouped["notes"] = notes
     return grouped[columns].sort_values(
-        ["scenario", "year", "M49_Country_Code", "carrier", "feedstock_category_group"],
+        ["scenario", "year", "M49_Country_Code", "carrier", "energy_basis", "feedstock_category_group"],
         na_position="last",
     ).reset_index(drop=True)
 
@@ -1588,6 +1662,10 @@ def build_bioenergy_postsolve_assessment(
         if isinstance(target_feasibility, pd.DataFrame)
         else pd.DataFrame()
     )
+    if not feasibility.empty and "energy_basis" in feasibility:
+        bases = validate_aggregation_energy_basis(feasibility)
+        if bases.nunique()>1:
+            raise ValueError("Postsolve energy total mixes primary and final energy across snapshots")
     result = linear_result if isinstance(linear_result, dict) else {}
     raw_status = result.get("status")
     inferred_solution = bool(result.get("Qs") or result.get("Qd"))
@@ -1624,6 +1702,8 @@ def build_bioenergy_postsolve_assessment(
     target_tj = _column_sum(feasibility, "target_energy_tj")
     feasible_tj = _column_sum(feasibility, "feasible_supplied_tj")
     pre_unmet_tj = _column_sum(feasibility, "unmet_energy_tj")
+    activity_residual_tj = _column_sum(feasibility, "activity_balance_residual_tj")
+    outstanding_tj = pre_unmet_tj - activity_residual_tj
     non_crop_unmet_tj = _column_sum(feasibility, "non_crop_cap_unmet_tj")
     crop_residue_unmet_tj = _column_sum(feasibility, "crop_residue_cap_unmet_tj")
     eligible_land_unmet_tj = _column_sum(feasibility, "eligible_land_cap_unmet_tj")
@@ -1632,6 +1712,7 @@ def build_bioenergy_postsolve_assessment(
         "unattributed_pre_solver_unmet_tj",
     )
     attribution_residual_tj = _column_sum(feasibility, "attribution_residual_tj")
+    missing_resource_rows = _column_sum(feasibility, "uncapped_missing_resource_rows")
     shortage_t = _mapping_sum(result.get("shortage"))
     excess_t = _mapping_sum(result.get("excess"))
     land_slack_ha = _mapping_sum(result.get("land_slack"))
@@ -1641,6 +1722,21 @@ def build_bioenergy_postsolve_assessment(
         max_violation_f = float(max_violation) if max_violation is not None else 0.0
     except (TypeError, ValueError, OverflowError):
         max_violation_f = np.nan
+
+    # S3 validates each row in its actual units (feed tonnes, kcal, land and
+    # solver-coordinate bounds). A maximum across these raw units is not a
+    # dimensionless residual and must not be compared with a universal 1e-6.
+    postsolve_check = result.get("postsolve_violation_check")
+    if postsolve_check is not None:
+        normalized_violation = float(postsolve_check["maximum_normalized_violation"])
+        constraint_violation = (not postsolve_check["passed"]
+            or not np.isfinite(normalized_violation) or normalized_violation > 1.)
+        violation_basis = "original_row_units_verified_by_S3"
+    else:
+        normalized_violation = np.nan
+        constraint_violation = (not np.isfinite(max_violation_f)
+            or max_violation_f > float(violation_tolerance))
+        violation_basis = "legacy_uniform_raw_threshold"
 
     reasons: List[str] = []
     usable_solver_statuses = {
@@ -1666,7 +1762,15 @@ def build_bioenergy_postsolve_assessment(
             else "solver_status_not_usable"
         )
     else:
-        if pre_unmet_tj > float(energy_tolerance_tj):
+        if (_column_sum(feasibility,'land_trade_solver_required_rows')>0
+                and not result.get('bioenergy_land_trade_validation',{}).get('passed',False)):
+            reasons.append('dedicated_land_trade_missing_verified_solution')
+        if (_column_sum(feasibility,'residue_parent_solver_required_rows')>0
+                and not result.get('bioenergy_residue_validation',{}).get('passed',False)):
+            reasons.append('joint_residue_missing_verified_solution')
+        if missing_resource_rows > 0:
+            reasons.append("missing_nonmarket_resource_cap")
+        if outstanding_tj > float(energy_tolerance_tj):
             reasons.append("pre_solver_unmet_energy")
         if abs(attribution_residual_tj) > float(energy_tolerance_tj):
             reasons.append("pre_solver_attribution_not_conserved")
@@ -1678,7 +1782,7 @@ def build_bioenergy_postsolve_assessment(
             reasons.append("land_constraint_slack")
         if eligible_land_gap_ha > float(land_tolerance_ha):
             reasons.append("eligible_land_gap")
-        if np.isfinite(max_violation_f) and max_violation_f > float(violation_tolerance):
+        if constraint_violation:
             reasons.append("post_solve_constraint_violation")
         assessment_status = "stress_only" if reasons else "valid"
 
@@ -1703,8 +1807,11 @@ def build_bioenergy_postsolve_assessment(
                 "target_energy_ej": target_tj / 1_000_000.0,
                 "feasible_supplied_tj": feasible_tj,
                 "feasible_supplied_ej": feasible_tj / 1_000_000.0,
+                "pre_uncapped_missing_resource_rows": missing_resource_rows,
                 "pre_solver_unmet_tj": pre_unmet_tj,
                 "pre_solver_unmet_ej": pre_unmet_tj / 1_000_000.0,
+                "activity_balance_residual_tj": activity_residual_tj,
+                "pre_solver_unmet_after_activity_check_tj": outstanding_tj,
                 "pre_solver_attributed_unmet_tj": attributed_tj,
                 "pre_solver_attribution_residual_tj": pre_unmet_tj - attributed_tj,
                 "market_shortage_t": shortage_t,
@@ -1712,6 +1819,9 @@ def build_bioenergy_postsolve_assessment(
                 "land_constraint_slack_ha": land_slack_ha,
                 "eligible_land_gap_ha": eligible_land_gap_ha,
                 "max_constraint_violation_model_units": max_violation_f,
+                "max_constraint_violation_raw_units": max_violation_f,
+                "maximum_normalized_constraint_violation": normalized_violation,
+                "constraint_violation_basis": violation_basis,
                 "assessment_status": assessment_status,
                 "target_feasible": assessment_status == "valid",
                 "assessment_reasons": ";".join(reasons) if reasons else "none",
@@ -1746,6 +1856,15 @@ def _emissions_handoff(detail: pd.DataFrame) -> pd.DataFrame:
         "avoided_emissions_ktco2e",
         "fossil_displacement_credit_ktco2e",
         "beccs_capture_credit_ktco2e",
+        "beccs_gross_capture_ktco2",
+        "beccs_geological_removal_ktco2",
+        "beccs_capture_energy_penalty_tj",
+        "beccs_capture_energy_emissions_ktco2e",
+        "beccs_storage_status",
+        "beccs_energy_supply_boundary",
+        "beccs_external_energy_import_tj",
+        "fossil_displacement_energy_tj",
+        "emissions_boundary",
         "net_biomass_emissions_ktco2e",
         "handoff_status",
         "source",
@@ -1754,6 +1873,9 @@ def _emissions_handoff(detail: pd.DataFrame) -> pd.DataFrame:
     if detail.empty:
         return pd.DataFrame(columns=columns)
     work = detail.copy()
+    if 'beccs_storage_status' not in work:
+        from bioenergy_carbon_accounting import apply_annual_beccs_accounting
+        work,_,_ = apply_annual_beccs_accounting(work)
     activity_dry = pd.to_numeric(work["feasible_feedstock_demand_tdm"], errors="coerce")
     activity_dry = activity_dry.where(
         activity_dry.notna(),
@@ -1775,19 +1897,19 @@ def _emissions_handoff(detail: pd.DataFrame) -> pd.DataFrame:
     direct = activity_dry * direct_ef / 1_000_000.0
     soil = activity_dry * soil_ef / 1_000_000.0
     avoided = activity_dry * avoided_ef / 1_000_000.0
-    displacement = energy * displacement_ef / 1_000_000.0
+    displacement_energy = pd.to_numeric(work['fossil_displacement_energy_tj'],errors='coerce')
+    displacement = displacement_energy * displacement_ef / 1_000_000.0
     capture = activity_dry * capture_ef / 1_000_000.0
-    has_any_factor = pd.concat(
-        [direct_ef, soil_ef, avoided_ef, displacement_ef, capture_ef],
-        axis=1,
-    ).notna().any(axis=1)
-    net = (
-        direct.fillna(0.0)
-        + soil.fillna(0.0)
-        - avoided.fillna(0.0)
-        - displacement.fillna(0.0)
-        - capture.fillna(0.0)
-    ).where(has_any_factor)
+    factors = pd.concat([direct_ef,soil_ef,avoided_ef,displacement_ef,capture_ef],axis=1)
+    complete = np.isfinite(factors).all(axis=1) & np.isfinite(activity_dry) & np.isfinite(energy)
+    if ((direct_ef.lt(0) | avoided_ef.lt(0) | displacement_ef.lt(0)) & activity_dry.gt(0)).any():
+        raise ValueError('Negative unsigned bioenergy emissions/displacement coefficient')
+    storage_ready = work['beccs_storage_status'].isin(['explicit_zero_capture','source_pinned_annual_storage_account'])
+    retained = pd.to_numeric(work['beccs_geological_removal_ktco2'],errors='coerce')
+    penalty_emissions = pd.to_numeric(work['beccs_capture_energy_emissions_ktco2e'],errors='coerce')
+    complete &= np.isfinite(pd.concat([direct,soil,avoided,displacement],axis=1)).all(axis=1)
+    storage_ready &= np.isfinite(retained) & np.isfinite(penalty_emissions)
+    net = (direct+soil+penalty_emissions-avoided-displacement-retained).where(complete & storage_ready)
 
     out = pd.DataFrame({
         "scenario": work["scenario"],
@@ -1808,13 +1930,20 @@ def _emissions_handoff(detail: pd.DataFrame) -> pd.DataFrame:
         "soil_carbon_ktco2e": soil,
         "avoided_emissions_ktco2e": avoided,
         "fossil_displacement_credit_ktco2e": displacement,
-        "beccs_capture_credit_ktco2e": capture,
+        # Legacy column is now an alias of retained geological CO2, never gross capture.
+        "beccs_capture_credit_ktco2e": retained,
+        "beccs_gross_capture_ktco2": capture,
+        "beccs_geological_removal_ktco2": retained,
+        "beccs_capture_energy_penalty_tj": work['beccs_capture_energy_penalty_tj'],
+        "beccs_capture_energy_emissions_ktco2e": penalty_emissions,
+        "beccs_storage_status": work['beccs_storage_status'],
+        "beccs_energy_supply_boundary": work['beccs_energy_supply_boundary'],
+        "beccs_external_energy_import_tj": work['beccs_external_energy_import_tj'],
+        "fossil_displacement_energy_tj": displacement_energy,
+        "emissions_boundary": 'cross_sector_diagnostic_not_AFOLU_inventory',
         "net_biomass_emissions_ktco2e": net,
-        "handoff_status": np.where(
-            has_any_factor,
-            "ready_for_emissions_integration",
-            "missing_emission_factors",
-        ),
+        "handoff_status": np.where(~complete,'missing_emission_factors',np.where(
+            storage_ready,'ready_for_emissions_integration','missing_beccs_storage_accounting')),
         "source": work["source"],
         "notes": work["notes"],
     })
@@ -1837,6 +1966,8 @@ def _land_handoff(detail: pd.DataFrame) -> pd.DataFrame:
         "yield_tdm_per_ha",
         "energy_crop_area_target_ha",
         "eligible_land_area_ha",
+        "allocated_eligible_land_ha",
+        "allocated_cropland_target_ha",
         "land_requirement_ha",
         "cropland_reallocation_area_ha",
         "additional_land_expansion_ha",
@@ -1880,6 +2011,8 @@ def _land_handoff(detail: pd.DataFrame) -> pd.DataFrame:
         "yield_tdm_per_ha": yield_tdm,
         "energy_crop_area_target_ha": energy_crop_area_target,
         "eligible_land_area_ha": eligible_land,
+        "allocated_eligible_land_ha": work["allocated_eligible_land_ha"],
+        "allocated_cropland_target_ha": work["allocated_cropland_target_ha"],
         "land_requirement_ha": land_requirement,
         "cropland_reallocation_area_ha": cropland_reallocation,
         "additional_land_expansion_ha": additional_expansion,
@@ -1907,6 +2040,8 @@ def _residue_management_handoff(detail: pd.DataFrame) -> pd.DataFrame:
         "feedstock_category",
         "parent_commodity",
         "model_commodity",
+        "solver_supply_control",
+        "sustainable_fraction",
         "total_residue_tdm",
         "bioenergy_residue_removed_tdm",
         "competing_use_tdm",
@@ -1926,11 +2061,12 @@ def _residue_management_handoff(detail: pd.DataFrame) -> pd.DataFrame:
     if detail.empty:
         return pd.DataFrame(columns=columns)
     work = detail.copy()
+    _fill_text_column(work,"solver_supply_control")
     category = work["feedstock_category"].fillna("").astype(str).str.lower()
     residue_mask = category.str.contains("residue", na=False)
     if not residue_mask.any():
         return pd.DataFrame(columns=columns)
-    residue = work[residue_mask].copy()
+    residue = collapse_resource_pool_rows(work[residue_mask])
     total = pd.to_numeric(residue["resource_available_tdm"], errors="coerce")
     removed = pd.to_numeric(residue["feasible_feedstock_demand_tdm"], errors="coerce")
     removed = removed.where(removed.notna(), pd.to_numeric(residue["feedstock_demand_tdm"], errors="coerce"))
@@ -1960,6 +2096,8 @@ def _residue_management_handoff(detail: pd.DataFrame) -> pd.DataFrame:
         "feedstock_category": residue["feedstock_category"],
         "parent_commodity": parent,
         "model_commodity": model,
+        "solver_supply_control": residue["solver_supply_control"],
+        "sustainable_fraction": residue["sustainable_fraction"],
         "total_residue_tdm": total,
         "bioenergy_residue_removed_tdm": removed,
         "competing_use_tdm": competing,
@@ -2000,6 +2138,8 @@ def _coproduct_feed_handoff(detail: pd.DataFrame) -> pd.DataFrame:
     if detail.empty or "coproduct_feed_credit_tdm" not in detail.columns:
         return pd.DataFrame(columns=columns)
     work = detail.copy()
+    if 'coproduct_accounting_contract' in work:
+        work = work[work['coproduct_accounting_contract'].isna()].copy()
     credit = pd.to_numeric(work["coproduct_feed_credit_tdm"], errors="coerce").fillna(0.0)
     work = work[credit.gt(0.0)].copy()
     if work.empty:
@@ -2100,6 +2240,7 @@ def _crop_residue_multiplier_map(residue_handoff: pd.DataFrame) -> Dict[Tuple[st
         return {}
     rows: Dict[Tuple[str, str, str, int], List[float]] = {}
     for row in residue_handoff.itertuples(index=False):
+        if getattr(row,'solver_supply_control','')=='parent_output':continue
         try:
             m49 = str(row.M49_Country_Code)
             item = str(row.parent_commodity or row.model_commodity).strip()
@@ -2156,6 +2297,9 @@ def _resource_diagnostics(resource_balance: pd.DataFrame, emissions_handoff: pd.
             diagnostics.append(
                 f"Bioenergy emissions handoff lacks factors: rows={len(missing_ef)} feedstocks={feedstocks}"
             )
+        missing_storage = emissions_handoff[emissions_handoff['handoff_status'].eq('missing_beccs_storage_accounting')]
+        if not missing_storage.empty:
+            diagnostics.append(f"Bioenergy gross capture lacks geological storage accounting: rows={len(missing_storage)}")
     if isinstance(land_handoff, pd.DataFrame) and not land_handoff.empty:
         land_gap = land_handoff[
             land_handoff["handoff_status"].astype(str).eq("eligible_land_overdraw")
@@ -2171,6 +2315,21 @@ def _resource_diagnostics(resource_balance: pd.DataFrame, emissions_handoff: pd.
     return diagnostics
 
 
+def reconcile_historical_market(bundle, fbs, year, *, market_fbs=None):
+    """Partition the base-year source once against the uses available to the market."""
+    from bioenergy_historical_reference import reconcile_primary_uses
+    matched, audit = reconcile_primary_uses(bundle.historical_crop_base_by_country_comm,
+        bundle.historical_reference_audit, fbs, year, market_fbs=market_fbs)
+    bundle.historical_crop_base_by_country_comm = matched
+    bundle.historical_reference_audit = audit
+    historical = bundle.historical_crop_demand_by_country_comm_year
+    bundle.historical_crop_demand_by_country_comm_year = {k:v for k,v in historical.items() if k[2] != year}
+    bundle.historical_crop_demand_by_country_comm_year.update({(c,j,year):v for (c,j),v in matched.items()})
+    bundle.historical_reference_identity.update(
+        source_estimate_t=float(audit.source_estimate_t.sum()), embedded_t=float(audit.reconciled_primary_use_t.sum()),
+        unmatched_source_t=float(audit.unmatched_source_t.sum()))
+
+
 def build_bioenergy_bundle(
     *,
     universe: Universe,
@@ -2179,9 +2338,24 @@ def build_bioenergy_bundle(
     scenario: str,
     historical_feedstock_path: Optional[str],
     scenario_path: Optional[str],
+    scenario_frame: Optional[pd.DataFrame] = None,
     parameter_path: Optional[str],
     resource_path: Optional[str] = None,
+    beccs_storage_contract_path: Optional[str] = None,
+    geological_storage_contract_path: Optional[str] = None,
+    coproduct_contract_path: Optional[str] = None,
+    require_complete_beccs_accounting: bool = False,
     require_historical_bridge: bool = False,
+    historical_crop_reference_path: Optional[str] = None,
+    historical_fbs_components: Optional[pd.DataFrame] = None,
+    historical_market_fbs: Optional[pd.DataFrame] = None,
+    quantity_basis: str = "input",
+    dedicated_supply_mode: str = "eligible_only",
+    residue_supply_mode: str = "reference_cap",
+    residue_boundary_mode: str = "legacy",
+    residue_mix_mode: str = "input",
+    residue_boundary_path: Optional[str] = None,
+    wood_supply_contract_path: Optional[str] = None,
     require_scenario_rows: bool = False,
 ) -> BioenergyBundle:
     """Build historical reconciliation and future scenario demand maps."""
@@ -2205,10 +2379,26 @@ def build_bioenergy_bundle(
         for (country, commodity, _year), value in hist_base_map_year.items()
     }
 
+    if historical_crop_reference_path:
+        from bioenergy_historical_reference import load_historical_crop_reference
+        revised,audit,identity=load_historical_crop_reference(historical_crop_reference_path,
+            base_year=hist_end_year,universe=universe,legacy=bundle.historical_crop_base_by_country_comm)
+        bundle.historical_crop_base_by_country_comm=revised
+        bundle.historical_crop_demand_by_country_comm_year={
+            k:v for k,v in bundle.historical_crop_demand_by_country_comm_year.items() if k[2]!=hist_end_year}
+        bundle.historical_crop_demand_by_country_comm_year.update({(r,c,hist_end_year):v for (r,c),v in revised.items()})
+        bundle.historical_reference_audit=audit
+        bundle.historical_reference_identity=identity
+        bundle.diagnostics.append('Source-pinned primary BIO reference partitions existing historical nonfood; legacy fuel bridge retained for comparison.')
+
+    if historical_fbs_components is not None and bundle.historical_crop_base_by_country_comm:
+        reconcile_historical_market(bundle, historical_fbs_components, hist_end_year, market_fbs=historical_market_fbs)
+
     scenario_rows = _normalize_demand_rows(
         scenario_path,
         universe=universe,
         default_scenario=scenario_name,
+        prepared=scenario_frame,
     )
     scenario_rows = _select_scenario_rows(scenario_rows, scenario_name)
     if require_scenario_rows and scenario_rows.empty:
@@ -2218,6 +2408,36 @@ def build_bioenergy_bundle(
             f"'{scenario_name}' in {path_text}. Refusing to continue as a zero-bioenergy run."
         )
     scenario_rows = _merge_parameters(scenario_rows, parameters)
+    if quantity_basis not in {'input','energy_target'}:
+        raise ValueError('Bioenergy quantity_basis must be input or energy_target')
+    if quantity_basis == 'energy_target' and not scenario_rows.empty:
+        usable=usable_energy_gj_per_tdm(scenario_rows)
+        target=pd.to_numeric(scenario_rows.energy_target_tj,errors='raise')
+        dry_fraction=pd.to_numeric(scenario_rows.dry_matter_fraction,errors='raise')
+        if target.isna().any() or usable.isna().any() or usable.le(0).any() or dry_fraction.isna().any():
+            raise ValueError('Energy-target biomass requires identified target, LHV, energy basis and dry-matter fraction')
+        before=_calculate_physical_quantities(scenario_rows)
+        target_dry=target*1000./usable
+        audit=scenario_rows[['scenario','M49_Country_Code','year','feedstock','energy_basis','energy_target_tj','source']].copy()
+        audit['input_feedstock_demand_t']=before.feedstock_demand_t
+        audit['input_feedstock_demand_tdm']=before.feedstock_demand_tdm
+        audit['energy_consistent_demand_tdm']=target_dry
+        audit['energy_consistent_demand_t']=target_dry/dry_fraction
+        audit['difference_tdm']=target_dry-before.feedstock_demand_tdm
+        audit['quantity_basis']='energy_target'
+        bundle.quantity_basis_audit=audit
+        # Preserve declared coproduct and competing-use coefficients per unit
+        # feedstock. A positive credit with no source input cannot identify a yield.
+        old_dry=before.feedstock_demand_tdm
+        for name in ['coproduct_feed_credit_tdm','residue_feed_competition_tdm']:
+            if name not in scenario_rows:continue
+            credit=pd.to_numeric(scenario_rows[name],errors='raise')
+            if (credit.gt(0)&(~old_dry.gt(0))).any():
+                raise ValueError('Cannot rescale bioenergy '+name+' without a positive reference feedstock')
+            scenario_rows[name]=credit.where(~old_dry.gt(0),credit*target_dry/old_dry.where(old_dry.gt(0)))
+        scenario_rows['feedstock_demand_tdm']=target_dry
+        scenario_rows['feedstock_demand_t']=target_dry/dry_fraction
+        scenario_rows['notes']=scenario_rows.notes.fillna('')+'; physical demand rebuilt from declared energy target, LHV and energy basis; old SCI quantities retained in quantity audit'
     scenario_known = _calculate_physical_quantities(scenario_rows)
     future_years = [int(y) for y in active_years if int(y) > int(hist_end_year)]
     if require_scenario_rows and not future_years:
@@ -2225,7 +2445,16 @@ def build_bioenergy_bundle(
             "Bioenergy is enabled but active_years contains no future year after "
             f"hist_end_year={int(hist_end_year)}."
         )
-    scenario_detail = _interpolate_detail(scenario_known, future_years)
+    if scenario_frame is None:
+        scenario_detail = _interpolate_detail(scenario_known, future_years)
+    else:
+        if set(scenario_known.year.unique())!=set(future_years):
+            raise ValueError("Prepared SCI years differ from the active model years")
+        scenario_detail = scenario_known.copy()
+        scenario_detail["allocation_status"] = np.where(
+            scenario_detail.source.str.endswith("/ solved national processing", na=False),
+            "Solved national processing subject to SCI R5 totals", "Model allocation for SCI regional accounts"
+        )
     scenario_detail, world_diagnostics = _downscale_world_rows(
         scenario_detail,
         hist_base,
@@ -2256,20 +2485,88 @@ def build_bioenergy_bundle(
     )
     resource_rows = _select_scenario_rows(resource_rows, scenario_name)
     resource_detail = _interpolate_resource_rows(resource_rows, future_years)
-    scenario_detail = _apply_resource_rows(scenario_detail, resource_detail)
+    if residue_boundary_mode not in {'legacy','source_consistent'}:
+        raise ValueError('Unknown residue boundary mode')
+    if residue_boundary_mode=='source_consistent':
+        if residue_supply_mode!='parent_output' or not residue_boundary_path:
+            raise ValueError('Source-consistent boundary requires parent_output and a sourced contract')
+        from bioenergy_residue_boundary import load_residue_boundary,apply_residue_boundary
+        resource_detail,bundle.residue_boundary_audit=apply_residue_boundary(
+            resource_detail,load_residue_boundary(residue_boundary_path),
+            reference_years=future_years if scenario_frame is not None else None)
+    elif residue_boundary_path:
+        raise ValueError('A residue boundary path cannot be silently ignored in legacy mode')
+    if 'competing_use_fraction' not in resource_detail:resource_detail['competing_use_fraction']=0.
+    if residue_mix_mode not in {'input','source_capacity'}:raise ValueError('Unknown residue mix mode')
+    if residue_mix_mode=='source_capacity':
+        if residue_boundary_mode!='source_consistent' or quantity_basis!='energy_target':
+            raise ValueError('Source residue mix requires source_consistent boundary and energy_target')
+        from bioenergy_residue_boundary import reallocate_residue_mix
+        scenario_detail,bundle.residue_mix_audit=reallocate_residue_mix(scenario_detail,resource_detail)
+    if wood_supply_contract_path:
+        if quantity_basis!='energy_target':raise ValueError('Physical wood supply requires energy_target quantities')
+        from bioenergy_wood_supply import load_wood_supply_contract,prepare_wood_energy_quantities
+        scenario_detail,bundle.wood_energy_conversion_audit=prepare_wood_energy_quantities(
+            scenario_detail,load_wood_supply_contract(wood_supply_contract_path))
+    scenario_detail = _apply_resource_rows(scenario_detail, resource_detail,dedicated_supply_mode=dedicated_supply_mode,residue_supply_mode=residue_supply_mode)
+    controlled=scenario_detail[scenario_detail.solver_supply_control.eq('parent_output')]
+    if not controlled.empty:
+        keys=['M49_Country_Code','year','feedstock']
+        origin=controlled[keys+['parent_commodity']].drop_duplicates().merge(
+            resource_detail[keys+['resource_available_tdm','sustainable_fraction','competing_use_tdm','competing_use_fraction','source']],
+            on=keys,how='left',validate='one_to_one')
+        if origin[['resource_available_tdm','sustainable_fraction','source']].isna().any().any():
+            raise ValueError('Joint residue resources lack country-specific gross mass, removal fraction or source')
+        bundle.joint_residue_ledger=origin.rename(columns={'resource_available_tdm':'gross_reference_tdm'})
+        bundle.joint_residue_ledger['competing_use_tdm']=bundle.joint_residue_ledger.competing_use_tdm.fillna(0.)
+    from bioenergy_coproduct_accounting import apply_coproduct_accounting
+    scenario_detail, joint_coproduct_handoff, bundle.coproduct_process_audit, bundle.coproduct_source_identity = apply_coproduct_accounting(
+        scenario_detail, coproduct_contract_path)
+    from bioenergy_carbon_accounting import apply_annual_beccs_accounting
+    scenario_detail,bundle.beccs_storage_audit,bundle.beccs_source_identity = apply_annual_beccs_accounting(
+        scenario_detail,beccs_storage_contract_path)
+    capture = pd.to_numeric(scenario_detail.get('beccs_gross_capture_ktco2',pd.Series(dtype=float)),errors='coerce')
+    missing_storage = capture.gt(0) & ~scenario_detail.get('beccs_storage_status',pd.Series(dtype=str)).eq('source_pinned_annual_storage_account')
+    if (require_complete_beccs_accounting or geological_storage_contract_path) and missing_storage.any():
+        raise ValueError('Positive BECCS capture lacks dated, source-pinned storage, retention, shared capacity or energy accounting')
+    if geological_storage_contract_path:
+        active_dry = pd.to_numeric(scenario_detail['feasible_feedstock_demand_tdm'],errors='coerce').combine_first(
+            pd.to_numeric(scenario_detail['feedstock_demand_tdm'],errors='coerce'))
+        capture_factor = pd.to_numeric(scenario_detail['beccs_capture_kgco2_per_tdm'],errors='coerce')
+        if (active_dry.gt(0) & capture_factor.isna()).any():
+            raise ValueError('Dynamic geological injection cannot be verified from unknown capture factors')
+        from bioenergy_storage_dynamics import (build_geological_storage_accounts, reconcile_snapshot_injections)
+        bundle.geological_storage_accounts = build_geological_storage_accounts(geological_storage_contract_path)
+        reconcile_snapshot_injections(bundle.geological_storage_accounts,bundle.beccs_storage_audit,
+            scenario=scenario_name,target_years=future_years)
+        bundle.diagnostics.append('Dynamic geological stock audit is separate from snapshot retention credits and AFOLU inventory.')
     bundle.scenario_detail = scenario_detail
     bundle.crop_demand_by_country_comm_year = _crop_demand_map(scenario_detail, universe)
     bundle.energy_balance = _energy_balance(scenario_detail)
     bundle.resource_balance = _resource_balance(scenario_detail)
+    if not scenario_detail.empty:
+        pool_allocation,bundle.resource_pool_audit = allocate_shared_resource_limits(
+            scenario_detail,pd.to_numeric(scenario_detail['feedstock_demand_tdm'],errors='coerce'),
+            pd.to_numeric(scenario_detail['sustainable_supply_tdm'],errors='coerce'),
+            scenario_detail['resource_available_tdm'].notna() & ~_is_market_linked(scenario_detail['market_link']) & ~scenario_detail.solver_supply_control.isin(['cropland_trade','parent_output']))
+        if not np.allclose(pool_allocation['feasible_tdm'],scenario_detail['feasible_feedstock_demand_tdm'],equal_nan=True):
+            raise ValueError('Bioenergy resource pool audit differs from actual feasible activity')
     bundle.target_feasibility = _target_feasibility(scenario_detail)
     bundle.emissions_handoff = _emissions_handoff(scenario_detail)
+    if require_complete_beccs_accounting and not bundle.emissions_handoff.empty:
+        handoff = bundle.emissions_handoff
+        if (handoff['beccs_gross_capture_ktco2'].gt(0) &
+                ~handoff['handoff_status'].eq('ready_for_emissions_integration')).any():
+            raise ValueError('Positive BECCS capture has incomplete lifecycle emissions factors')
     bundle.land_handoff = _land_handoff(scenario_detail)
     bundle.residue_management_handoff = _residue_management_handoff(scenario_detail)
     bundle.coproduct_feed_handoff = _coproduct_feed_handoff(scenario_detail)
+    if not joint_coproduct_handoff.empty:
+        bundle.coproduct_feed_handoff = pd.concat(
+            [bundle.coproduct_feed_handoff, joint_coproduct_handoff], ignore_index=True)
     bundle.residue_feed_competition_handoff = _residue_feed_competition_handoff(scenario_detail)
-    bundle.energy_crop_land_requirement_by_country_year = _energy_crop_land_requirement_map(
-        bundle.land_handoff
-    )
+    bundle.energy_crop_land_requirement_by_country_year = (_energy_crop_land_requirement_map(bundle.land_handoff)
+        if dedicated_supply_mode=='eligible_only' else {})
     bundle.crop_residue_management_multiplier = _crop_residue_multiplier_map(
         bundle.residue_management_handoff
     )
@@ -2373,13 +2670,14 @@ def _energy_physical_consistency_diagnostics(detail: pd.DataFrame) -> pd.DataFra
     if not isinstance(detail, pd.DataFrame) or detail.empty:
         return pd.DataFrame(columns=columns)
     work = detail.copy()
+    physical_energy_per_tdm = usable_energy_gj_per_tdm(work)
     for col in ["energy_target_tj", "feedstock_demand_tdm", "lhv_gj_per_tdm", "conversion_efficiency"]:
         work[col] = pd.to_numeric(work.get(col), errors="coerce")
     energy = work["energy_target_tj"]
     physical = work["feedstock_demand_tdm"]
     lhv = work["lhv_gj_per_tdm"]
     eff = work["conversion_efficiency"].clip(lower=0.0)
-    usable_gj_per_tdm = lhv * eff
+    usable_gj_per_tdm = physical_energy_per_tdm
     implied = energy * 1000.0 / usable_gj_per_tdm.replace(0.0, np.nan)
     supplied = physical * usable_gj_per_tdm / 1000.0
     gap = energy - supplied
@@ -2430,6 +2728,17 @@ def write_bioenergy_bundle(bundle: BioenergyBundle, output_dir: str) -> None:
         index=False,
         encoding="utf-8-sig",
     )
+    bundle.quantity_basis_audit.to_csv(out / "bioenergy_quantity_basis_audit.csv",index=False)
+    bundle.joint_residue_ledger.to_csv(out / "bioenergy_joint_residue_input_ledger.csv",index=False)
+    bundle.residue_boundary_audit.to_csv(out / "bioenergy_residue_boundary_audit.csv",index=False)
+    bundle.residue_mix_audit.to_csv(out / "bioenergy_residue_mix_audit.csv",index=False)
+    bundle.wood_energy_conversion_audit.to_csv(out / "bioenergy_wood_energy_conversion_audit.csv",index=False)
+    bundle.wood_physical_ledger.to_csv(out / "bioenergy_wood_physical_ledger.csv",index=False)
+    bundle.wood_allocation_audit.to_csv(out / "bioenergy_wood_allocation_audit.csv",index=False)
+    bundle.noncrop_activity_audit.to_csv(out / "bioenergy_noncrop_activity_audit.csv",index=False)
+    bundle.historical_reference_audit.to_csv(out / "bioenergy_historical_primary_reference_audit.csv",index=False)
+    import json
+    (out / "bioenergy_historical_primary_reference_identity.json").write_text(json.dumps(bundle.historical_reference_identity,indent=2))
     bundle.scenario_detail.to_csv(
         out / "bioenergy_feedstock_use.csv",
         index=False,
@@ -2455,6 +2764,13 @@ def write_bioenergy_bundle(bundle: BioenergyBundle, output_dir: str) -> None:
         index=False,
         encoding="utf-8-sig",
     )
+    if bundle.geological_storage_accounts is not None:
+        from bioenergy_storage_dynamics import write_geological_storage_accounts
+        write_geological_storage_accounts(bundle.geological_storage_accounts,out)
+    bundle.resource_pool_audit.to_csv(out / "bioenergy_resource_pool_audit.csv",index=False,encoding="utf-8-sig")
+    bundle.beccs_storage_audit.to_csv(out / "bioenergy_beccs_storage_audit.csv",index=False,encoding="utf-8-sig")
+    import json
+    (out / "bioenergy_beccs_source_identity.json").write_text(json.dumps(bundle.beccs_source_identity,indent=2),encoding='utf-8')
     bundle.land_handoff.to_csv(
         out / "bioenergy_land_handoff.csv",
         index=False,
@@ -2470,6 +2786,9 @@ def write_bioenergy_bundle(bundle: BioenergyBundle, output_dir: str) -> None:
         index=False,
         encoding="utf-8-sig",
     )
+    bundle.coproduct_process_audit.to_csv(out / 'bioenergy_coproduct_process_audit.csv', index=False, encoding='utf-8-sig')
+    (out / 'bioenergy_coproduct_source_identity.json').write_text(
+        json.dumps(bundle.coproduct_source_identity, indent=2), encoding='utf-8')
     bundle.residue_feed_competition_handoff.to_csv(
         out / "bioenergy_residue_feed_competition_handoff.csv",
         index=False,

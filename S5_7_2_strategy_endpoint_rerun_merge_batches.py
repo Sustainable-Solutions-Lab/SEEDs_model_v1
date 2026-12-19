@@ -12,6 +12,7 @@ coalitions are present or ``--shapley`` is passed, the exact Shapley
 decomposition from the merged full-model reruns.
 """
 from __future__ import annotations
+from response_identity import validate_batch_response_directories
 
 import argparse
 import copy
@@ -25,16 +26,9 @@ import pandas as pd
 import S5_7_1_strategy_endpoint_rerun_max_reduction_potential as s57
 
 
-CONFIG = {
-    "output_dir": "",  # empty -> <NZF_OUTPUT_DIR>/Strategy_Endpoint_Max_Reduction_Potential
-    "batches_subdir": "batches",
-    "merged_subdir": "merged",
-    "total_batches": 0,  # 0/None -> auto-detect
-    "batch_tags": [],
-    "strict": True,
-    "shapley": None,  # None -> auto-detect from merged rows
-    "baseline_scenario_id": str(s57.CONFIG.get("baseline_scenario_id") or "S5_7_BASE"),
-}
+from run_settings import workflow_config
+
+CONFIG = workflow_config("S5_7_2_strategy_endpoint_rerun_merge_batches")
 
 
 def _parse_int(raw: object, *, name: str) -> int:
@@ -371,6 +365,7 @@ def run_merge(cfg: Mapping[str, object]) -> Path:
     root = _root_output_dir(cfg.get("output_dir", ""))
     merged_dir = root / str(cfg.get("merged_subdir", "merged") or "merged")
     batches_root, tags = _resolve_batch_tags(root, cfg)
+    validate_batch_response_directories([batches_root / tag for tag in tags], output_dir=merged_dir)
     strict = bool(cfg.get("strict", True))
     paths = s57.s56.DataPaths()
     database_identity = s57._cost_database_identity(paths)

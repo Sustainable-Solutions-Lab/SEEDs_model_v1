@@ -18,10 +18,10 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 
 RUN_STATUS_FILENAME = "run_status.json"
+EMISSION_ACTIVITY_VERSION = "physical_production_and_fao_coverage_v1"
 
 _TERMINAL_SUCCESS_PIPELINE_STATUSES = {
     "completed",
-    "completed_with_module_failures",
 }
 
 _EMISSION_MODULE_SUCCESS_STATUSES = {
@@ -357,11 +357,58 @@ def _rejected_resume(
     return ResumeValidation(False, str(reason), payload=payload)
 
 
+def scientific_solver_rejection(payload: Mapping[str, Any], *, expected_form: Optional[str] = None,
+                                require_current_audit: bool = False) -> Optional[str]:
+    """Reject contradictory scientific audits even if solver status says optimal.
+
+    Legacy callers may omit audit fields. Formal validation requires current
+    explicit solver quality and, for native CE, the original-equation audit.
+    """
+    solver=payload.get('solver') or {}
+    quality=payload.get('response_solver_quality') or {}
+    audit=payload.get('response_validation')
+    if not isinstance(solver,Mapping) or not isinstance(quality,Mapping):
+        return 'invalid_scientific_solver_status'
+    for name,block in [('solver',solver),('response_solver_quality',quality)]:
+        if 'accepted' in block and _optional_bool(block.get('accepted')) is not True:
+            return name+'_scientific_acceptance_rejected'
+    if audit is not None and (not isinstance(audit,Mapping) or _optional_bool(audit.get('passed')) is not True):
+        return 'original_equation_validation_rejected'
+    form=quality.get('response_form') or solver.get('response_form')
+    if expected_form is not None and form!=expected_form:
+        return 'response_form_mismatch_or_missing'
+    if require_current_audit:
+        if _optional_bool(solver.get('accepted')) is not True or _optional_bool(quality.get('accepted')) is not True:
+            return 'missing_current_scientific_acceptance'
+        try:
+            if int(quality.get('status'))!=2 or int(quality.get('solution_count',0))<1:
+                return 'invalid_current_solver_quality'
+        except (TypeError,ValueError,OverflowError):return 'invalid_current_solver_quality'
+    if form=='constant_elasticity':
+        if not isinstance(audit,Mapping) or _optional_bool(audit.get('passed')) is not True:
+            return 'missing_native_original_equation_validation'
+    try:ces_count=int(quality.get('ces_account_count',0))
+    except (TypeError,ValueError,OverflowError):return 'invalid_ces_account_count'
+    if require_current_audit and 'ces_account_count' not in quality:
+        return 'missing_current_ces_scope'
+    if ces_count and (_optional_bool(quality.get('ces_original_equations_passed')) is not True
+                      or _optional_bool(quality.get('ces_converged')) is not True):
+        return 'original_ces_equation_validation_rejected'
+    bioenergy=payload.get('bioenergy') or {}
+    if not isinstance(bioenergy,Mapping):
+        return 'invalid_bioenergy_assessment_status'
+    if (_optional_bool(bioenergy.get('effective')) is True
+            and bioenergy.get('postsolve_status') not in {'valid','not_applicable'}):
+        return 'bioenergy_postsolve_assessment_not_valid'
+    return None
+
+
 def validate_run_for_resume(
     path: PathLike,
     *,
     expected_scenario_id: Optional[str] = None,
     expected_resume_fingerprint: Optional[str] = None,
+    expected_luc_identity: Optional[Mapping[str, Any]] = None,
 ) -> ResumeValidation:
     """Validate the terminal status and emissions manifest before reuse.
 
@@ -397,6 +444,17 @@ def validate_run_for_resume(
         return _rejected_resume("missing_scenario_id", payload=payload)
     if expected_scenario_id is not None and scenario_id != str(expected_scenario_id):
         return _rejected_resume("scenario_id_mismatch", payload=payload)
+    run_config = payload.get('run_config') or {}
+    luc_identity = run_config.get('luc_accounting_identity') if isinstance(run_config, Mapping) else None
+    uses_cohorts = isinstance(run_config, Mapping) and run_config.get('luc_response_engine') == 'cohort'
+    if uses_cohorts or luc_identity is not None or expected_luc_identity is not None:
+        try:
+            from luc_response_identity import canonical_luc_identity, validate_saved_luc_identity
+            checked_luc = validate_saved_luc_identity(luc_identity)
+            if expected_luc_identity is not None and checked_luc != canonical_luc_identity(expected_luc_identity):
+                return _rejected_resume('luc_accounting_identity_mismatch', payload=payload)
+        except (ValueError, TypeError, KeyError, OSError) as exc:
+            return _rejected_resume(f'luc_accounting_identity_invalid:{exc}', payload=payload)
     if expected_resume_fingerprint is not None:
         run_config = payload.get("run_config")
         actual_fingerprint = (
@@ -430,6 +488,10 @@ def validate_run_for_resume(
             payload=payload,
         )
 
+    scientific_rejection = scientific_solver_rejection(payload)
+    if scientific_rejection:
+        return _rejected_resume(scientific_rejection, payload=payload)
+
     error = payload.get("error")
     if isinstance(error, Mapping):
         error_present = any(str(value or "").strip() for value in error.values())
@@ -449,6 +511,10 @@ def validate_run_for_resume(
     status_modules = _normalized_module_map(status_records)
     if not status_modules:
         return _rejected_resume("missing_or_invalid_status_modules", payload=payload)
+
+    if ({"GCE", "GLE"} & set(status_modules)
+            and emissions.get("activity_version") != EMISSION_ACTIVITY_VERSION):
+        return _rejected_resume("outdated_emission_activity_version", payload=payload)
 
     manifest_ref = str(emissions.get("manifest", "") or "").strip()
     if not manifest_ref:

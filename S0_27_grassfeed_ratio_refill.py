@@ -1,11 +1,14 @@
+from config_paths import get_data_path
 import pandas as pd
 import numpy as np
 import os
+from pathlib import Path
+from config_paths import get_src_base
 
 # Configure paths.
-base_dict_path = "../../src/dict_v3.xlsx"
-input_file_path = "../../input/Land/Feed_pasture/Grass_feed_ratio_by_country_livestock.xlsx"
-output_file_path = "../../input/Land/Feed_pasture/Grass_feed_ratio_by_country_livestock_refilled.xlsx"
+base_dict_path = get_data_path('dict_v3_path')
+input_file_path = "input/Land/Feed_pasture/Grass_feed_ratio_by_country_livestock.xlsx"
+output_file_path = "input/Land/Feed_pasture/Grass_feed_ratio_by_country_livestock_refilled.xlsx"
 
 # Define helpers.
 
@@ -40,12 +43,12 @@ def fill_crop_with_means(df, region_map_df):
     # First fill with regional means.
     df['Crop'] = df['Crop'].fillna(region_means)
     missing_after_region = df['Crop'].isna().sum()
-    print(f"  - 使用区域均值填充了 {missing_before - missing_after_region} 条缺失数据")
+    print(f"  - Filled {missing_before - missing_after_region} missing values using regional means")
     
     # Fill remaining gaps with world means.
     df['Crop'] = df['Crop'].fillna(global_means)
     missing_after_world = df['Crop'].isna().sum()
-    print(f"  - 使用世界均值填充了 {missing_after_region - missing_after_world} 条缺失数据")
+    print(f"  - Filled {missing_after_region - missing_after_world} missing values using global means")
     
     # Remove helper columns.
     df = df.drop(columns=['Region_agg2'])
@@ -55,14 +58,14 @@ def fill_crop_with_means(df, region_map_df):
 # Main program
 
 def main():
-    print("开始执行 S0_27_grassfeed_ratio_refill.py ...")
+    print("Starting S0_27_grassfeed_ratio_refill.py ...")
 
     
     # 1. Read the dictionary and get valid countries.
     
-    print(f"步骤 1: 读取字典文件 {base_dict_path} ...")
+    print(f"Step 1: Reading dictionary file {base_dict_path} ...")
     if not os.path.exists(base_dict_path):
-        print(f"错误: 找不到文件 {base_dict_path}")
+        print(f"Error: file not found: {base_dict_path}")
         return
 
     df_region_info = pd.read_excel(base_dict_path, sheet_name='region')
@@ -73,14 +76,14 @@ def main():
                  (df_region_info['Region_label_new'].notna())
     valid_countries = df_region_info.loc[valid_mask, 'M49_Country_Code'].unique()
     
-    print(f"  - 筛选出 {len(valid_countries)} 个有效国家代码")
+    print(f"  - Selected {len(valid_countries)} valid country codes")
 
     
     # 2. Read grass feed ratios.
     
-    print(f"步骤 2: 读取输入文件 {input_file_path} ...")
+    print(f"Step 2: Reading input file {input_file_path} ...")
     if not os.path.exists(input_file_path):
-        print(f"错误: 找不到输入文件 {input_file_path}")
+        print(f"Error: input file not found: {input_file_path}")
         return
 
     # Read country_level_weighted.
@@ -93,10 +96,10 @@ def main():
     
     # 3. Build Species x Valid Countries combinations.
     
-    print("步骤 3: 建立 Species 与 所有有效国家的正交组合...")
+    print("Step 3: Building Cartesian product of Species and valid countries...")
     
     all_species = df_input['Species'].dropna().unique()
-    print(f"  - 检测到 {len(all_species)} 种物种: {all_species}")
+    print(f"  - Detected {len(all_species)} species: {all_species}")
 
     # Create a Species-Country MultiIndex.
     idx_product = pd.MultiIndex.from_product([all_species, valid_countries], names=['Species', 'M49_Country_Code'])
@@ -112,12 +115,12 @@ def main():
     # Reindexing adds dictionary countries absent from the input, with Crop initially NaN.
     df_full = df_indexed.reindex(idx_product).reset_index()
     
-    print(f"  - 扩展后的行数: {len(df_full)} (应为 {len(all_species)} * {len(valid_countries)})")
+    print(f"  - Expanded row count: {len(df_full)} (expected {len(all_species)} * {len(valid_countries)})")
 
     
     # 4. Fill missing Crop values.
     
-    print("步骤 4: 填充 Crop 列缺失值 (区域均值 -> 世界均值)...")
+    print("Step 4: Filling missing Crop values (regional mean -> global mean)...")
     
     # Call the fill function.
     df_filled = fill_crop_with_means(df_full, df_region_info)
@@ -125,13 +128,13 @@ def main():
     # Check remaining NaNs, which may persist for species without any global data.
     final_nan_count = df_filled['Crop'].isna().sum()
     if final_nan_count > 0:
-        print(f"  - 警告: 仍有 {final_nan_count} 行 Crop 数据无法填充 (可能该物种无任何基础数据)，将填充为 0")
+        print(f"  - Warning: {final_nan_count} crop rows still cannot be filled (no base data for species); filling with 0")
         df_filled['Crop'] = df_filled['Crop'].fillna(0)
 
     
     # 5. Calculate Grass.
     
-    print("步骤 5: 计算 Grass 列 (Grass = 1 - Crop)...")
+    print("Step 5: Computing Grass column (Grass = 1 - Crop)...")
     
     df_filled['Grass'] = 1.0 - df_filled['Crop']
     
@@ -141,14 +144,14 @@ def main():
     
     # 6. Save results.
     
-    print(f"步骤 6: 保存结果到 {output_file_path} ...")
+    print(f"Step 6: Saving results to {output_file_path} ...")
     
     os.makedirs(os.path.dirname(output_file_path), exist_ok=True)
     
     with pd.ExcelWriter(output_file_path) as writer:
         df_filled.to_excel(writer, sheet_name='country_level_weighted', index=False)
         
-    print("处理完成！")
+    print("Processing complete.")
 
 if __name__ == "__main__":
     main()

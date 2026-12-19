@@ -15,10 +15,9 @@ import S5_3_1_sensitivity_panel_yield_ef_v2 as panel_v2
 import S5_3_3_merge_panel_yield_ef_batches as merge_base
 
 
-CONFIG = copy.deepcopy(merge_base.CONFIG)
-CONFIG["output_dir"] = str(panel_v2.CONFIG.get("output_dir", "") or "")
-CONFIG["resubmit_command"] = "bash submit_sbatch_S5_3_1_panel_yield_ef_v2.sh"
-CONFIG["data_summary_command"] = "python S5_3_2_panel_data_summary_v2.py"
+from run_settings import workflow_config
+
+CONFIG = workflow_config("S5_3_3_merge_panel_yield_ef_batches_v2")
 
 
 def main() -> None:

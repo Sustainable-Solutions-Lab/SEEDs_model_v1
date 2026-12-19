@@ -1,4 +1,5 @@
 from __future__ import annotations
+from config_paths import get_data_path
 
 import os
 from pathlib import Path
@@ -6,6 +7,7 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
+from config_paths import get_src_base
 
 
 TARGET_ELEMENTS = [
@@ -112,11 +114,9 @@ def _fill_with_means(
 
 def main() -> None:
     base_dir = Path(__file__).resolve().parent
-    dict_v3_path = (base_dir / ".." / ".." / "src" / "dict_v3.xlsx").resolve()
+    dict_v3_path = (Path(get_data_path('dict_v3_path'))).resolve()
     raw_path = (
         base_dir
-        / ".."
-        / ".."
         / "input"
         / "Manure_Stock"
         / "retired-unused-raw"
@@ -124,8 +124,6 @@ def main() -> None:
     ).resolve()
     out_path = (
         base_dir
-        / ".."
-        / ".."
         / "input"
         / "Manure_Stock"
         / "Environment_LivestockManure_with_ratio.csv"

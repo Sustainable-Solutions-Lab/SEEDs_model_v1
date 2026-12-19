@@ -1,4 +1,5 @@
 from __future__ import annotations
+from config_paths import get_data_path
 
 import argparse
 from pathlib import Path
@@ -19,12 +20,9 @@ EMISSION_INPUT_CANDIDATES = (
     "Emis/emissions_summary_By_Country_Process_Item.csv",
     "Emis/emissions_summary_By_Country_Process_Item.xlsx",
 )
-LUC_CROP_PROCESSES = {
-    "De/Reforestation_crop",
-    "Ag land abandonment_crop",
-    "Grassland conversion_crop",
-}
-LUC_PASTURE_PROCESSES = {"De/Reforestation_pasture", "Ag land abandonment_pasture"}
+from luc_process_labels import CROP_ALLOCATION_PROCESSES, PASTURE_ALLOCATION_PROCESSES
+LUC_CROP_PROCESSES = CROP_ALLOCATION_PROCESSES
+LUC_PASTURE_PROCESSES = PASTURE_ALLOCATION_PROCESSES
 LUC_TO_DEFORESTATION_PROCESSES = LUC_CROP_PROCESSES | LUC_PASTURE_PROCESSES
 FOREST_PROCESS = "Forest"
 DEFORESTATION_PROCESS = "De/Reforestation"
@@ -254,9 +252,8 @@ def _prepare_emission_source(scenario_path: Path) -> Tuple[pd.DataFrame, str]:
 
     prepared = _allocate_luc_to_items(prepared, scenario_path, year_col)
     prepared["Process"] = prepared["Process_raw"].map(process_map).fillna(prepared["Process_raw"])
-    prepared.loc[prepared["Process_raw"].isin(LUC_TO_DEFORESTATION_PROCESSES), "Process"] = (
-        DEFORESTATION_PROCESS
-    )
+    # Preserve the user's dictionary Process_map: clearing, restoration,
+    # abandonment and other conversions must not collapse into one old label.
     prepared.loc[prepared["Process_raw"].eq(FOREST_PROCESS), "Process"] = FOREST_PROCESS
     prepared = pie_base._expand_organic_soil_aggregate_items(prepared, year_col, item_map)
     prepared["Item"] = pie_base._map_item_to_summary(prepared["Item"], item_map)
@@ -323,7 +320,7 @@ def _load_food_kcal_by_item(scenario_path: Path, item_map: Dict[str, str]) -> pd
     if work.empty:
         return pd.DataFrame(columns=["Item", "food_t", "kcal_per_ton_weighted", "kcal"])
 
-    kcal_map = load_nutrient_factors_from_dict_v3(str(Path(get_src_base()) / "dict_v3.xlsx"), "energy")
+    kcal_map = load_nutrient_factors_from_dict_v3(get_data_path('dict_v3_path'), "energy")
     work["kcal_per_ton"] = work["commodity"].map(kcal_map).fillna(0.0)
     work["kcal"] = work["food_t"] * work["kcal_per_ton"]
     work["Item"] = pie_base._map_item_to_summary(work["commodity"], item_map)

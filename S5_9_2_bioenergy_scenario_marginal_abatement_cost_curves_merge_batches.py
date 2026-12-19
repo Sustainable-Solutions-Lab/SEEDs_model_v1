@@ -4,9 +4,10 @@
 For every selected bioenergy panel this program delegates the scenario-level
 deduplication and strict cost-provenance checks to the S5.7 merger, validates
 the completed v2.0 chain, combines the panel workbooks, and regenerates the
-PNG/SVG figure.  All persistent output must remain below ``Code/output``.
+PNG/SVG figure.  Persistent output follows the configured results root or an explicit legacy Code/output target.
 """
 from __future__ import annotations
+from run_settings import settings as get_setting
 
 import argparse
 import json
@@ -60,14 +61,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def _resolve_cli(
     args: argparse.Namespace,
 ) -> tuple[Path, str, tuple[chain.PanelCase, ...], int, bool, bool, bool]:
-    mode = str(args.mode or os.environ.get("S59_MODE", "") or "exact").strip().lower()
+    mode = str(args.mode or os.environ.get("S59_MODE", "") or get_setting("slurm","bioenergy_mode")).strip().lower()
     if mode not in {"quick", "exact"}:
         raise ValueError(f"mode must be quick or exact, got {mode!r}")
     output_raw = args.output_root or os.environ.get("S59_OUTPUT_ROOT", "") or DEFAULT_OUTPUT_ROOT
     output_root = chain.resolve_output_root(output_raw)
-    case_raw = args.cases or os.environ.get("S59_CASES", "") or "low,medium,high"
+    case_raw = args.cases or os.environ.get("S59_CASES", "") or get_setting("slurm","bioenergy_cases")
     cases = chain.parse_cases(case_raw)
-    default_batches = 32 if mode == "exact" else 3
+    default_batches = get_setting("slurm","s59")["batches"] if mode == "exact" else get_setting("slurm","quick_batches")
     total_raw = (
         args.total_batches
         if args.total_batches is not None
@@ -81,9 +82,9 @@ def _resolve_cli(
         raise ValueError(
             f"total_batches={total_batches} exceeds the {unique_plan_count} unique {mode} plans"
         )
-    strict = _optional_bool(args.strict, "S59_MERGE_STRICT", True)
-    input_audit = _optional_bool(args.input_audit, "S59_INPUT_AUDIT", True)
-    plot = _optional_bool(args.plot, "S59_PLOT", True)
+    strict = _optional_bool(args.strict, "S59_MERGE_STRICT", get_setting("workflows","S5_9")["merge_strict"])
+    input_audit = _optional_bool(args.input_audit, "S59_INPUT_AUDIT", get_setting("workflows","S5_9")["input_audit"])
+    plot = _optional_bool(args.plot, "S59_PLOT", get_setting("workflows","S5_9")["plot"])
     return output_root, mode, cases, total_batches, strict, input_audit, plot
 
 
@@ -162,7 +163,7 @@ def _merge_panel(
         {
             "output_dir": str(output_root / case.scenario),
             "total_batches": total_batches,
-            "batches_subdir": "batches",
+            "batches_subdir": get_setting("workflows","S5_9")["batches_subdir"],
             "merged_subdir": "merged",
             "strict": strict,
             "shapley": mode == "exact",

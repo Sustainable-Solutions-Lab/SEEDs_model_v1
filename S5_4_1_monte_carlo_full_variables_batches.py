@@ -4,9 +4,11 @@ import argparse
 import copy
 import os
 import re
+import site
+import socket
+import sys
+from importlib.util import find_spec
 from typing import Dict, Optional, Tuple
-
-import S5_4_1_monte_carlo_full_variables as fullmc
 
 
 def _parse_int(raw: object, *, name: str) -> int:
@@ -39,6 +41,10 @@ def _infer_batch_index(default: int) -> Tuple[int, str]:
 
 def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Run one S5_4_1 full-MC batch.")
+    parser.add_argument("--check-python", action="store_true",
+                        help="Test Python, SciPy, gurobipy and Excel dependencies without running MC.")
+    parser.add_argument("--check-excel", action="store_true",
+                        help="Also read the configured dictionary and livestock reference without running MC.")
     parser.add_argument("--batch-index", type=int, default=None)
     parser.add_argument("--total-batches", type=int, default=None)
     parser.add_argument("--assignment", type=str, default=None)
@@ -51,6 +57,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--keep-existing-runs", action="store_false", dest="clear_existing_runs")
     parser.add_argument("--max-runs", type=int, default=None)
     parser.add_argument("--samples", type=int, default=None)
+    parser.add_argument("--base-reference-dir", type=str,
+                        help="Accepted matching BASE shared by all batches.")
     parser.add_argument("--ef-intensity-baseline-emissions-csv", type=str, default=None)
     parser.add_argument("--require-ef-co2eq-intensity", action="store_true", default=None)
     parser.add_argument("--no-require-ef-co2eq-intensity", action="store_false", dest="require_ef_co2eq_intensity")
@@ -128,6 +136,8 @@ def _apply_overrides(
             resolved["max_runs"] = int(args.max_runs)
         if args.samples is not None:
             resolved["samples"] = int(args.samples)
+        if args.base_reference_dir:
+            resolved.setdefault("override_cfg", {})["base_reference_dir"] = args.base_reference_dir
         if args.ef_intensity_baseline_emissions_csv:
             resolved["ef_intensity_baseline_emissions_csv"] = str(args.ef_intensity_baseline_emissions_csv)
         if args.require_ef_co2eq_intensity is not None:
@@ -139,6 +149,53 @@ def _apply_overrides(
 
 def main() -> None:
     args = _build_arg_parser().parse_args()
+    # Log from the worker itself, before any model import can fail.
+    checking = args.check_python or args.check_excel
+    packages = ("scipy", "gurobipy", "numpy", "pandas", "xlrd", "openpyxl")
+    specs = {name: find_spec(name) for name in packages}
+    runtime = (
+        f"[SEEDS-PYTHON] host={socket.gethostname()} job={os.environ.get('SLURM_JOB_ID', '-')}"
+        f" sys.executable={sys.executable} version={sys.version.split()[0]} sys.prefix={sys.prefix}"
+        f" CONDA_DEFAULT_ENV={os.environ.get('CONDA_DEFAULT_ENV', '<unset>')}"
+        f" CONDA_PREFIX={os.environ.get('CONDA_PREFIX', '<unset>')}"
+        + "".join(f" {name}={spec.origin if spec else '<not found>'}" for name, spec in specs.items())
+    )
+    print(runtime, flush=True)
+    missing = [name for name, spec in specs.items() if spec is None]
+    if checking or missing:
+        paths = (
+            f"[SEEDS-PYTHON] cwd={os.getcwd()} PYTHONPATH={os.environ.get('PYTHONPATH', '<unset>')}"
+            f" PYTHONNOUSERSITE={os.environ.get('PYTHONNOUSERSITE', '<unset>')}"
+            f" ENABLE_USER_SITE={site.ENABLE_USER_SITE} user_site={site.getusersitepackages()}\n"
+            f"[SEEDS-PYTHON] sys.path={sys.path!r}"
+        )
+        if checking:
+            print(paths, flush=True)
+        if missing:
+            print(f"{runtime}\n{paths}\n[SEEDS-PYTHON] missing={','.join(missing)}", file=sys.stderr, flush=True)
+    if checking:
+        import scipy
+        from scipy.optimize import brentq
+        print(f"[SEEDS-PYTHON] scipy={scipy.__version__} scipy.optimize.{brentq.__name__} OK", flush=True)
+        import gurobipy as gp
+        print(f"[SEEDS-PYTHON] import gurobipy OK file={gp.__file__}", flush=True)
+        import xlrd
+        import openpyxl
+        import pandas as pd
+        print(f"[SEEDS-PYTHON] pandas={pd.__version__} xlrd={xlrd.__version__} "
+              f"openpyxl={openpyxl.__version__} Excel imports OK", flush=True)
+        if args.check_excel:
+            from config_paths import get_data_path
+            from dmi_reference import load_reference
+
+            pd.read_excel(get_data_path("dict_v3_path"), engine="openpyxl", nrows=1)
+            print("[SEEDS-PYTHON] dictionary XLSX OK", flush=True)
+            reference = load_reference(get_data_path("pasture_feed_bundle"))
+            print(f"[SEEDS-PYTHON] DMI reference OK accounts={len(reference.accounts)}", flush=True)
+        return
+
+    import S5_4_1_monte_carlo_full_variables as fullmc
+
     cfg = _apply_overrides(fullmc.CONFIG, args)
     fullmc.CONFIG.clear()
     fullmc.CONFIG.update(cfg)
@@ -160,9 +217,6 @@ def main() -> None:
     )
     if str(fullmc.CONFIG.get("output_dir", "") or "").strip():
         print(f"[S5_4_1_BATCH] output_dir={fullmc.CONFIG['output_dir']}")
-    ef_path = fullmc._resolve_ef_intensity_emissions_path(fullmc.CONFIG)
-    print(f"[S5_4_1_BATCH] ef_intensity_baseline_emissions_csv={ef_path or '<not found>'}")
-
     try:
         fullmc.main()
     finally:

@@ -50,6 +50,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--clear-existing-runs", action="store_true", default=None)
     parser.add_argument("--keep-existing-runs", action="store_false", dest="clear_existing_runs")
     parser.add_argument("--max-runs", type=int, default=None)
+    parser.add_argument("--stop-on-error", action="store_true", default=None)
     return parser
 
 
@@ -110,6 +111,8 @@ def _apply_overrides(
             resolved["clear_existing_run_dirs_when_no_resume"] = bool(args.clear_existing_runs)
         if args.max_runs is not None:
             resolved["max_runs"] = int(args.max_runs)
+        if args.stop_on_error is not None:
+            resolved["stop_on_error"] = args.stop_on_error
 
     output_dir_text = str(resolved.get("output_dir", "") or "").strip()
     output_root = panel._resolve_panel_output_root(output_dir_text)

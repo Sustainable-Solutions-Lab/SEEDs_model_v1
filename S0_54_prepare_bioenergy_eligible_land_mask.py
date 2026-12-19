@@ -8,6 +8,7 @@ CSV emitted here is the file consumed by S0_52_prepare_bioenergy_resource_constr
 """
 
 from __future__ import annotations
+from config_paths import get_data_path
 
 import argparse
 import math
@@ -357,7 +358,7 @@ def build_mask(args: argparse.Namespace) -> Dict[str, pd.DataFrame]:
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     paths = DataPaths()
-    country_mask = Path(args.country_mask_nc) if args.country_mask_nc else Path(get_input_base()) / "Land" / "LUH2_GCB2019" / "data" / "mask_LUH2_025d.nc"
+    country_mask = Path(args.country_mask_nc) if args.country_mask_nc else Path(get_data_path('aux_mask_luh2_025d_nc'))
     dict_v3 = args.dict_xlsx or paths.dict_v3_path
     lat, lon, country_ids, id_to_m49, m49_to_name = _load_country_mask(country_mask, dict_v3)
     known_ids = np.asarray(sorted(id_to_m49), dtype=np.int32)
@@ -472,7 +473,7 @@ def build_mask(args: argparse.Namespace) -> Dict[str, pd.DataFrame]:
 
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
-    default_input = Path(get_input_base()) / "Bioenergy"
+    default_input = Path(get_data_path('bioenergy'))
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-dir", default=str(default_input))
     parser.add_argument("--output-csv", default="bioenergy_energy_crop_eligible_land_mask.csv")

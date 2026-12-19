@@ -1,5 +1,7 @@
 # -*- coding: utf-8 -*-
 from __future__ import annotations
+from config_paths import workflow_output
+from response_identity import validate_batch_response_directories
 
 import argparse
 from pathlib import Path
@@ -12,15 +14,9 @@ import S5_1_1_sensitivity_mc_variable_effect as vareffect
 from S5_cost_summary_outputs import write_sensitivity_cost_summaries
 
 
-CONFIG = {
-    "output_dir": "",  # empty -> <NZF_OUTPUT_DIR>/MC_Sensitivity_Variable_Effect
-    "batch": {
-        "total_batches": 0,  # 0 -> auto-detect under batches/
-        "batch_tags": [],
-        "batches_subdir": "batches",
-        "strict": True,
-    },
-}
+from run_settings import workflow_config
+
+CONFIG = workflow_config("S5_1_3_merge_variable_effect_batches")
 
 
 def _ensure_dir(path: Path) -> None:
@@ -217,9 +213,10 @@ def main() -> None:
     root_output_dir = (
         Path(str(cfg.get("output_dir")).strip())
         if str(cfg.get("output_dir", "")).strip()
-        else Path(get_results_base()) / "MC_Sensitivity_Variable_Effect"
+        else workflow_output('s51')
     )
     batches_root, tags, strict = _resolve_batch_tags(root_output_dir, cfg)
+    validate_batch_response_directories([batches_root / tag for tag in tags], output_dir=root_output_dir)
 
     print(f"[S5_1_3] root_output_dir={root_output_dir}")
     print(f"[S5_1_3] batches_root={batches_root}")

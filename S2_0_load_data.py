@@ -1,10 +1,11 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """
 S2.0_load_data: Read and construct data aligned with dict_v3, FAOSTAT files, and scenario workflows.
 """
 from __future__ import annotations
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Dict, Tuple, List, Optional, Any
+from broiler_annual_flows import MODEL_FILE as PRODUCTION_FILE
 import logging
 import builtins
 from collections import defaultdict
@@ -15,8 +16,9 @@ import pandas as pd
 import os
 import sys
 import xarray as xr
-from config_paths import get_input_base, get_src_base
+from config_paths import get_data_path, get_input_base, get_src_base, get_feed_reference_base
 from runtime_data_cache import read_excel_cached as _runtime_read_excel_cached
+from response_data_provenance import file_content_sha256
 
 from S1_0_schema import Universe, ScenarioConfig, Node
 
@@ -34,7 +36,7 @@ def _check_file_exists(file_path: str, file_description: str, critical: bool = T
         Whether the file exists.
     """
     if not os.path.exists(file_path):
-        error_msg = f"\n{'='*80}\n? 错误: 找不到{file_description}\n文件路径: {file_path}\n{'='*80}\n"
+        error_msg = f"\n{'='*80}\nError: missing {file_description}\nFile path: {file_path}\n{'='*80}\n"
         print(error_msg, file=sys.stderr)
         if critical:
             sys.exit(1)
@@ -66,72 +68,57 @@ def _norm_m49(val) -> str:
 # paths
 @dataclass
 class DataPaths:
-    base: str = get_input_base()
-    luh2_data_dir: str = os.path.join(get_input_base(), "Land", "LUH2_GCB2019", "data")
-    # config/dictionaries under src
-    dict_v3_path: str = os.path.join(get_src_base(), "dict_v3.xlsx")
-    scenario_config_xlsx: str = os.path.join(get_src_base(), "Scenario_config_new.xlsx")
-    elasticity_xlsx: str = os.path.join(get_input_base(), "Driver", "Elasticity", "Elasticity_v3_processed_filled_by_region.xlsx")
-    feed_coeff_xlsx: str = os.path.join(get_input_base(), "Land", "Feed_pasture", "Feed_need_per_head_by_country_livestcok_refilled.xlsx")
-    feed_need_xlsx: str = os.path.join(get_input_base(), "Land", "Feed_pasture", "Feed_need_per_head_by_country_livestcok_refilled.xlsx")
-    grass_ratio_xlsx: str = os.path.join(get_input_base(), "Land", "Feed_pasture", "Grass_feed_ratio_by_country_livestock_refilled.xlsx")
-    pasture_dm_yield_xlsx: str = os.path.join(get_input_base(), "Land", "Feed_pasture", "Pasture_DM_yield_by_country.xlsx")
-    # inputs
-    production_faostat_csv: str = os.path.join(get_input_base(), "Production_Trade", "Production_Crops_Livestock_E_All_Data_NOFLAG_yield_refilled_baseYearFilled.csv")
-    fbs_csv: str = os.path.join(get_input_base(), "Production_Trade", "FoodBalanceSheets_E_All_Data_NOFLAG_demand_refilled.xlsx")
-    livestock_patterns_csv: str = os.path.join(get_input_base(), "Manure_Stock", "Environment_LivestockManure_with_ratio.csv")  # Point to the correct livestock stock file.
-    inputs_landuse_csv: str = os.path.join(get_input_base(), "Constraint", "Inputs_LandUse_E_All_Data_NOFLAG.csv")
-    fertilizer_efficiency_xlsx: str = os.path.join(get_input_base(), "Fertilizer", "Fertilizer_efficiency.xlsx")
-    prices_csv: str = os.path.join(get_input_base(), "Price_Cost", "Price", "World_Production_Value_per_Unit.xlsx")
-    price_wedge_xlsx: str = os.path.join(get_input_base(), "Price_Cost", "Price", "Price_wedge.xlsx")
-    armington_xlsx: str = os.path.join(get_input_base(), "Production_Trade", "Armington_elasticity.xlsx")
-    trade_crops_xlsx: str = os.path.join(get_input_base(), "Production_Trade", "Trade_CropsLivestock_E_All_Data_NOFLAG_filtered.xlsx")
-    trade_forestry_csv: str = os.path.join(get_input_base(), "Production_Trade", "Forestry_E_All_Data_NOFLAG.csv")
-    luh2_states_nc: str = os.path.join(get_input_base(), "Land", "LUH2_GCB2019", "data", "LUH2_GCB2019_states_2010_2020.nc4")
-    luh2_transitions_nc: str = os.path.join(get_input_base(), "Land", "LUH2_GCB2019", "data", "LUH2_GCB2019_transitions_2010_2020.nc4")
-    luh2_mask_nc: str = os.path.join(get_input_base(), "Land", "LUH2_GCB2019", "data", "mask_LUH2_025d.nc")
-    luc_param_xlsx: str = os.path.join(get_src_base(), "LUCE_parameter.xlsx")
-    # Simplified land-cover baseline file, preferred by default
-    land_cover_base_xlsx: str = os.path.join(get_input_base(), "Land", "Land_cover_base_refill.xlsx")
-    # Precomputed Forest EF file path
-    luce_forest_ef_xlsx: str = os.path.join(get_src_base(), "LUCE_parameter.xlsx")
-    # Simplified land-cover switch: True reads Excel; False extracts LUH2 NetCDF.
-    use_simplified_land_cover: bool = True
-    # Forest EF switch: True reads precomputed values; False derives them from historical data.
-    use_precomputed_forest_ef: bool = True
-    # optional price/cost sources under Price_Cost
-    faostat_prices_csv: str = os.path.join(get_input_base(), "Price_Cost", "Price", "Prices_E_All_Data_NOFLAG.csv")
-    macc_pkl: str = os.path.join(get_input_base(), "Price_Cost", "Cost", "MACC-Global-US.pkl")
-    # Canonical, versioned nine-strategy cost database used by the solver.
-    # The legacy XLSX path is retained for explicit backwards compatibility,
-    # but new unit-cost runs load and validate this JSON file fail-closed.
-    mitigation_cost_database_path: str = os.path.join(
-        get_input_base(),
-        "Price_Cost",
-        "Cost",
-        "food_mitigation_cost_database_v2.0.json",
-    )
-    unit_cost_xlsx: str = os.path.join(get_input_base(), "Price_Cost", "Cost", "MACC_2080_GapFilled_Final_overZero.xlsx")
-    # constraints
-    intake_constraint_xlsx: str = os.path.join(get_input_base(), "Constraint", "Intake_constraint.xlsx")
-    # optional emissions csvs
-    emis_fires_csv: str = os.path.join(get_input_base(), "Emissions_Land_Use_Fires_E_All_Data_NOFLAG.csv")
-    # drivers and others
-    population_wpp_csv: str = os.path.join(get_input_base(), "Driver", "Population", "WPP", "Population_E_All_Data_NOFLAG.csv")
-    temperature_xlsx: str = os.path.join(get_input_base(), "Driver", "Temperature", "SSP_IAM_V2_201811_Temperature.xlsx")
-    income_sspdb_xlsx: str = os.path.join(get_input_base(), "Driver", "Income", "SSPDB_future_GDP_with_change_ratio.xlsx")
-    sspdb_scenario: str = "SSP2_v9_130325"
-    production_trade_fbs_csv: str = os.path.join(get_input_base(), "Production_Trade", "FoodBalanceSheets_E_All_Data_NOFLAG_demand_refilled.xlsx")
-    nonfood_balance_csv: str = os.path.join(get_input_base(), "Production_Trade", "CommodityBalances_(non-food)_(2010-)_E_All_Data_NOFLAG.csv")
-    forestry_csv: str = os.path.join(get_input_base(), "Production_Trade", "Forestry_E_All_Data_NOFLAG.csv")
-    bioenergy_faostat_csv: str = os.path.join(get_input_base(), "Production_Trade", "Environment_Bioenergy_E_All_Data_NOFLAG.csv")
-    bioenergy_historical_feedstock_csv: str = os.path.join(get_input_base(), "Bioenergy", "bioenergy_historical_feedstock.csv")
-    bioenergy_scenario_csv: str = os.path.join(get_input_base(), "Bioenergy", "bioenergy_scenario_targets.csv")
-    bioenergy_feedstock_parameters_csv: str = os.path.join(get_input_base(), "Bioenergy", "bioenergy_feedstock_parameters.csv")
-    bioenergy_carrier_feedstock_share_csv: str = os.path.join(get_input_base(), "Bioenergy", "bioenergy_carrier_feedstock_share.csv")
-    bioenergy_resource_constraints_csv: str = os.path.join(get_input_base(), "Bioenergy", "bioenergy_resource_constraints.csv")
-    manure_stock_csv: str = os.path.join(get_input_base(), "Manure_Stock", "Environment_LivestockManure_E_All_Data_NOFLAG.csv")
-    manure_stock_with_ratio_csv: str = os.path.join(get_input_base(), "Manure_Stock", "Environment_LivestockManure_with_ratio.csv")
+    base: str = get_data_path("base")
+    luh2_data_dir: str = get_data_path("luh2_data_dir")
+    dict_v3_path: str = get_data_path("dict_v3_path")
+    scenario_config_xlsx: str = get_data_path("scenario_config_xlsx")
+    elasticity_xlsx: str = get_data_path("elasticity_xlsx")
+    feed_coeff_xlsx: str = get_data_path("feed_coeff_xlsx")
+    feed_need_xlsx: str = get_data_path("feed_need_xlsx")
+    grass_ratio_xlsx: str = get_data_path("grass_ratio_xlsx")
+    pasture_dm_yield_xlsx: str = get_data_path("pasture_dm_yield_xlsx")
+    production_faostat_csv: str = get_data_path("production_faostat_csv")
+    fbs_csv: str = get_data_path("fbs_csv")
+    livestock_patterns_csv: str = get_data_path("livestock_patterns_csv")
+    pasture_feed_input_mode: str = get_data_path("pasture_feed_input_mode")
+    dmi_reference_mode: str = get_data_path("dmi_reference_mode")
+    pasture_feed_bundle: str = get_data_path("pasture_feed_bundle")
+    inputs_landuse_csv: str = get_data_path("inputs_landuse_csv")
+    fertilizer_efficiency_xlsx: str = get_data_path("fertilizer_efficiency_xlsx")
+    prices_csv: str = get_data_path("prices_csv")
+    price_wedge_xlsx: str = get_data_path("price_wedge_xlsx")
+    armington_xlsx: str = get_data_path("armington_xlsx")
+    trade_crops_xlsx: str = get_data_path("trade_crops_xlsx")
+    trade_forestry_csv: str = get_data_path("trade_forestry_csv")
+    luh2_states_nc: str = get_data_path("luh2_states_nc")
+    luh2_transitions_nc: str = get_data_path("luh2_transitions_nc")
+    luh2_mask_nc: str = get_data_path("luh2_mask_nc")
+    luc_param_xlsx: str = get_data_path("luc_param_xlsx")
+    land_cover_base_xlsx: str = get_data_path("land_cover_base_xlsx")
+    luce_forest_ef_xlsx: str = get_data_path("luce_forest_ef_xlsx")
+    use_simplified_land_cover: bool = get_data_path("use_simplified_land_cover")
+    use_precomputed_forest_ef: bool = get_data_path("use_precomputed_forest_ef")
+    faostat_prices_csv: str = get_data_path("faostat_prices_csv")
+    macc_pkl: str = get_data_path("macc_pkl")
+    mitigation_cost_database_path: str = get_data_path("mitigation_cost_database_path")
+    unit_cost_xlsx: str = get_data_path("unit_cost_xlsx")
+    intake_constraint_xlsx: str = get_data_path("intake_constraint_xlsx")
+    emis_fires_csv: str = get_data_path("emis_fires_csv")
+    population_wpp_csv: str = get_data_path("population_wpp_csv")
+    temperature_xlsx: str = get_data_path("temperature_xlsx")
+    income_sspdb_xlsx: str = get_data_path("income_sspdb_xlsx")
+    sspdb_scenario: str = get_data_path("sspdb_scenario")
+    production_trade_fbs_csv: str = get_data_path("production_trade_fbs_csv")
+    nonfood_balance_csv: str = get_data_path("nonfood_balance_csv")
+    forestry_csv: str = get_data_path("forestry_csv")
+    bioenergy_faostat_csv: str = get_data_path("bioenergy_faostat_csv")
+    bioenergy_historical_feedstock_csv: str = get_data_path("bioenergy_historical_feedstock_csv")
+    bioenergy_scenario_csv: str = get_data_path("bioenergy_scenario_csv")
+    bioenergy_feedstock_parameters_csv: str = get_data_path("bioenergy_feedstock_parameters_csv")
+    bioenergy_carrier_feedstock_share_csv: str = get_data_path("bioenergy_carrier_feedstock_share_csv")
+    bioenergy_resource_constraints_csv: str = get_data_path("bioenergy_resource_constraints_csv")
+    manure_stock_csv: str = get_data_path("manure_stock_csv")
+    manure_stock_with_ratio_csv: str = get_data_path("manure_stock_with_ratio_csv")
 
 # helpers
 def _lc(df: pd.DataFrame) -> pd.DataFrame:
@@ -155,7 +142,7 @@ def _file_read_signature(path: Any) -> Tuple[Optional[int], Optional[int]]:
         return None, None
 
 @lru_cache(maxsize=_READ_CACHE_MAXSIZE)
-def _excel_sheet_names_cached(path_str: str, mtime: Optional[float]) -> Tuple[str, ...]:
+def _excel_sheet_names_cached(path_str: str, signature) -> Tuple[str, ...]:
     return tuple(pd.ExcelFile(path_str).sheet_names)
 
 def _excel_sheet_names(path: Any) -> Tuple[str, ...]:
@@ -201,20 +188,34 @@ def _read_excel_cached_impl(path_str: str,
     kwargs = dict(kwargs_key)
     return _runtime_read_excel_cached(path_str, *args, copy=False, **kwargs)
 
+_ELASTICITY_CALIBRATION_SHEETS = {
+    'Source_ledger', 'Source_records', 'Fill_ledger', 'Fill_donor_sets', 'Country_proxy_ledger',
+    'Demand_Cross_mean', 'Supply_Cross_mean', 'Supply-Temperature', 'Supply-Yield',
+    'Supply-Own-Price', 'Demand-Own-Price', 'Demand-Population', 'Demand-Income',
+}
+
+
 def _read_excel(path: Any, *args, **kwargs) -> Any:
+    from oilcrop_accounts import effective_dictionary
+    def scoped(value):
+        return effective_dictionary(value) if isinstance(value,pd.DataFrame) and 'Item_Emis' in value else value
     if isinstance(path, pd.ExcelFile):
-        return pd.read_excel(path, *args, **kwargs)
+        return scoped(pd.read_excel(path, *args, **kwargs))
     if not isinstance(path, (str, os.PathLike)):
-        return pd.read_excel(path, *args, **kwargs)
+        return scoped(pd.read_excel(path, *args, **kwargs))
+    sheet = kwargs.get('sheet_name', args[0] if args else 0)
+    if isinstance(sheet, str) and sheet in _ELASTICITY_CALIBRATION_SHEETS:
+        kwargs['content_sha256'] = file_content_sha256(path)
     try:
         args_key = _freeze_args(args)
         kwargs_key = _freeze_kwargs(kwargs)
     except Exception:
-        return pd.read_excel(path, *args, **kwargs)
+        kwargs.pop('content_sha256', None)
+        return scoped(pd.read_excel(path, *args, **kwargs))
     df = _read_excel_cached_impl(
         str(path), _file_read_signature(path), args_key, kwargs_key
     )
-    return _copy_df_result(df)
+    return scoped(_copy_df_result(df))
 
 @lru_cache(maxsize=_READ_CACHE_MAXSIZE)
 def _read_csv_cached_impl(path_str: str,
@@ -241,14 +242,24 @@ def _read_csv(path: Any, *args, **kwargs) -> Any:
     return _copy_df_result(df)
 
 def _read_fbs_table(path: str, **kwargs) -> pd.DataFrame:
+    from oilcrop_accounts import derive_fbs_rows,fill_missing_oilseed_production
     if str(path).lower().endswith(('.xlsx', '.xls')):
-        return _read_excel(path, **kwargs)
-    return _read_csv(path, **kwargs)
+        raw=_read_excel(path, **kwargs)
+    else:raw=_read_csv(path, **kwargs)
+    audit=[]
+    if 'Item' in raw and raw.Item.eq('Oilcrops').any():
+        production_path=DataPaths().production_faostat_csv
+        raw=fill_missing_oilseed_production(raw,_filter_select_rows(_read_csv(production_path)),audit=audit)
+    result=derive_fbs_rows(raw)
+    result.attrs['oilcrop_production_fallback_audit']=pd.DataFrame(audit)
+    return result
 
 def _faostat_wide_to_long(df: pd.DataFrame, value_name: str = 'Value') -> pd.DataFrame:
     """Convert FAOSTAT-style wide year columns (Y1961, ...) into long format."""
     if df is None or len(df) == 0:
         return df
+    df = df.copy(deep=False)
+    df.attrs = {}  # Audit metadata remains on the source frame.
     year_cols = [c for c in df.columns if isinstance(c, str) and c.strip().startswith('Y') and c.strip()[1:].isdigit()]
     if not year_cols:
         return df
@@ -338,7 +349,7 @@ def _build_emis_to_elast_map() -> Dict[str, str]:
     """Item_Emis -> Item_Elasticity_Map"""
     mapping: Dict[str, str] = {}
     try:
-        dict_path = os.path.join(get_src_base(), 'dict_v3.xlsx')
+        dict_path = get_data_path('dict_v3_path')
         df = _lc(_read_excel(dict_path, sheet_name='Emis_item'))
         if {'Item_Emis', 'Item_Elasticity_Map'}.issubset(df.columns):
             for r in df[['Item_Emis', 'Item_Elasticity_Map']].dropna().itertuples(index=False):
@@ -354,7 +365,7 @@ def _build_elast_to_emis_map() -> Dict[str, str]:
     """Item_Elasticity_Map -> Item_Emis"""
     mapping: Dict[str, str] = {}
     try:
-        dict_path = os.path.join(get_src_base(), 'dict_v3.xlsx')
+        dict_path = get_data_path('dict_v3_path')
         df = _lc(_read_excel(dict_path, sheet_name='Emis_item'))
         if {'Item_Emis', 'Item_Elasticity_Map'}.issubset(df.columns):
             for r in df[['Item_Emis', 'Item_Elasticity_Map']].dropna().itertuples(index=False):
@@ -370,7 +381,7 @@ def _build_elast_to_emis_multi() -> Dict[str, List[str]]:
     """Item_Elasticity_Map -> [Item_Emis...], potentially one-to-many, e.g. Milk to several dairy nodes."""
     mapping: Dict[str, List[str]] = {}
     try:
-        dict_path = os.path.join(get_src_base(), 'dict_v3.xlsx')
+        dict_path = get_data_path('dict_v3_path')
         df = _lc(_read_excel(dict_path, sheet_name='Emis_item'))
         if {'Item_Emis', 'Item_Elasticity_Map'}.issubset(df.columns):
             for r in df[['Item_Emis', 'Item_Elasticity_Map']].dropna().itertuples(index=False):
@@ -383,26 +394,63 @@ def _build_elast_to_emis_multi() -> Dict[str, List[str]]:
         pass
     return mapping
 
-def _build_cross_elasticity_map(df: pd.DataFrame, commodity_filter: Optional[set] = None) -> Dict[Tuple[str, str], Dict[str, float]]:
-    """Return {(m49, commodity) -> {other_commodity: elasticity}} for cross-price sheets."""
+@lru_cache(maxsize=4)
+def _cross_price_sources(path, workbook_sha256):
+    """Parse each source workbook just once for both response matrices."""
+    from cross_price_categories import trace_cross_price_sources
+    sheets = set(_excel_sheet_names_cached(str(path), workbook_sha256))
+    if 'Source_ledger' not in sheets:
+        if {'Fill_ledger', 'Fill_donor_sets'}.intersection(sheets):
+            raise ValueError(f'Missing Source_ledger for cross-price fill provenance in {path}')
+        return {}
+    ledger = _read_excel(path, sheet_name='Source_ledger')
+    if not {'Fill_ledger', 'Fill_donor_sets'}.intersection(sheets):
+        # Older unfilled workbooks support direct attribution only.
+        direct = {}
+        for row in ledger.loc[ledger.Sheet.isin(('Demand_Cross_mean', 'Supply_Cross_mean'))].itertuples(index=False):
+            if pd.notna(row.Source_rows):
+                direct.setdefault(row.Sheet, {}).setdefault((row.Country, row.Commodity), {})[row.Cross_item] = (
+                    float(row.mean), str(row.Source_rows))
+        return direct
+    missing = {'Fill_ledger', 'Fill_donor_sets', 'Source_records'} - sheets
+    if missing:
+        raise ValueError(f'Incomplete cross-price provenance in {path}: {sorted(missing)}')
+    proxy = (_read_excel(path, sheet_name='Country_proxy_ledger') if 'Country_proxy_ledger' in sheets
+             else pd.DataFrame(columns=['Sheet']))
+    return trace_cross_price_sources(ledger,
+        _read_excel(path, sheet_name='Source_records', usecols=['Source_row', 'Eligible', 'Effective_value']),
+        _read_excel(path, sheet_name='Fill_ledger'), _read_excel(path, sheet_name='Fill_donor_sets'), proxy)
+
+
+def _build_cross_elasticity_map(df: pd.DataFrame, commodity_filter: Optional[set] = None,
+                              *, category_groups=None, source_groups=None) -> Dict[Tuple[str, str], Dict[str, float]]:
+    """Load raw proxy rows and retain their price categories for entry calibration.
+
+    The returned matrix is the original expanded estimate. The main entry uses
+    category metadata and 2020 reference value shares before either response
+    form is built; legacy_repeat explicitly retains the old expanded values.
+    """
     out: Dict[Tuple[str, str], Dict[str, float]] = {}
     if df is None or df.empty:
         return out
     if 'M49_Country_Code' not in df.columns or 'Commodity' not in df.columns:
         return out
-    # Build elasticity_name -> Item_Emis mapping from dict_v3
-    elast_to_prod: Dict[str, str] = {}
+    # A shared price category (e.g. Milk) can map to several model commodities.
+    elast_to_prod: Dict[str, List[str]] = {}
     try:
-        dict_path = os.path.join(get_src_base(), 'dict_v3.xlsx')
+        dict_path = get_data_path('dict_v3_path')
         mapping_df = _lc(_read_excel(dict_path, sheet_name='Emis_item'))
         if {'Item_Elasticity_Map', 'Item_Emis'}.issubset(mapping_df.columns):
             for r in mapping_df[['Item_Elasticity_Map', 'Item_Emis']].dropna().itertuples(index=False):
                 elast_name = str(r.Item_Elasticity_Map).strip()
                 emis_name = str(r.Item_Emis).strip()
                 if elast_name and emis_name and elast_name.lower() not in {'nan', 'no'} and emis_name.lower() not in {'nan', 'no'}:
-                    elast_to_prod[elast_name] = emis_name
+                    targets = elast_to_prod.setdefault(elast_name, [])
+                    if emis_name not in targets:
+                        targets.append(emis_name)
     except Exception as e:
         print(f"Warning: Could not load commodity name mapping from dict_v3: {e}")
+    source_groups = source_groups or {}
     attr_by_col = {col: _tuple_field(col) for col in df.columns}
     base_cols = {'Commodity', 'M49_Country_Code'}
     for row in df.itertuples(index=False):
@@ -413,18 +461,27 @@ def _build_cross_elasticity_map(df: pd.DataFrame, commodity_filter: Optional[set
         commodity = str(getattr(row, attr_by_col['Commodity'])).strip()
         key = (m49, commodity)
         cross: Dict[str, float] = {}
+        cells = []
         for col, attr in attr_by_col.items():
             if col in base_cols:
                 continue
-            mapped_col = elast_to_prod.get(col, col)
-            if commodity_filter is not None and mapped_col not in commodity_filter:
+            mapped_cols = elast_to_prod.get(col, [col])
+            if commodity_filter is not None:
+                mapped_cols = [target for target in mapped_cols if target in commodity_filter]
+            if not mapped_cols:
                 continue
             val = pd.to_numeric(getattr(row, attr), errors='coerce')
             if pd.isna(val):
                 continue
-            cross[mapped_col] = float(val)
+            cells.append((str(col), tuple(mapped_cols), float(val)))
+            for mapped_col in mapped_cols:
+                cross[mapped_col] = float(val)
         if cross:
             out[key] = cross
+            if category_groups is not None:
+                from cross_price_categories import build_price_categories
+                country = str(getattr(row, attr_by_col.get('Country', ''), ''))
+                category_groups[key] = build_price_categories(cells, source_groups.get((country, commodity), {}))
     return out
 
 _AUTHORITATIVE_PROCESS_COST_OWNERS: Dict[str, str] = {
@@ -440,6 +497,12 @@ _AUTHORITATIVE_PROCESS_COST_OWNERS: Dict[str, str] = {
     'Ag land abandonment_pasture': 'Production value',
     'De/Reforestation_crop': 'Production value',
     'De/Reforestation_pasture': 'Production value',
+    'Deforestation_crop': 'Production value',
+    'Deforestation_pasture': 'Production value',
+    'Reforestation_crop': 'Production value',
+    'Reforestation_pasture': 'Production value',
+    'Agland abandonment_crop': 'Production value',
+    'Agland abandonment_pasture': 'Production value',
 }
 
 
@@ -453,7 +516,7 @@ def load_process_cost_mapping(dict_v3_path: str) -> Dict[str, str]:
     try:
         df = _lc(_read_excel(dict_v3_path, sheet_name='Emis_item'))
         if 'Process' not in df.columns or 'Process_Cost_Map' not in df.columns:
-            print("Warning: dict_v3 Emis_item表缺少Process或Process_Cost_Map列")
+            print("Warning: dict_v3 Emis_item sheet is missing Process or Process_Cost_Map column")
             return mapping
         for r in df[['Process', 'Process_Cost_Map']].dropna().itertuples(index=False):
             process = str(getattr(r, _tuple_field('Process'))).strip()
@@ -470,7 +533,7 @@ def load_process_cost_mapping(dict_v3_path: str) -> Dict[str, str]:
                 continue
             mapping[process] = cost_map
     except Exception as e:
-        print(f"Warning: 无法读取Process_Cost_Map映射: {e}")
+        print(f"Warning: failed to read Process_Cost_Map mapping: {e}")
     return mapping
 
 
@@ -486,7 +549,7 @@ def load_unit_cost_data(cost_xlsx_path: str, dict_v3_path: str) -> Tuple[Dict[Tu
     process_mapping = load_process_cost_mapping(dict_v3_path)
 
     if not os.path.exists(cost_xlsx_path):
-        print(f"Warning: 成本数据文件不存在: {cost_xlsx_path}")
+        print(f"Warning: cost data file does not exist: {cost_xlsx_path}")
         return unit_costs, process_mapping
 
     try:
@@ -494,7 +557,7 @@ def load_unit_cost_data(cost_xlsx_path: str, dict_v3_path: str) -> Tuple[Dict[Tu
         required_cols = {'M49_Country_Code', 'Process', 'Final_Unit_Cost'}
         if not required_cols.issubset(df.columns):
             missing = required_cols - set(df.columns)
-            print(f"Error: 成本数据缺少必要列: {missing}")
+            print(f"Error: cost data missing required columns: {missing}")
             return unit_costs, process_mapping
 
         for _, row in df.iterrows():
@@ -511,10 +574,10 @@ def load_unit_cost_data(cost_xlsx_path: str, dict_v3_path: str) -> Tuple[Dict[Tu
             except Exception:
                 continue
 
-        print(f"成功读取 {len(unit_costs)} 条单位减排成本数据")
-        print(f"成本数据覆盖的Process: {sorted(set(p for _, p in unit_costs.keys()))}")
+        print(f"Loaded {len(unit_costs)} unit abatement cost records")
+        print(f"Processes covered by cost data: {sorted(set(p for _, p in unit_costs.keys()))}")
     except Exception as e:
-        print(f"Error: 读取成本数据失败: {e}")
+        print(f"Error: failed to read cost data: {e}")
         import traceback
         traceback.print_exc()
 
@@ -526,7 +589,7 @@ def _country_by_m49(df: pd.DataFrame, universe: Universe, *, context: str = '') 
         return None
     if 'M49_Country_Code' not in df.columns:
         prefix = f"{context}: " if context else ""
-        raise ValueError(f"{prefix}缺少 M49_Country_Code 列")
+        raise ValueError(f"{prefix}missing M49_Country_Code column")
     codes = df['M49_Country_Code'].apply(_norm_m49)
     return codes
 
@@ -538,7 +601,7 @@ def _attach_country_from_m49(df_source: pd.DataFrame,
     """Assign country column to standardized M49 codes, and add country_name for display."""
     m49_codes = _country_by_m49(df_source, universe, context=context)
     if m49_codes is None:
-        raise ValueError(f"{context}: 缺少 M49_Country_Code 列，无法进行国家映射")
+        raise ValueError(f"{context}: missing M49_Country_Code column; cannot map countries")
     df_target = df_target.copy()
     df_target['M49_Country_Code'] = m49_codes.reindex(df_target.index)
     df_target['country'] = df_target['M49_Country_Code']
@@ -577,7 +640,7 @@ def load_luh2_land_cover(states_nc_path: str,
         return pd.DataFrame(columns=columns)
 
     try:
-        dict_path = os.path.join(get_src_base(), 'dict_v3.xlsx')
+        dict_path = get_data_path('dict_v3_path')
         region_df = _lc(_read_excel(dict_path, 'region'))
     except Exception:
         region_df = pd.DataFrame(columns=['Region_label_new', 'Region_maskID', 'ISO3 Code', 'M49_Country_Code'])
@@ -718,18 +781,18 @@ def load_land_cover_from_excel(excel_path: str,
     columns = ['M49_Country_Code', 'country', 'country_name', 'iso3', 'year', 'land_use', 'area_ha']
     
     if not (excel_path and os.path.exists(excel_path)):
-        print(f"[WARN] load_land_cover_from_excel: 文件不存在 {excel_path}")
+        print(f"[WARN] load_land_cover_from_excel: file does not exist {excel_path}")
         return pd.DataFrame(columns=columns)
     
     source_norm = str(source or 'LUH2').strip().upper()
     sheet_name = 'LUH2' if source_norm == 'LUH2' else 'FAO' if source_norm == 'FAO' else None
     if sheet_name is None:
-        raise ValueError(f"load_land_cover_from_excel: 未知source={source}")
+        raise ValueError(f"load_land_cover_from_excel: unknown source={source}")
 
     try:
         df = _read_excel(excel_path, sheet_name=sheet_name)
     except Exception as e:
-        print(f"[ERROR] load_land_cover_from_excel: 读取Excel失败 {e}")
+        print(f"[ERROR] load_land_cover_from_excel: failed to read Excel {e}")
         return pd.DataFrame(columns=columns)
 
     # Normalize column names.
@@ -745,19 +808,19 @@ def load_land_cover_from_excel(excel_path: str,
             elif 'land cover' in cl or 'land_cover' in cl:
                 land_cover_col = c
         if not m49_col or not land_cover_col:
-            raise ValueError(f"load_land_cover_from_excel: {excel_path} 缺少必要列 M49={m49_col}, Land_cover={land_cover_col}")
+            raise ValueError(f"load_land_cover_from_excel: {excel_path} missing required columns M49={m49_col}, Land_cover={land_cover_col}")
     else:
         m49_col = _find_col(df, ['M49_Country_Code', 'M49'])
         item_col = _find_col(df, ['Item'])
         elem_col = _find_col(df, ['Element'])
         df = df[df[elem_col].astype(str).str.strip().str.lower() == 'area']
         if df.empty:
-            print(f"[WARN] load_land_cover_from_excel: FAO表格中未找到Element=Area")
+            print(f"[WARN] load_land_cover_from_excel: Element=Area not found in FAO table")
             return pd.DataFrame(columns=columns)
 
     year_cols = [c for c in df.columns if c.startswith('Y') and c[1:].isdigit()]
     if not year_cols:
-        print(f"[ERROR] load_land_cover_from_excel: 未找到年份列 (Y2010, Y2011, ...)")
+        print(f"[ERROR] load_land_cover_from_excel: no year columns found (Y2010, Y2011, ...)")
         return pd.DataFrame(columns=columns)
 
     records = []
@@ -825,7 +888,7 @@ def load_land_cover_from_excel(excel_path: str,
             })
     
     if not records:
-        print(f"[WARN] load_land_cover_from_excel: 未生成任何记录")
+        print(f"[WARN] load_land_cover_from_excel: no records generated")
         return pd.DataFrame(columns=columns)
     
     out_df = pd.DataFrame.from_records(records, columns=columns)
@@ -841,7 +904,7 @@ def load_land_cover_from_excel(excel_path: str,
     else:
         out_df = out_df.groupby(group_cols, as_index=False)['area_ha'].sum()
     
-    print(f"[INFO] load_land_cover_from_excel: 加载 {len(out_df)} 条土地覆盖记录 from {os.path.basename(excel_path)} ({source_norm})")
+    print(f"[INFO] load_land_cover_from_excel: loaded {len(out_df)} land cover records from {os.path.basename(excel_path)} ({source_norm})")
     return out_df
 
 
@@ -864,13 +927,13 @@ def load_forest_ef_from_excel(excel_path: str,
     result: Dict[str, Dict[int, float]] = {}
     
     if not (excel_path and os.path.exists(excel_path)):
-        print(f"[WARN] load_forest_ef_from_excel: 文件不存在 {excel_path}")
+        print(f"[WARN] load_forest_ef_from_excel: file does not exist {excel_path}")
         return result
     
     try:
         df = _read_excel(excel_path, sheet_name=sheet_name)
     except Exception as e:
-        print(f"[ERROR] load_forest_ef_from_excel: 读取Excel失败 {e}")
+        print(f"[ERROR] load_forest_ef_from_excel: failed to read Excel {e}")
         return result
     
     # Normalize column names.
@@ -884,12 +947,12 @@ def load_forest_ef_from_excel(excel_path: str,
             break
     
     if not m49_col:
-        raise ValueError(f"load_forest_ef_from_excel: {excel_path} 未找到M49列")
+        raise ValueError(f"load_forest_ef_from_excel: M49 column not found in {excel_path}")
     
     # Get year columns.
     year_cols = [c for c in df.columns if c.startswith('Y') and c[1:].isdigit()]
     if not year_cols:
-        print(f"[ERROR] load_forest_ef_from_excel: 未找到年份列")
+        print(f"[ERROR] load_forest_ef_from_excel: no year columns found")
         return result
     
     for _, row in df.iterrows():
@@ -918,8 +981,16 @@ def load_forest_ef_from_excel(excel_path: str,
         if ef_by_year:
             result[m49_str] = ef_by_year
     
-    print(f"[INFO] load_forest_ef_from_excel: 加载 {len(result)} 个国家的Forest EF from {os.path.basename(excel_path)}")
+    print(f"[INFO] load_forest_ef_from_excel: loaded Forest EF for {len(result)} countries from {os.path.basename(excel_path)}")
     return result
+
+
+def _forestry_volume_m3(values: pd.Series, units: pd.Series) -> pd.Series:
+    scale = units.astype(str).str.lower().str.strip().str.replace('³', '3').map(
+        {'m3': 1.0, '1000 m3': 1000.0})
+    if scale.isna().any():
+        raise ValueError(f"Unsupported FAOSTAT forestry volume units: {units[scale.isna()].unique().tolist()}")
+    return values * scale
 
 
 def load_roundwood_supply(forestry_csv_path: str,
@@ -951,7 +1022,7 @@ def load_roundwood_supply(forestry_csv_path: str,
     if 'M49_Country_Code' in df.columns and 'M49_Country_Code' not in z.columns:
         z['M49_Country_Code'] = df['M49_Country_Code']
     try:
-        maps = load_emis_item_mappings(os.path.join(get_src_base(), 'dict_v3.xlsx'))
+        maps = load_emis_item_mappings(get_data_path('dict_v3_path'))
         z['commodity'] = z['item_raw'].map(maps.production_by_item).fillna(z['item_raw'])
     except Exception:
         z['commodity'] = z['item_raw']
@@ -961,17 +1032,10 @@ def load_roundwood_supply(forestry_csv_path: str,
         return pd.DataFrame(columns=columns)
     z = z[z['element'].astype(str).str.contains('production', case=False, na=False)]
     z['value'] = pd.to_numeric(z['value'], errors='coerce')
-    if c_unit:
-        z['unit'] = z['unit'].astype(str).str.lower()
-        z['roundwood_m3'] = z.apply(
-            lambda r: (r['value'] if np.isfinite(r['value']) else 0.0) *
-            (1000.0 if '1000' in r['unit'] else 1.0),
-            axis=1
-        )
-    else:
-        z['roundwood_m3'] = z['value']
-    z = z.dropna(subset=['roundwood_m3'])
-    z['roundwood_m3'] = pd.to_numeric(z['roundwood_m3'], errors='coerce').fillna(0.0)
+    z = z.dropna(subset=['value']).copy()
+    if not c_unit:
+        raise ValueError('Roundwood production is missing its volume unit')
+    z['roundwood_m3'] = _forestry_volume_m3(z['value'], z['unit'])
     if z.empty:
         return pd.DataFrame(columns=columns)
     if 'M49_Country_Code' not in z.columns:
@@ -1003,6 +1067,31 @@ def load_roundwood_supply(forestry_csv_path: str,
     return agg[['M49_Country_Code', 'country', 'iso3', 'year', 'roundwood_m3']]
 
 # universe
+def verify_income_source_metadata(path: str, scenario: str, expected_basis: str) -> Dict[str, Any]:
+    """Qualify the SSP GDP source before a formal per-capita income response.
+
+    The current workbook records total GDP at constant-2005 PPP prices. A
+    changed workbook/variable/unit must be reviewed rather than inferred from
+    a filename or accidentally divided by population a second time.
+    """
+    from model_response import ResponseDataError
+    frame = _read_excel(path, sheet_name='SSPDB_future_GDP',
+                        usecols=lambda c: str(c).upper() in {'SCENARIO', 'VARIABLE', 'UNIT'})
+    frame.columns = [str(c).upper() for c in frame.columns]
+    if not {'SCENARIO', 'VARIABLE', 'UNIT'}.issubset(frame.columns):
+        raise ResponseDataError('Income source lacks SCENARIO/VARIABLE/UNIT metadata')
+    selected = frame.loc[frame['SCENARIO'].astype(str).eq(str(scenario))]
+    variables = set(selected['VARIABLE'].dropna().astype(str))
+    units = set(selected['UNIT'].dropna().astype(str))
+    if variables != {'GDP|PPP'} or units != {'billion US$2005/yr'}:
+        raise ResponseDataError(f'Unverified income source: variables={variables}, units={units}, scenario={scenario}')
+    if expected_basis != 'real_gdp_total_ratio':
+        raise ResponseDataError(f'Income source is real GDP TOTAL, inconsistent with {expected_basis}')
+    return {'verified': True, 'income_input_basis': 'real_gdp_total_ratio',
+            'variable': 'GDP|PPP', 'unit': 'billion US$2005/yr',
+            'price_basis': 'constant_2005_PPP', 'scenario': str(scenario), 'source': str(path)}
+
+
 def build_universe_from_dict_v3(path: str, config: ScenarioConfig) -> Universe:
     region = _lc(_read_excel(path, sheet_name='region'))
     # Extract the process list from Process in Emis_item.
@@ -1014,7 +1103,7 @@ def build_universe_from_dict_v3(path: str, config: ScenarioConfig) -> Universe:
     c_label = _find_col(region, ['Region_label_new'])
     c_m49 = _find_col(region, ['M49_Country_Code', 'M49 Code', 'M49'])
     if not c_m49:
-        raise ValueError("dict_v3.region 缺少 M49 列，无法构建M49主键Universe")
+        raise ValueError("dict_v3.region missing M49 column; cannot build M49-keyed Universe")
     region_clean = region[region[c_label].astype(str).str.lower() != 'no'].copy()
     region_clean['country_label'] = region_clean[c_label].astype(str).str.strip()
     region_clean['m49_code'] = region_clean[c_m49].apply(_norm_m49)
@@ -1099,7 +1188,9 @@ def build_universe_from_dict_v3(path: str, config: ScenarioConfig) -> Universe:
                     processes=processes, process_meta=process_meta,
                     region_aggMC_by_country=region_aggMC_by_country,
                     item_cat2_by_commodity=item_cat2_by_commodity,
-                    ssp_region_by_country=ssp_region_by_country)
+                    ssp_region_by_country=ssp_region_by_country,
+                    region_agg2_by_country=dict(zip(region_clean['m49_code'], region_clean['Region_agg2'].str.strip()))
+                        if 'Region_agg2' in region_clean else {})
 
 # nodes skeleton
 def make_nodes_skeleton(universe: Universe) -> List[Node]:
@@ -1116,9 +1207,8 @@ def make_nodes_skeleton(universe: Universe) -> List[Node]:
 
 # elasticities
 def apply_supply_ty_elasticity(nodes: List[Node], elasticity_xlsx: str) -> None:
-    # optional; if not present, skip
-    if not os.path.exists(elasticity_xlsx):
-        return
+    if not os.path.isfile(elasticity_xlsx):
+        raise FileNotFoundError(f"Supply elasticity input does not exist: {elasticity_xlsx}")
     sheet_names = set(_excel_sheet_names(elasticity_xlsx))
     emis_to_elast = _build_emis_to_elast_map()
     def read(sheet: str) -> pd.DataFrame:
@@ -1128,7 +1218,10 @@ def apply_supply_ty_elasticity(nodes: List[Node], elasticity_xlsx: str) -> None:
     yield_map = _build_elasticity_map(read('Supply-Yield'))
     own_price_map = _build_elasticity_map(read('Supply-Own-Price'))
     commodity_filter = {str(n.commodity) for n in nodes}
-    supply_cross_map = _build_cross_elasticity_map(read('Supply_Cross_mean'), commodity_filter=commodity_filter)
+    supply_categories = {}
+    sources = _cross_price_sources(elasticity_xlsx, file_content_sha256(elasticity_xlsx))
+    supply_cross_map = _build_cross_elasticity_map(read('Supply_Cross_mean'), commodity_filter=commodity_filter,
+        category_groups=supply_categories, source_groups=sources.get('Supply_Cross_mean'))
 
     for n in nodes:
         elast_key = emis_to_elast.get(str(n.commodity), str(n.commodity))
@@ -1140,9 +1233,16 @@ def apply_supply_ty_elasticity(nodes: List[Node], elasticity_xlsx: str) -> None:
         if eta_y is not None:
             n.eps_supply_yield = float(eta_y)
         own = own_price_map.get(key)
-        if own is not None:
-            n.eps_supply = float(own)
+        if own is not None and not np.isfinite(own):
+            raise ValueError(f'Nonfinite supply own-price elasticity: {key} in {elasticity_xlsx}')
+        # Zero is only an inactive-account storage placeholder when missing.
+        # The model entry rejects such a value for a productive response account.
+        n.eps_supply = 0.0 if own is None else float(own)
+        n.meta['supply_price_missing'] = own is None
+        n.meta['supply_price_input'] = dict(workbook=str(elasticity_xlsx),
+            sheet='Supply-Own-Price', commodity=elast_key, value=own)
         cross = supply_cross_map.get(key)
+        n.meta['supply_cross_price_groups'] = supply_categories.get(key, ())
         if cross:
             n.meta['supply_cross'] = dict(cross)
             setattr(n, 'epsS_row', dict(cross))
@@ -1267,251 +1367,96 @@ FBS_DEMAND_COMPONENT_COLUMNS = [
 ]
 
 
-def build_demand_components_from_fbs(fbs_csv: str,
-                                     universe: Universe,
-                                     *,
-                                     production_lookup: Optional[Dict[Tuple[str, str, int], float]] = None,
-                                     latest_hist_prod: Optional[Dict[Tuple[str, str], Tuple[int, float]]] = None,
-                                     feed_override_df: Optional[pd.DataFrame] = None) -> pd.DataFrame:
-    if not os.path.exists(fbs_csv):
-        return pd.DataFrame(columns=FBS_DEMAND_COMPONENT_COLUMNS)
-    df_raw = _read_fbs_table(fbs_csv)
-    df_raw = _filter_select_rows(df_raw)
-    df = _lc(_faostat_wide_to_long(df_raw))
-    c_area = _find_col(df, ['Area'])
-    c_year = _find_col(df, ['Year'])
-    c_item = _find_col(df, ['Item'])
-    c_elem = _find_col(df, ['Element'])
-    c_val  = _find_col(df, ['Value'])
-    c_unit = _maybe_find_col(df, ['Unit'])
-    keep_cols = [c_area, c_year, c_item, c_elem, c_val] + ([c_unit] if c_unit else [])
-    z = df[keep_cols].copy()
-    rename_map = {c_area: 'area', c_year: 'year', c_item: 'item_raw', c_elem: 'element', c_val: 'value'}
-    if c_unit:
-        rename_map[c_unit] = 'unit'
-    z = z.rename(columns=rename_map)
-    if 'M49_Country_Code' in df.columns:
-        z['M49_Country_Code'] = df['M49_Country_Code']
-    z = _attach_country_from_m49(df, z, universe, context=f"FBS demand ({fbs_csv})")
-    if 'M49_Country_Code' in df.columns and 'M49_Country_Code' not in z.columns:
-        z['M49_Country_Code'] = df['M49_Country_Code']
-    try:
-        maps = load_emis_item_mappings(os.path.join(get_src_base(), 'dict_v3.xlsx'))
-        z['commodity'] = z['item_raw'].map(maps.production_by_item).fillna(z['item_raw'])
-    except Exception:
-        z['commodity'] = z['item_raw']
-    z = z[z['country'].isin(universe.countries)]
-    if z.empty:
-        return pd.DataFrame(columns=FBS_DEMAND_COMPONENT_COLUMNS)
 
-    if 'unit' in z.columns:
-        factors = z['unit'].astype(str).str.contains('1000', case=False, na=False).replace({True: 1000.0, False: 1.0})
-        z['value'] = pd.to_numeric(z['value'], errors='coerce').fillna(0.0) * factors
-    pivot = z.pivot_table(index=['country', 'year', 'commodity'],
-                          columns='element', values='value', aggfunc='sum').reset_index()
-    pivot.rename(columns={c: c.lower() for c in pivot.columns}, inplace=True)
-    food = pivot.get('food', pd.Series(0, index=pivot.index))
-    feed = pivot.get('feed', pd.Series(0, index=pivot.index))
-    seed = pivot.get('seed', pd.Series(0, index=pivot.index))
-    processing = pivot.get('processing', pd.Series(0, index=pivot.index))
-    losses = pivot.get('losses', pd.Series(0, index=pivot.index))
-    other_uses = pivot.get('other uses (non-food)', pd.Series(0, index=pivot.index))
-    tourist = pivot.get('tourist consumption', pd.Series(0, index=pivot.index))
-    stock_variation = pivot.get('stock variation', pd.Series(0, index=pivot.index))
-    base = pd.DataFrame({
-        'country': pivot['country'],
-        'year': pivot['year'],
-        'commodity': pivot['commodity'],
-        'food_t': food.fillna(0.0).astype(float),
-        'feed_t': feed.fillna(0.0).astype(float),
-        'seed_t': seed.fillna(0.0).astype(float),
-        'processing_t': processing.fillna(0.0).astype(float),
-        'losses_t': losses.fillna(0.0).astype(float),
-        'other_uses_t': other_uses.fillna(0.0).astype(float),
-        'tourist_consumption_t': tourist.fillna(0.0).astype(float),
-        'stock_variation_t': stock_variation.fillna(0.0).astype(float),
-    })
+def build_demand_components_from_fbs(fbs_csv: str, universe: Universe, *,
+        production_lookup=None, latest_hist_prod=None, feed_override_df=None,
+        dict_v3_path=None, production_scope_reference=None) -> pd.DataFrame:
+    """Canonical FBS uses; each source Item is resolved through Item_Demand_Map.
 
-    universe_set = set(universe.commodities or [])
-    prod_lookup = production_lookup or {}
-    latest_prod = latest_hist_prod or {}
-    def _norm_key(name: str) -> str:
-        return str(name).strip().lower()
-
-    def _resolve_targets(name: str) -> List[str]:
-        if name in universe_set:
-            return [name]
-        key = _norm_key(name)
-        if key in FBS_TO_UNIVERSE:
-            return FBS_TO_UNIVERSE[key]
-        if key.endswith(' and products'):
-            base_key = key[:-len(' and products')].strip()
-            if base_key in FBS_TO_UNIVERSE:
-                return FBS_TO_UNIVERSE[base_key]
-        if key.endswith('s') and key[:-1] in FBS_TO_UNIVERSE:
-            return FBS_TO_UNIVERSE[key[:-1]]
-        return []
-    def _production_value(country: str, commodity: str, year: int) -> float:
-        val = prod_lookup.get((country, commodity, year))
-        if val is None and latest_prod:
-            prev = latest_prod.get((country, commodity))
-            if prev is not None:
-                val = prev[1]
-        return max(float(val), 0.0) if val is not None else 0.0
-
-    rows: List[Dict[str, float]] = []
-    for row in base.itertuples(index=False):
-        targets = _resolve_targets(row.commodity)
-        if not targets:
-            continue
-
-        if len(targets) == 1:
-            weights = {targets[0]: 1.0}
-        else:
-            shares = [_production_value(row.country, tgt, int(row.year)) for tgt in targets]
-            total = sum(shares)
-            if total <= 0:
-                weights = {tgt: 1.0 / len(targets) for tgt in targets}
-            else:
-                weights = {tgt: share / total for tgt, share in zip(targets, shares)}
-
-        for tgt, weight in weights.items():
-            if weight <= 0:
-                continue
-            rows.append({
-                'country': row.country,
-                'year': int(row.year),
-                'commodity': tgt,
-                'food_t': float(row.food_t) * weight,
-                'feed_t': float(row.feed_t) * weight,
-                'seed_t': float(row.seed_t) * weight,
-                'processing_t': float(row.processing_t) * weight,
-                'losses_t': float(row.losses_t) * weight,
-                'other_uses_t': float(row.other_uses_t) * weight,
-                'tourist_consumption_t': float(row.tourist_consumption_t) * weight,
-                'stock_variation_t': float(row.stock_variation_t) * weight,
-            })
-
-    if not rows:
-        return pd.DataFrame(columns=FBS_DEMAND_COMPONENT_COLUMNS)
-
-    result = pd.DataFrame(rows)
-    component_cols = [
-        'food_t', 'feed_t', 'seed_t', 'processing_t', 'losses_t',
-        'other_uses_t', 'tourist_consumption_t', 'stock_variation_t',
-    ]
-    result = result.groupby(['country', 'year', 'commodity'], as_index=False)[component_cols].sum()
-
+    Production, nutrition and feed-species aliases are different namespaces.
+    This ledger is also the owner of unscaled seed and nonfood reference uses.
+    """
+    from item_dictionary import load_item_dictionary
+    from commodity_reference import components_from_long
+    if not os.path.exists(fbs_csv): raise FileNotFoundError(fbs_csv)
+    dictionary=load_item_dictionary(dict_v3_path or get_data_path('dict_v3_path'))
+    raw=_filter_select_rows(_read_fbs_table(fbs_csv))
+    frame=_lc(_faostat_wide_to_long(raw))
+    columns={name:_find_col(frame,[name]) for name in ['Area','Year','Item','Element','Value']}
+    unit=_maybe_find_col(frame,['Unit'])
+    keep=list(columns.values())+([unit] if unit else [])
+    if 'split_scope_version' in frame:keep.append('split_scope_version')
+    if 'oilcrop_scope_version' in frame:keep.append('oilcrop_scope_version')
+    work=frame[keep].copy().rename(columns={v:k.lower() for k,v in columns.items()})
+    work=work.rename(columns={'item':'item_raw'})
+    if unit:work=work.rename(columns={unit:'unit'})
+    work=_attach_country_from_m49(frame,work,universe,context='dictionary FBS reference accounts')
+    secondary=None
+    secondary_oil_audit=[]
+    composition_path=os.path.join(os.path.dirname(fbs_csv),'Demand_composition.xlsx')
+    if os.path.exists(composition_path):
+        from oilcrop_accounts import derive_fbs_rows
+        secondary=_lc(_faostat_wide_to_long(derive_fbs_rows(
+            _read_excel(composition_path,sheet_name='amount'),audit=secondary_oil_audit,strict=False)))
+        secondary=secondary.rename(columns={'M49_Country_Code':'country','Year':'year','Item':'item_raw',
+            'Element':'element','Value':'value','Unit':'unit'})
+        secondary['country']=secondary.country.map(_norm_m49)
+    result=components_from_long(work,dictionary,production_lookup=production_lookup,
+        countries=universe.countries,years=universe.years,secondary_long=secondary,
+        production_scope_reference=production_scope_reference)
+    attrs=dict(result.attrs)
+    if 'oilcrop_production_fallback_audit' in raw.attrs:
+        attrs['oilcrop_production_fallback_audit']=raw.attrs['oilcrop_production_fallback_audit']
+    if secondary_oil_audit:
+        rejected=pd.DataFrame(secondary_oil_audit)
+        attrs['oilcrop_secondary_scope_issues']=rejected[rejected.invalid_parent_control]
     if feed_override_df is not None and not feed_override_df.empty:
-        cols_needed = {'country', 'year', 'commodity', 'feed_t'}
-        if cols_needed.issubset(feed_override_df.columns):
-            override = feed_override_df[['country', 'year', 'commodity', 'feed_t']].copy()
-            override = override.groupby(['country','year','commodity'], as_index=False)['feed_t'].sum()
-            result = result.merge(override,
-                                  how='outer',
-                                  on=['country','year','commodity'],
-                                  suffixes=('', '_override'))
-            for col in [c for c in component_cols if c != 'feed_t']:
-                if col in result.columns:
-                    result[col] = result[col].fillna(0.0)
-            result['feed_t'] = result['feed_t_override'].fillna(result['feed_t']).fillna(0.0)
-            result = result.drop(columns=['feed_t_override'])
-        else:
-            pass  # silently ignore malformed overrides to avoid crashing
-
-    result['iso3'] = result['country'].map(universe.iso3_by_country)
-    # Keep the historical meaning of demand_total_t for backward compatibility.
-    result['demand_total_t'] = result['food_t'] + result['feed_t'] + result['seed_t']
-    result['fbs_accounted_total_t'] = result[component_cols].sum(axis=1)
-    return result[FBS_DEMAND_COMPONENT_COLUMNS]
+        keys=['country','commodity','year']
+        override=feed_override_df.groupby(keys,as_index=False).feed_t.sum(min_count=1)
+        result=result.merge(override,on=keys,how='outer',suffixes=('','_model'))
+        result['fbs_feed_t']=result.feed_t
+        result['feed_t']=result.feed_t_model.combine_first(result.feed_t)
+        result=result.drop(columns='feed_t_model')
+        result['feed_reference_source']=np.where(result.fbs_feed_t.eq(result.feed_t),'FBS','verified_livestock_model')
+    result['iso3']=result.country.map(universe.iso3_by_country)
+    result['demand_total_t']=result.food_t+result.feed_t+result.seed_t
+    result['fbs_accounted_total_t']=result.use_total_t
+    result.attrs.update(attrs)
+    return result
 
 
-def _load_demand_item_map(dict_v3_path: Optional[str]) -> Dict[str, str]:
-    if dict_v3_path is None:
-        try:
-            dict_v3_path = os.path.join(get_src_base(), 'dict_v3.xlsx')
-        except Exception:
-            return {}
-    if not os.path.exists(dict_v3_path):
-        return {}
-    try:
-        df = _read_excel(dict_v3_path, sheet_name='Emis_item')
-    except Exception:
-        return {}
-    if 'Item_Emis' not in df.columns or 'Item_Demand_Map' not in df.columns:
-        return {}
-    mapping: Dict[str, str] = {}
-    conflicts: Dict[str, set] = {}
-    for _, row in df[['Item_Emis', 'Item_Demand_Map']].dropna().iterrows():
-        comm = str(row['Item_Emis']).strip()
-        item = str(row['Item_Demand_Map']).strip()
-        if not comm or not item or item.lower() in {'no', 'nan'}:
-            continue
-        if item in mapping and mapping[item] != comm:
-            conflicts.setdefault(item, set()).update({mapping[item], comm})
-            continue
-        mapping[item] = comm
-    if conflicts:
-        logger = logging.getLogger(__name__)
-        sample = sorted(conflicts.items())[:5]
-        logger.warning(f"[FBS-DSQ] Item_Demand_Map 冲突 {len(conflicts)} 条，示例: {sample}")
-    return mapping
+
+def _load_demand_item_map(dict_v3_path=None):
+    from item_dictionary import load_item_dictionary, clean
+    import re
+    dictionary=load_item_dictionary(dict_v3_path or get_data_path('dict_v3_path'))
+    dictionary.unique_aliases('demand')  # Validate before producing legacy exact-name keys.
+    result={}
+    for item,value in dictionary.rows[['Item_Emis','Item_Demand_Map']].drop_duplicates().itertuples(index=False):
+        if clean(value):
+            for alias in re.split(r'[;|]',str(value)):
+                if clean(alias):result[alias.strip()]=item
+    return result
 
 
 def build_demand_total_from_fbs_domestic_supply(fbs_csv: str,
-                                                dict_v3_path: str,
-                                                universe: Universe) -> pd.DataFrame:
-    if not os.path.exists(fbs_csv):
-        return pd.DataFrame(columns=['country','iso3','year','commodity','demand_total_t'])
-    item_map = _load_demand_item_map(dict_v3_path)
-    if not item_map:
-        return pd.DataFrame(columns=['country','iso3','year','commodity','demand_total_t'])
-    df_raw = _read_fbs_table(fbs_csv)
-    df_raw = _filter_select_rows(df_raw)
-    raw_item_col = _find_col(df_raw, ['Item'])
-    raw_element_col = _find_col(df_raw, ['Element'])
-    item_mask = df_raw[raw_item_col].astype(str).str.strip().isin(item_map)
-    element_mask = (
-        df_raw[raw_element_col]
-        .astype(str)
-        .str.strip()
-        .str.lower()
-        .eq('domestic supply quantity')
-    )
-    df_raw = df_raw.loc[item_mask & element_mask].copy()
-    df = _lc(_faostat_wide_to_long(df_raw))
-    c_area = _find_col(df, ['Area'])
-    c_year = _find_col(df, ['Year'])
-    c_item = _find_col(df, ['Item'])
-    c_elem = _find_col(df, ['Element'])
-    c_val = _find_col(df, ['Value'])
-    c_unit = _maybe_find_col(df, ['Unit'])
-    keep_cols = [c_area, c_year, c_item, c_elem, c_val]
-    if c_unit:
-        keep_cols.append(c_unit)
-    z = df[keep_cols].copy()
-    rename_map = {c_area: 'area', c_year: 'year', c_item: 'item_raw', c_elem: 'element', c_val: 'value'}
-    if c_unit:
-        rename_map[c_unit] = 'unit'
-    z = z.rename(columns=rename_map)
-    if 'M49_Country_Code' in df.columns:
-        z['M49_Country_Code'] = df['M49_Country_Code']
-    z = _attach_country_from_m49(df, z, universe, context=f"FBS demand DSQ ({fbs_csv})")
-
-    z['item_raw'] = z['item_raw'].astype(str).str.strip()
-    z['commodity'] = z['item_raw'].map(item_map)
-    z = z.dropna(subset=['commodity'])
-    z = z[z['element'].astype(str).str.strip().str.lower() == 'domestic supply quantity']
-    if z.empty:
-        return pd.DataFrame(columns=['country','iso3','year','commodity','demand_total_t'])
-    z['value'] = pd.to_numeric(z['value'], errors='coerce').fillna(0.0)
-    if 'unit' in z.columns:
-        factors = z['unit'].astype(str).str.contains('1000', case=False, na=False).replace({True: 1000.0, False: 1.0})
-        z['value'] = z['value'] * factors
-    z['year'] = pd.to_numeric(z['year'], errors='coerce').astype(int)
-    result = z.groupby(['country', 'year', 'commodity'], as_index=False)['value'].sum()
-    result.rename(columns={'value': 'demand_total_t'}, inplace=True)
-    result['iso3'] = result['country'].map(universe.iso3_by_country)
+        dict_v3_path: str, universe: Universe, *, production_lookup=None,
+        components=None, production_scope_reference=None) -> pd.DataFrame:
+    """DSQ is a view of the shared account, including identical meat scope."""
+    if components is None:
+        if production_lookup is None:
+            paths=DataPaths()
+            production=build_faostat_production_indicators(paths.production_faostat_csv,
+                universe,load_emis_item_mappings(dict_v3_path),fbs_csv=fbs_csv)['production']
+            production_lookup={(r.country,r.commodity,int(r.year)):float(r.production_t)
+                for r in production.itertuples(index=False)}
+        components=build_demand_components_from_fbs(fbs_csv,universe,
+            production_lookup=production_lookup,dict_v3_path=dict_v3_path,
+            production_scope_reference=production_scope_reference)
+    result=components[['country','year','commodity','domestic_supply_t']].copy()
+    result=result.rename(columns={'domestic_supply_t':'demand_total_t'})
+    result=result[result.demand_total_t.notna()]
+    result['iso3']=result.country.map(universe.iso3_by_country)
     return result[['country','iso3','year','commodity','demand_total_t']]
 
 
@@ -1599,7 +1544,8 @@ def _load_trade_cropslivestock(path: str,
 def _load_trade_forestry(path: str,
                          items: List[str],
                          m49_to_country: Dict[str, str],
-                         area_lower_to_country: Dict[str, str]) -> pd.DataFrame:
+                         area_lower_to_country: Dict[str, str],
+                         *, rho_wood: float) -> pd.DataFrame:
     if not items or not os.path.exists(path):
         return pd.DataFrame(columns=['country','Item','year','import','export'])
     df = _lc(_read_csv(path))
@@ -1613,20 +1559,14 @@ def _load_trade_forestry(path: str,
     if df.empty:
         return pd.DataFrame(columns=['country','Item','year','import','export'])
     df['Item'] = df['Item'].astype(str).str.strip()
-    long_df = _melt_trade_quantities(df)
-    if long_df.empty:
-        return pd.DataFrame(columns=['country','Item','year','import','export'])
-    long_df['Element'] = long_df['Element'].astype(str).str.lower()
-    agg = long_df.groupby(['country','Item','year','Element'], as_index=False)['value'].sum()
-    piv = agg.pivot_table(index=['country','Item','year'], columns='Element', values='value', aggfunc='sum', fill_value=0.0).reset_index()
-    import_col = 'import quantity'
-    export_col = 'export quantity'
-    if import_col not in piv.columns:
-        piv[import_col] = 0.0
-    if export_col not in piv.columns:
-        piv[export_col] = 0.0
-    piv.rename(columns={import_col: 'import_t', export_col: 'export_t'}, inplace=True)
-    return piv[['country','Item','year','import_t','export_t']]
+    # Source reports solid wood volume. Both market sides use dry tonnes.
+    long_df = _faostat_wide_to_long(df, value_name='value').dropna(subset=['value'])
+    long_df['value'] = _forestry_volume_m3(long_df['value'], long_df['Unit']) * rho_wood
+    long_df['Element'] = long_df['Element'].str.lower()
+    mass = long_df.groupby(['country','Item','Year','Element'])['value'].sum().unstack()
+    return (mass.reindex(columns=['import quantity','export quantity'])
+            .rename(columns={'import quantity':'import_t','export quantity':'export_t'})
+            .reset_index().rename(columns={'Year':'year'}))
 
 def _load_trade_fbs(path: str,
                     items: List[str],
@@ -1645,6 +1585,12 @@ def _load_trade_fbs(path: str,
     else:
         data_frames = _read_csv(path, usecols=usecols, chunksize=200000)
     for chunk in data_frames:
+        # Production-derived FBS audits are nested DataFrames in attrs. They
+        # belong to the source ledger, not this numeric trade projection:
+        # pandas compares attrs during melt/concat and cannot compare frames.
+        # Copy before clearing so the source audit remains available unchanged.
+        chunk = chunk.copy()
+        chunk.attrs = {}
         chunk = _lc(chunk)
         chunk['Item'] = chunk['Item'].astype(str).str.strip()
         mask_item = chunk['Item'].isin(items)
@@ -1689,7 +1635,7 @@ def _load_trade_fbs(path: str,
     piv.rename(columns={import_col: 'import_t', export_col: 'export_t'}, inplace=True)
     return piv[['country','Item','year','import_t','export_t']]
 
-def load_trade_import_export(paths: DataPaths, universe: Universe) -> Tuple[Dict[Tuple[str, str, int], float], Dict[Tuple[str, str, int], float]]:
+def load_trade_import_export(paths: DataPaths, universe: Universe, *, rho_wood: Optional[float] = None) -> Tuple[Dict[Tuple[str, str, int], float], Dict[Tuple[str, str, int], float]]:
     try:
         emis_df = _lc(_read_excel(paths.dict_v3_path, 'Emis_item'))
     except Exception:
@@ -1747,7 +1693,13 @@ def load_trade_import_export(paths: DataPaths, universe: Universe) -> Tuple[Dict
         if source_name.endswith('.xlsx') and 'Trade_CropsLivestock' in source_name:
             table = _load_trade_cropslivestock(path, item_list, m49_to_country, area_lower_to_country)
         elif source_name.endswith('.csv') and 'Forestry' in source_name:
-            table = _load_trade_forestry(path, item_list, m49_to_country, area_lower_to_country)
+            if rho_wood is None:
+                from luc_emission_module import load_params_from_excel
+                rho_wood = load_params_from_excel(paths.luc_param_xlsx)['rho_wood']
+            if not np.isfinite(rho_wood) or rho_wood <= 0:
+                raise ValueError(f'Invalid dry wood density (tDM/m3): {rho_wood}')
+            table = _load_trade_forestry(path, item_list, m49_to_country, area_lower_to_country,
+                                         rho_wood=rho_wood)
         elif source_name.endswith('.csv') and 'FoodBalance' in source_name:
             table = _load_trade_fbs(path, item_list, m49_to_country, area_lower_to_country)
         else:
@@ -1768,8 +1720,10 @@ def load_trade_import_export(paths: DataPaths, universe: Universe) -> Tuple[Dict
                 continue
             for record in subset.itertuples(index=False):
                 key = (record.country, prod_name, int(record.year))
-                imports_by[key] += float(getattr(record, 'import_t', 0.0) or 0.0)
-                exports_by[key] += float(getattr(record, 'export_t', 0.0) or 0.0)
+                if pd.notna(record.import_t):
+                    imports_by[key] += float(record.import_t)
+                if pd.notna(record.export_t):
+                    exports_by[key] += float(record.export_t)
 
     return dict(imports_by), dict(exports_by)
 
@@ -1789,13 +1743,13 @@ def apply_fbs_components_to_nodes(nodes: List[Node], fbs_components: pd.DataFram
 def build_production_from_faostat(csv_path: str,
                                   universe: Universe,
                                   fbs_csv: Optional[str] = None) -> pd.DataFrame:
-    maps = load_emis_item_mappings(os.path.join(get_src_base(), 'dict_v3.xlsx'))
+    maps = load_emis_item_mappings(get_data_path('dict_v3_path'))
     data = build_faostat_production_indicators(csv_path, universe, maps, fbs_csv=fbs_csv)
     return data['production']
 
 
 def load_production_indicators(paths: DataPaths, universe: Universe) -> Dict[str, pd.DataFrame]:
-    maps = load_emis_item_mappings(os.path.join(get_src_base(), 'dict_v3.xlsx'))
+    maps = load_emis_item_mappings(get_data_path('dict_v3_path'))
     return build_faostat_production_indicators(paths.production_faostat_csv, universe, maps)
 
 
@@ -1805,11 +1759,13 @@ def load_production_statistics(paths: DataPaths,
     """Load production statistics, including crop and livestock parameters."""
     
     # Check critical inputs.
-    dict_v3_path = os.path.join(get_src_base(), 'dict_v3.xlsx')
-    _check_file_exists(dict_v3_path, "字典文件 (dict_v3.xlsx)", critical=True)
-    _check_file_exists(paths.production_faostat_csv, "生产数据文件 (Production_Crops_Livestock)", critical=True)
-    _check_file_exists(paths.manure_stock_with_ratio_csv, "畜牧存栏数据文件 (Environment_LivestockManure_with_ratio)", critical=True)
-    _check_file_exists(paths.feed_coeff_xlsx, "饲料需求系数文件 (Feed_need_per_head)", critical=True)
+    dict_v3_path = get_data_path('dict_v3_path')
+    _check_file_exists(dict_v3_path, "dictionary file (dict_v3.xlsx)", critical=True)
+    _check_file_exists(paths.production_faostat_csv, "production data file (Production_Crops_Livestock)", critical=True)
+    _check_file_exists(paths.manure_stock_with_ratio_csv, "livestock stock file (Environment_LivestockManure_with_ratio)", critical=True)
+    verified = getattr(paths, 'pasture_feed_input_mode', 'verified') == 'verified'
+    if not verified:
+        _check_file_exists(paths.feed_coeff_xlsx, "feed requirement coefficient file (Feed_need_per_head)", critical=True)
     
     maps = load_emis_item_mappings(dict_v3_path)
     stats = build_faostat_production_indicators(
@@ -1818,8 +1774,13 @@ def load_production_statistics(paths: DataPaths,
         maps,
         fbs_csv=paths.fbs_csv
     )
+    if verified:
+        from crop_production_recovery import apply_crop_production_recovery
+        stats = apply_crop_production_recovery(stats, paths.pasture_feed_bundle, universe, maps)
+        from crop_yield_reference import apply_crop_yield_reference
+        stats = apply_crop_yield_reference(stats, paths.pasture_feed_bundle, universe, maps)
     # Attach fish aquaculture yield (Fish, Seafood) from panel if available
-    fish_panel_path = os.path.join(get_input_base(), "Aquaculture", "fish_seafood_country_panel_2000_present.xlsx")
+    fish_panel_path = get_data_path('fish_panel')
     if os.path.exists(fish_panel_path):
         try:
             panel = _read_excel(fish_panel_path, sheet_name="country_year_panel")
@@ -1853,35 +1814,38 @@ def load_production_statistics(paths: DataPaths,
             print(f"[WARNING] Fish aquaculture yield load failed: {e}")
     else:
         print(f"[WARNING] Fish panel not found: {fish_panel_path}")
-    # WARNING: production must be extended to future years; otherwise 2080 livestock emissions cannot be computed
-    stats['production'] = _extend_future_years(stats['production'], 'production_t', universe)
-    stats['yield'] = _extend_future_years(stats['yield'], 'yield_t_per_ha', universe)
-    stats['slaughter'] = _extend_future_years(stats['slaughter'], 'slaughter_head', universe)
-    stats['livestock_yield'] = _extend_future_years(stats['livestock_yield'], 'yield_t_per_head', universe)
+    # Synchronize the prepared 2015/2020 ledgers before projecting references.
     
     # Load livestock stock from Environment_LivestockManure_with_ratio.csv
-    print(f"[INFO] 从 Environment_LivestockManure_with_ratio.csv 加载livestock stock数据...")
+    print(f"[INFO] Loading livestock stock data from Environment_LivestockManure_with_ratio.csv...")
     stock_from_env = build_livestock_stock_from_env(paths.manure_stock_with_ratio_csv, universe)
     if not stock_from_env.empty:
-        print(f"[INFO] OK 从Environment文件加载了 {len(stock_from_env)} 行stock数据")
+        print(f"[INFO] OK Loaded {len(stock_from_env)} stock rows from Environment file")
         stats['stock_env_raw'] = stock_from_env.copy()
         # Use stock from Environment file (more complete for livestock)
         stats['stock'] = stock_from_env
     else:
-        print(f"[WARNING] WARN Environment文件未找到stock数据，使用Production CSV的stock")
+        print(f"[WARNING] No stock data found in Environment file; using stock from Production CSV")
         stats['stock_env_raw'] = pd.DataFrame(columns=['country','iso3','year','commodity','stock_head'])
         stats['stock'] = _extend_future_years(stats['stock'], 'stock_head', universe)
     
-    # Extend stock to future years
-    stats['stock'] = _extend_future_years(stats['stock'], 'stock_head', universe)
+    if verified:
+        from dmi_reference import load_reference, sync_statistics, restrict_reference_countries
+        reference = load_reference(paths.pasture_feed_bundle)
+        reference = restrict_reference_countries(reference,
+            [universe.m49_by_country.get(c, c) for c in universe.countries])
+        stats = sync_statistics(stats, reference)
+        paths.dmi_reference = reference
+    from yield_peer_reference import repair_base_yields
+    repair_base_yields(stats, dict_v3_path)
+    for name, value in [('production','production_t'),('yield','yield_t_per_ha'),
+                        ('slaughter','slaughter_head'),('livestock_yield','yield_t_per_head'),
+                        ('stock','stock_head')]:
+        stats[name] = _extend_future_years(stats[name], value, universe)
     
     fert = load_fertilizer_statistics(paths.fertilizer_efficiency_xlsx, universe, maps)
-    feed = load_feed_requirement_per_head(
-        paths.feed_coeff_xlsx,
-        universe,
-        maps,
-        feed_requirement_scheme=feed_requirement_scheme,
-    )
+    feed = (stats['feed_requirement'] if verified else load_feed_requirement_per_head(
+        paths.feed_coeff_xlsx, universe, maps, feed_requirement_scheme=feed_requirement_scheme))
     # WARNING: use the correct manure file path
     manure = load_manure_management_ratio(paths.manure_stock_with_ratio_csv, universe, maps)
     stats.update({
@@ -1904,7 +1868,7 @@ def build_gce_activity_tables(production_csv: str,
     fertilizers_df = pd.DataFrame(columns=['country','iso3','year','n_fert_t'])
     if os.path.exists(fertilizer_eff_xlsx):
         try:
-            maps = load_emis_item_mappings(os.path.join(get_src_base(), "dict_v3.xlsx"))
+            maps = load_emis_item_mappings(get_data_path('dict_v3_path'))
             fert_stats = load_fertilizer_statistics(fertilizer_eff_xlsx, universe, maps)
             amt_df = fert_stats.get('amount', pd.DataFrame())
         except Exception:
@@ -1966,7 +1930,7 @@ def build_livestock_stock_from_env(csv_path: str, universe: Universe) -> pd.Data
     
     # Map item to commodity using dict_v3
     try:
-        maps = load_emis_item_mappings(os.path.join(get_src_base(), 'dict_v3.xlsx'))
+        maps = load_emis_item_mappings(get_data_path('dict_v3_path'))
         z['commodity'] = z['item_raw'].map(maps.stock_item_to_comm)
         # B04: some stock rows already use the canonical Item_Emis name
         # (Swine, Llamas), while Item_Stock_Map contains a different alias.
@@ -1981,10 +1945,10 @@ def build_livestock_stock_from_env(csv_path: str, universe: Universe) -> pd.Data
         z = z.dropna(subset=['commodity'])
         after_filter = len(z)
         if before_filter > after_filter:
-            print(f"[INFO] 过滤掉 {before_filter - after_filter} 行非dict_v3定义的Item (如'All Animals')")
+            print(f"[INFO] Filtered out {before_filter - after_filter} rows with non-dict_v3 items (e.g. 'All Animals')")
             
     except Exception as e:
-        print(f"[WARNING] 无法加载dict_v3映射: {e}")
+        print(f"[WARNING] Failed to load dict_v3 mapping: {e}")
         z['commodity'] = z['item_raw']
     
     # Filter to the universe's 198 valid countries.
@@ -2007,7 +1971,7 @@ def build_livestock_stock_from_env(csv_path: str, universe: Universe) -> pd.Data
         return _norm_m49(val)
     z['M49_Country_Code'] = z['M49_Country_Code'].apply(_format_m49_quote)
     
-    print(f"[INFO] OK 最终保留 {len(z)} 行stock数据 ({z['commodity'].nunique()} 个物种, {z['country'].nunique()} 个国家)")
+    print(f"[INFO] OK Retained {len(z)} stock rows ({z['commodity'].nunique()} species, {z['country'].nunique()} countries)")
     
     # Include M49_Country_Code in returned data.
     return z[['M49_Country_Code','country','iso3','year','commodity','stock_head']].reset_index(drop=True)
@@ -2135,7 +2099,7 @@ def load_intake_constraint(xlsx_path: str) -> Tuple[Dict[Tuple[str,int], float],
         cand = _maybe_find_col(df, ['kcal_min_pc','kcal_min','intake_kcal_pc','intake_kcal','rhs','value'])
         c_pop = _maybe_find_col(df, ['Population','Pop'])
         if not c_m49:
-            raise ValueError(f"load_intake_constraint: {xlsx_path} 缺少 M49_Country_Code 列")
+            raise ValueError(f"load_intake_constraint: {xlsx_path} missing M49_Country_Code column")
         if c_year and cand:
             z = df[[c_m49, c_year, cand] + ([c_pop] if c_pop else [])].copy()
             z.columns = ['M49_Country_Code','year','val'] + (['pop'] if c_pop else [])
@@ -2175,59 +2139,52 @@ def load_intake_constraint(xlsx_path: str) -> Tuple[Dict[Tuple[str,int], float],
     return rhs_map, kcal_map
 
 def load_land_area_limits(csv_path: str) -> Dict[Tuple[str,int], float]:
-    """Parse FAOSTAT Inputs csv to extract 'Land area' by country-year.
-    Returns {(m49_code, year): land_area_ha} where m49_code is in 'xxx format.
-    """
-    out: Dict[Tuple[str,int], float] = {}
-    if not os.path.exists(csv_path):
-        return out
-    df_raw = _read_csv(csv_path)
-    # Process wide data directly without wide_to_long.
-    # Required: M49_Country_Code, Item, Element, Y1961...Y2022.
-    df = df_raw.copy()
+    """Read FAOSTAT land area in ha and check it against national area."""
+    df = _read_csv(csv_path)
     df.columns = df.columns.str.strip()
-    
-    # Find M49.
-    m49_col = None
-    for c in df.columns:
-        if 'm49' in c.lower() and 'code' in c.lower():
-            m49_col = c
-            break
+    m49_col = next((c for c in df.columns if 'm49' in c.lower() and 'code' in c.lower()), None)
     if m49_col is None:
-        raise ValueError(f"load_land_area_limits: {csv_path} 缺少 M49_Country_Code 列")
-    
-    # Select Item='Land area' and Element='Area'.
+        raise ValueError(f"load_land_area_limits: {csv_path} missing M49_Country_Code column")
     item_col = _find_col(df, ['Item'])
     elem_col = _find_col(df, ['Element'])
-    unit_col = _maybe_find_col(df, ['Unit'])
-    
-    mask = (df[item_col].astype(str).str.strip() == 'Land area') & \
-           (df[elem_col].astype(str).str.strip() == 'Area')
-    df_land = df[mask].copy()
-    
-    # Find year columns such as Y1961 and Y2020.
-    year_cols = [c for c in df_land.columns if c.startswith('Y') and c[1:].isdigit()]
-    
-    for _, row in df_land.iterrows():
-        # Standardize M49 as apostrophe-prefixed three-digit strings.
-        raw_m49 = str(row[m49_col]).strip()
-        # Remove existing quotes, then add one consistently.
-        m49_code = _norm_m49(raw_m49)
-        if not m49_code:
+    unit_col = _find_col(df, ['Unit'])
+    selected = df.loc[df[item_col].astype(str).str.strip().isin(['Land area', 'Country area']) &
+                      df[elem_col].astype(str).str.strip().eq('Area')].copy()
+    if selected.empty:
+        raise ValueError(f'No land/country area records in {csv_path}')
+    selected['_country'] = selected[m49_col].map(_norm_m49)
+    selected['_item'] = selected[item_col].astype(str).str.strip()
+    if selected['_country'].isna().any() or selected['_country'].eq('').any():
+        raise ValueError(f'Missing country in land area input: {csv_path}')
+    if selected.duplicated(['_country', '_item']).any():
+        raise ValueError(f'Duplicate country/item in land area input: {csv_path}')
+    scales = selected[unit_col].astype(str).str.strip().str.lower().map({'ha': 1., '1000 ha': 1000.})
+    if scales.isna().any():
+        raise ValueError(f'Unsupported land area unit in {csv_path}')
+    years = [c for c in selected.columns if c.startswith('Y') and c[1:].isdigit()]
+    if not years:
+        raise ValueError(f'No annual land area values in {csv_path}')
+    area = selected[years].apply(pd.to_numeric, errors='raise').mul(scales, axis=0)
+    present = area.to_numpy(float)
+    if np.isinf(present).any() or (present < 0).any():
+        raise ValueError(f'Nonfinite or negative land area in {csv_path}')
+    area.index = pd.MultiIndex.from_frame(selected[['_country', '_item']])
+    out = {}
+    for (country, item), row in area.iterrows():
+        if item != 'Land area':
             continue
-        
-        unit_raw = str(row.get(unit_col, '')).strip().lower() if unit_col else ''
-        unit_scale = 1000.0 if '1000' in unit_raw else 1.0
-        for yc in year_cols:
-            try:
-                year = int(yc[1:])  # Y2020 -> 2020
-                val = float(row[yc])
-                if pd.notna(val):
-                    out[(m49_code, year)] = val * unit_scale
-            except (ValueError, TypeError):
+        national = area.loc[(country, 'Country area')] if (country, 'Country area') in area.index else None
+        for column, value in row.items():
+            if pd.isna(value):
                 continue
-    
+            if national is not None and pd.notna(national[column]) and value > national[column] + 1e-6:
+                raise ValueError(f'Land area exceeds country area: {country}, {column}, '
+                                 f'{value} > {national[column]} ha; source={csv_path}')
+            out[(country, int(column[1:]))] = float(value)
+    if not out:
+        raise ValueError(f'No land area values in {csv_path}')
     return out
+
 
 def build_energy_supply_rhs(fbs_csv: str, universe: Universe) -> Dict[Tuple[str,int], float]:
     """Build country-year total energy supply RHS from FAOSTAT FBS.
@@ -2241,7 +2198,7 @@ def build_energy_supply_rhs(fbs_csv: str, universe: Universe) -> Dict[Tuple[str,
     df = _lc(_faostat_wide_to_long(df_raw))
     c_m49 = _maybe_find_col(df, ['M49_Country_Code'])
     if not c_m49:
-        raise ValueError(f"build_energy_supply_rhs: {fbs_csv} 缺少 M49_Country_Code 列")
+        raise ValueError(f"build_energy_supply_rhs: {fbs_csv} missing M49_Country_Code column")
     c_year=_find_col(df,['Year']); c_elem=_find_col(df,['Element']); c_val=_find_col(df,['Value'])
     c_unit = _maybe_find_col(df, ['Unit'])
     # Energy per capita (kcal/capita/day)
@@ -2414,7 +2371,7 @@ def load_population_wpp(csv_path: str, universe: Optional[Universe] = None) -> D
     c_year = _maybe_find_col(df, ['Year'])
     c_val  = _maybe_find_col(df, ['Value','Population'])
     if not c_m49:
-        raise ValueError(f"load_population_wpp: {csv_path} 缺少 M49_Country_Code 列")
+        raise ValueError(f"load_population_wpp: {csv_path} missing M49_Country_Code column")
     if not (c_year and c_val):
         return out
 
@@ -2661,7 +2618,7 @@ def apply_temperature_multiplier_to_nodes(temp_xlsx: str,
 # yield calculation & assignment
 def compute_yield_from_prod_area(production_csv: str, inputs_csv: str, universe: Universe) -> pd.DataFrame:
     """Backward compatible wrapper that now derives yield directly from Production NOFLAG file."""
-    maps = load_emis_item_mappings(os.path.join(get_src_base(), 'dict_v3.xlsx'))
+    maps = load_emis_item_mappings(get_data_path('dict_v3_path'))
     data = build_faostat_production_indicators(production_csv, universe, maps)
     return data['yield']
 
@@ -2728,33 +2685,33 @@ def assign_grassland_coef_to_nodes(nodes: List[Node],
         )
         
         if not grassland_coef_ha_per_head:
-            print("[GRASSLAND_COEF] ?? 未计算到任何grassland系数，跳过分配")
+            print("[GRASSLAND_COEF] WARN: no grassland coefficients computed; skipping assignment")
             return
         
-        scope_label = "区域" if use_regional_aggregation else "国家"
-        print(f"[GRASSLAND_COEF] 已加载 {len(grassland_coef_ha_per_head)} 个{scope_label}-species grassland系数")
+        scope_label = "region" if use_regional_aggregation else "country"
+        print(f"[GRASSLAND_COEF] Loaded {len(grassland_coef_ha_per_head)} {scope_label}-species grassland coefficients")
         
         # Print unique species in the dictionary.
         unique_species = sorted(set(species for (region, species) in grassland_coef_ha_per_head.keys()))
-        print(f"[GRASSLAND_COEF] 字典中的species列表: {unique_species}")
+        print(f"[GRASSLAND_COEF] Species list in dict: {unique_species}")
         
         # Print unique regions/countries in the dictionary.
         unique_regions = sorted(set(region for (region, species) in grassland_coef_ha_per_head.keys()))
-        print(f"[GRASSLAND_COEF] 字典中的{scope_label}列表: {unique_regions}")
+        print(f"[GRASSLAND_COEF] {scope_label} list in dict: {unique_regions}")
         
         # Print sample grassland_coef keys.
         sample_keys = list(grassland_coef_ha_per_head.keys())[:10]
-        print(f"[GRASSLAND_COEF] 系数字典样例键: {sample_keys}")
+        print(f"[GRASSLAND_COEF] Sample coefficient keys: {sample_keys}")
         
         # Print Argentina's species using M49 keys.
         arg_m49 = next((m49 for m49, name in (universe.country_by_m49 or {}).items() if name == 'Argentina'), None)
         if arg_m49:
             argentina_species = sorted([species for (region, species) in grassland_coef_ha_per_head.keys() if region == arg_m49])
-            print(f"\n[GRASSLAND_COEF] ?? Argentina({arg_m49})可用的species: {argentina_species}")
+            print(f"\n[GRASSLAND_COEF] Available species for Argentina({arg_m49}): {argentina_species}")
             if len(argentina_species) < 10:
-                print(f"[GRASSLAND_COEF] ?? Argentina({arg_m49})只有 {len(argentina_species)} 个species，数据可能不完整！")
+                print(f"[GRASSLAND_COEF] WARN: Argentina({arg_m49}) has only {len(argentina_species)} species; data may be incomplete.")
         else:
-            print("\n[GRASSLAND_COEF] ?? Argentina未在country_by_m49中找到，跳过诊断")
+            print("\n[GRASSLAND_COEF] Argentina not found in country_by_m49; skipping diagnostics")
         
         # Calculate production-to-head conversion factors if stock_df is available.
         def _build_ton_per_head_maps() -> Tuple[Dict[Tuple[str, str], float], Dict[Tuple[str, str], float], Dict[str, float]]:
@@ -2778,10 +2735,10 @@ def assign_grassland_coef_to_nodes(nodes: List[Node],
                 merged['region'] = merged['country'].map(country_to_region)
                 region_ratio = merged.dropna(subset=['region']).groupby(['region', 'commodity'])['ton_per_head'].mean().to_dict()
                 world_ratio = merged.groupby('commodity')['ton_per_head'].mean().to_dict()
-                print(f"[GRASSLAND_COEF] ? ton/head映射：国家级 {len(country_ratio)} 对，区域级 {len(region_ratio)} 对，全球 {len(world_ratio)} 个品类")
+                print(f"[GRASSLAND_COEF] ton/head mapping: country={len(country_ratio)} pairs, region={len(region_ratio)} pairs, world={len(world_ratio)} items")
                 return country_ratio, region_ratio, world_ratio
             except Exception as e:
-                print(f"[GRASSLAND_COEF] ?? 构建ton/head映射失败: {e}")
+                print(f"[GRASSLAND_COEF] WARN: failed to build ton/head mapping: {e}")
                 if verbose:
                     import traceback
                     traceback.print_exc()
@@ -2801,7 +2758,7 @@ def assign_grassland_coef_to_nodes(nodes: List[Node],
                     if pd.notna(m49_raw) and region and region != 'no':
                         country_to_region[_norm_m49(m49_raw)] = region
             except Exception as e:
-                print(f"[GRASSLAND_COEF] ?? 从dict_v3加载区域映射失败: {e}")
+                print(f"[GRASSLAND_COEF] WARN: failed to load region mapping from dict_v3: {e}")
 
         hist_years = [y for y in universe.years if y <= 2020]
         base_year = max(hist_years) if hist_years else max(universe.years)
@@ -2850,14 +2807,14 @@ def assign_grassland_coef_to_nodes(nodes: List[Node],
             grouped['region'] = grouped['country_key'].map(country_to_region)
             region_map = grouped.dropna(subset=['region']).groupby(['region', 'commodity', 'year'])['yield_t_per_head'].mean().to_dict()
             world_map = grouped.groupby(['commodity', 'year'])['yield_t_per_head'].mean().to_dict()
-            print(f"[GRASSLAND_COEF]  yield_t_per_head映射：国家级 {len(country_map)} 对，区域级 {len(region_map)} 对，全球 {len(world_map)} 个品类-年份")
+            print(f"[GRASSLAND_COEF] yield_t_per_head mapping: country={len(country_map)} pairs, region={len(region_map)} pairs, world={len(world_map)} item-years")
             return country_map, region_map, world_map
 
         def _build_slaughter_ratio_maps() -> Tuple[Dict[str, str], Dict[Tuple[str, str, int], float], Dict[Tuple[str, str, int], float], Dict[Tuple[str, int], float]]:
             try:
                 emis_item_df = _read_excel(paths.dict_v3_path, sheet_name='Emis_item')
             except Exception as e:
-                print(f"[GRASSLAND_COEF] ?? 读取Item_SlaughteredRatio失败: {e}")
+                print(f"[GRASSLAND_COEF] WARN: failed to read Item_SlaughteredRatio: {e}")
                 return {}, {}, {}, {}
             ratio_item_by_emis: Dict[str, str] = {}
             ratio_element_by_item: Dict[str, str] = {}
@@ -2886,7 +2843,7 @@ def assign_grassland_coef_to_nodes(nodes: List[Node],
                 c_elem = _find_col(df, ['Element'])
                 c_val = _find_col(df, ['Value'])
             except Exception as e:
-                print(f"[GRASSLAND_COEF] ?? 读取屠宰率数据失败: {e}")
+                print(f"[GRASSLAND_COEF] WARN: failed to read slaughtered ratio data: {e}")
                 return ratio_item_by_emis, {}, {}, {}
             keep_cols = [c_area, c_year, c_item, c_elem, c_val]
             if 'M49_Country_Code' in df.columns:
@@ -2898,7 +2855,7 @@ def assign_grassland_coef_to_nodes(nodes: List[Node],
             try:
                 z = _attach_country_from_m49(df, z, universe, context="FAOSTAT slaughter ratio")
             except Exception as e:
-                print(f"[GRASSLAND_COEF] ?? 绑定国家失败: {e}")
+                print(f"[GRASSLAND_COEF] WARN: failed to bind countries: {e}")
                 return ratio_item_by_emis, {}, {}, {}
             if 'M49_Country_Code' in z.columns:
                 z['M49_Country_Code'] = z['M49_Country_Code'].apply(_norm_m49)
@@ -2916,7 +2873,7 @@ def assign_grassland_coef_to_nodes(nodes: List[Node],
             grouped['region'] = grouped['country'].map(country_to_region)
             region_map = grouped.dropna(subset=['region']).groupby(['region', 'item_raw', 'year'])['value'].mean().to_dict()
             world_map = grouped.groupby(['item_raw', 'year'])['value'].mean().to_dict()
-            print(f"[GRASSLAND_COEF]  slaughter_ratio映射：国家级 {len(country_map)} 对，区域级 {len(region_map)} 对，全球 {len(world_map)} 个Item-年份")
+            print(f"[GRASSLAND_COEF] slaughter_ratio mapping: country={len(country_map)} pairs, region={len(region_map)} pairs, world={len(world_map)} item-years")
             return ratio_item_by_emis, country_map, region_map, world_map
 
         yield_country_map, yield_region_map, yield_world_map = _build_livestock_yield_maps(livestock_yield_df)
@@ -3020,14 +2977,14 @@ def assign_grassland_coef_to_nodes(nodes: List[Node],
                     species_name = item_feed_clean.replace(' ', '_').lower()
                     commodity_to_species[item_emis_clean] = species_name
             
-            print(f"[GRASSLAND_COEF] ? 从dict_v3加载了 {len(commodity_to_species)} 个 Item_Emis??Item_Feed_Map 映射")
+            print(f"[GRASSLAND_COEF] Loaded {len(commodity_to_species)} Item_Emis -> Item_Feed_Map mappings from dict_v3")
             # Print the first 15 mapping examples.
             sample_mapping = list(commodity_to_species.items())[:15]
-            print(f"[GRASSLAND_COEF] 映射样例:")
+            print(f"[GRASSLAND_COEF] Mapping sample:")
             for emis, feed in sample_mapping:
                 print(f"  '{emis}' ?? '{feed}'")
         except Exception as e:
-            print(f"[GRASSLAND_COEF] ?? 从dict_v3加载映射失败: {e}，使用默认映射")
+            print(f"[GRASSLAND_COEF] WARN: failed to load mapping from dict_v3: {e}; using default mapping")
             # Fall back to default mappings.
             commodity_to_species = {
                 'Cattle, dairy': 'dairy_cattle',
@@ -3065,7 +3022,7 @@ def assign_grassland_coef_to_nodes(nodes: List[Node],
         # Count matches.
         livestock_node_count = sum(1 for n in nodes if is_livestock(n.commodity))
         mapped_commodities = sum(1 for n in nodes if n.commodity in commodity_to_species)
-        print(f"[GRASSLAND_COEF] 总节点数: {len(nodes)}, Livestock节点数: {livestock_node_count}, 可映射节点: {mapped_commodities}")
+        print(f"[GRASSLAND_COEF] Total nodes: {len(nodes)}, Livestock nodes: {livestock_node_count}, Mappable nodes: {mapped_commodities}")
         
         # Check all Argentina livestock nodes across all years.
         argentina_all_livestock = {}
@@ -3076,9 +3033,9 @@ def assign_grassland_coef_to_nodes(nodes: List[Node],
                 argentina_all_livestock[n.commodity].append(n.year)
         
         if argentina_all_livestock:
-            print(f"\n[GRASSLAND_COEF] ?? Argentina所有livestock节点:")
+            print(f"\n[GRASSLAND_COEF] All Argentina livestock nodes:")
             for comm, years in sorted(argentina_all_livestock.items()):
-                print(f"  {comm:30s} | 年份数: {len(years)}, 年份范围: {min(years)}-{max(years)}")
+                print(f"  {comm:30s} | years: {len(years)}, range: {min(years)}-{max(years)}")
         
         # Assign coefficients to nodes.
         assigned_count = 0
@@ -3105,12 +3062,12 @@ def assign_grassland_coef_to_nodes(nodes: List[Node],
             # Argentina 2020, using M49 keys
             if arg_m49 and n.country == arg_m49 and n.year == 2020:
                 if species is None:
-                    argentina_2020_unmatched.append((n.commodity, "commodity未在commodity_to_species字典中"))
+                    argentina_2020_unmatched.append((n.commodity, "commodity not found in commodity_to_species dict"))
                     continue
                 
                 # Print lookup keys on the first pass and record all commodity mappings.
                 if len(argentina_2020_matched) == 0 and len(argentina_2020_unmatched) == 0:
-                    print(f"\n[GRASSLAND_COEF] ?? Argentina({arg_m49}) commodity??species映射检查:")
+                    print(f"\n[GRASSLAND_COEF] Argentina({arg_m49}) commodity -> species mapping check:")
                     print(f"  country_to_region['{arg_m49}'] = '{region}'")
                     # Print all Argentina livestock commodity-to-species mappings.
                     argentina_livestock = [nd for nd in nodes if nd.country == arg_m49 and nd.year == 2020 and is_livestock(nd.commodity)]
@@ -3127,8 +3084,8 @@ def assign_grassland_coef_to_nodes(nodes: List[Node],
                     # Check whether failures arise from region names or species names.
                     region_exists = any(r == region for r, s in grassland_coef_ha_per_head.keys())
                     species_exists = any(s == species for r, s in grassland_coef_ha_per_head.keys())
-                    detail = f"region存在={region_exists}, species存在={species_exists}"
-                    argentina_2020_unmatched.append((n.commodity, f"grassland_coef中找不到('{region}', '{species}') | {detail}"))
+                    detail = f"region_exists={region_exists}, species_exists={species_exists}"
+                    argentina_2020_unmatched.append((n.commodity, f"('{region}', '{species}') not found in grassland_coef | {detail}"))
                     continue
 
                 # Convert to ha/tonne, preferring yield times slaughter ratio, then production/stock fallback.
@@ -3139,7 +3096,7 @@ def assign_grassland_coef_to_nodes(nodes: List[Node],
                     n.meta['grassland_coef'] = float(coef_ha_per_ton)
                     assigned_count += 1
                 else:
-                    argentina_2020_unmatched.append((n.commodity, "ton_per_head缺失：yield/屠宰率与产量-存栏比均无有效数据"))
+                    argentina_2020_unmatched.append((n.commodity, "ton_per_head missing: no valid yield/slaughter_ratio or production-to-stock ratio"))
                 continue
 
             # Process other nodes normally.
@@ -3166,41 +3123,41 @@ def assign_grassland_coef_to_nodes(nodes: List[Node],
                 skipped_nodes[key] = skipped_nodes.get(key, 0) + 1
                 skipped_count += 1
         
-        print(f"[GRASSLAND_COEF] ? 已为 {assigned_count} 个livestock节点分配grassland系数")
-        print(f"[GRASSLAND_COEF] ??  跳过 {skipped_count} 个节点（缺少ton_per_head数据）")
+        print(f"[GRASSLAND_COEF] Assigned grassland coefficients to {assigned_count} livestock nodes")
+        print(f"[GRASSLAND_COEF] Skipped {skipped_count} nodes (missing ton_per_head data)")
         
         # Summarize skipped nodes by country-commodity.
         if skipped_nodes:
-            print(f"\n[GRASSLAND_COEF] ?? 跳过节点汇总（所有 {len(skipped_nodes)} 个country-commodity组合）:")
+            print(f"\n[GRASSLAND_COEF] Skipped nodes summary (all {len(skipped_nodes)} country-commodity pairs):")
             sorted_skipped = sorted(skipped_nodes.items(), key=lambda x: (x[0][0], x[0][1]))  # Sort by country and commodity.
             for (country, commodity), count in sorted_skipped:
-                print(f"  {country:25s} | {commodity:25s} | {count} 个年份")
+                print(f"  {country:25s} | {commodity:25s} | {count} years")
         
         # Print detailed Argentina 2020 diagnostics.
         if arg_m49:
-            print(f"\n[GRASSLAND_COEF] ?? Argentina({arg_m49}) 2020年匹配诊断:")
+            print(f"\n[GRASSLAND_COEF] Argentina({arg_m49}) 2020 matching diagnostics:")
         else:
-            print(f"\n[GRASSLAND_COEF] ?? Argentina 2020年匹配诊断:")
-        print(f"  ? 匹配成功 ({len(argentina_2020_matched)} 个):")
+            print(f"\n[GRASSLAND_COEF] Argentina 2020 matching diagnostics:")
+        print(f"  Matched ({len(argentina_2020_matched)}):")
         for comm, coef, detail in sorted(argentina_2020_matched):
             print(f"    {comm:25s} | {coef:10.3f} ha/ton | {detail}")
         
-        print(f"\n  ? 匹配失败 ({len(argentina_2020_unmatched)} 个):")
+        print(f"\n  Unmatched ({len(argentina_2020_unmatched)}):")
         for comm, reason in sorted(argentina_2020_unmatched):
             print(f"    {comm:25s} | {reason}")
     
     except Exception as e:
-        print(f"[GRASSLAND_COEF] ? 分配grassland系数失败: {e}")
+        print(f"[GRASSLAND_COEF] ERROR: failed to assign grassland coefficients: {e}")
         if verbose:
             import traceback
             traceback.print_exc()
 
 
 # demand elasticities (cross-price & income)
-def load_demand_elasticities(elasticity_xlsx: str, universe: Universe) -> Tuple[Dict[str, float], Dict[str, float], Dict[Tuple[str, str], float], Dict[Tuple[str,str], Dict[str, float]]]:
+def load_demand_elasticities(elasticity_xlsx: str, universe: Universe, *, category_groups=None) -> Tuple[Dict[Tuple[str, str], float], Dict[str, float], Dict[Tuple[str, str], float], Dict[Tuple[str,str], Dict[str, float]]]:
     """Load demand-side elasticities from the processed elasticity workbook.
-    Returns (income_by_country, pop_by_country, own_price_by_node, cross_price_by_node)."""
-    eps_income: Dict[str, float] = {}
+    Returns (income_by_country_item, legacy_pop_by_country, own_price_by_node, cross_price_by_node)."""
+    eps_income: Dict[Tuple[str, str], float] = {}
     eps_pop: Dict[str, float] = {}
     eps_own: Dict[Tuple[str, str], float] = {}
     cross: Dict[Tuple[str,str], Dict[str, float]] = {}
@@ -3213,7 +3170,25 @@ def load_demand_elasticities(elasticity_xlsx: str, universe: Universe) -> Tuple[
     # demand income
     if 'Demand-Income' in sheet_names:
         df = _lc(_read_excel(elasticity_xlsx, sheet_name='Demand-Income'))
-        eps_income = _build_country_elasticity(df, value_col='Elasticity_mean')
+        if 'Commodity' in df.columns:
+            duplicate = df.duplicated(['M49_Country_Code','Commodity'], keep=False)
+            if duplicate.any():
+                conflicts = df.loc[duplicate].groupby(['M49_Country_Code','Commodity'])['Elasticity_mean'].nunique()
+                if conflicts.gt(1).any():
+                    raise ValueError(f'Conflicting country-commodity income elasticities: {conflicts[conflicts.gt(1)].index.tolist()[:10]}')
+            raw_income = _build_elasticity_map(df, value_col='Elasticity_mean')
+            for (country, elast_key), val in raw_income.items():
+                for emis_comm in elast_to_emis_multi.get(elast_key, [elast_to_emis_single.get(elast_key, elast_key)]):
+                    eps_income[(country, emis_comm)] = val
+        else:
+            # A genuinely country-only dataset may broadcast, but heterogeneous
+            # rows must never be collapsed by selecting the last commodity.
+            conflicts = df.groupby('M49_Country_Code')['Elasticity_mean'].nunique()
+            if conflicts.gt(1).any():
+                raise ValueError('Country-only income sheet contains conflicting values')
+            for country, val in _build_country_elasticity(df, value_col='Elasticity_mean').items():
+                for commodity in universe.commodities:
+                    eps_income[(country, commodity)] = val
     # demand population
     if 'Demand-Population' in sheet_names:
         df = _lc(_read_excel(elasticity_xlsx, sheet_name='Demand-Population'))
@@ -3221,6 +3196,12 @@ def load_demand_elasticities(elasticity_xlsx: str, universe: Universe) -> Tuple[
     # demand own-price
     if 'Demand-Own-Price' in sheet_names:
         df = _lc(_read_excel(elasticity_xlsx, sheet_name='Demand-Own-Price'))
+        # A processor placeholder can contain 0 while explicitly labelled missing.
+        # Preserve sourced zeros and finite regional fills whose legacy source label
+        # remains missing; only a zero still labelled missing is a placeholder.
+        if 'source_level' in df.columns:
+            placeholder = df.source_level.astype(str).str.strip().str.lower().eq('missing')
+            df = df.loc[~(placeholder & pd.to_numeric(df.Elasticity_mean, errors='coerce').eq(0))]
         raw_own = _build_elasticity_map(df, value_col='Elasticity_mean')
         eps_own = {}
         for (country, elast_key), val in raw_own.items():
@@ -3230,7 +3211,11 @@ def load_demand_elasticities(elasticity_xlsx: str, universe: Universe) -> Tuple[
     # demand cross-price matrix
     if 'Demand_Cross_mean' in sheet_names:
         df = _lc(_read_excel(elasticity_xlsx, sheet_name='Demand_Cross_mean'))
-        cross_raw = _build_cross_elasticity_map(df, commodity_filter=set(universe.commodities or []))
+        price_categories = {} if category_groups is not None else None
+        sources = (_cross_price_sources(elasticity_xlsx, file_content_sha256(elasticity_xlsx))
+                   if category_groups is not None else {})
+        cross_raw = _build_cross_elasticity_map(df, commodity_filter=set(universe.commodities or []),
+            category_groups=price_categories, source_groups=sources.get('Demand_Cross_mean'))
         # Remap elasticity row keys to emissions keys, allowing one-to-many mappings.
         cross = {}
         for (country, elast_key), row in cross_raw.items():
@@ -3242,17 +3227,67 @@ def load_demand_elasticities(elasticity_xlsx: str, universe: Universe) -> Tuple[
                     for emis_k in emis_k_list:
                         row_mapped[emis_k] = v
                 cross[(country, emis_comm)] = row_mapped
+                if category_groups is not None:
+                    category_groups[(country, emis_comm)] = price_categories.get((country, elast_key), ())
     return eps_income, eps_pop, eps_own, cross
 
 def apply_demand_elasticities_to_nodes(nodes: List[Node], universe: Universe, elasticity_xlsx: str) -> None:
-    eps_income, eps_pop, eps_own, cross = load_demand_elasticities(elasticity_xlsx, universe)
+    categories = {}
+    eps_income, eps_pop, eps_own, cross = load_demand_elasticities(elasticity_xlsx, universe, category_groups=categories)
     emis_to_elast = _build_emis_to_elast_map()
+    nonfood_parameters = {}
+    # These independent-market studies use different income definitions. Their
+    # release stores the population exponent equivalent to the model's TOTAL
+    # GDP driver, e.g. population * GDPpc**eta == population**(1-eta) * GDP**eta.
+    # Validate this external contract here; do not alter household food income.
+    if os.path.exists(elasticity_xlsx) and 'Demand-Income' in _excel_sheet_names(elasticity_xlsx):
+        income_rows = _lc(_read_excel(elasticity_xlsx, sheet_name='Demand-Income'))
+        fields = {'Nonfood_population_elasticity', 'Nonfood_source_id', 'Nonfood_income_definition'}
+        if fields.intersection(income_rows.columns):
+            if not fields.issubset(income_rows.columns):
+                raise ValueError('Incomplete independent nonfood income metadata')
+            selected = income_rows.loc[income_rows[list(fields)].notna().any(axis=1)]
+            if not selected.Commodity.isin(['Cutton', 'Cotton', 'Roundwood']).all():
+                raise ValueError('Independent nonfood income metadata cannot modify food commodities')
+            if selected.duplicated(['M49_Country_Code', 'Commodity']).any():
+                raise ValueError('Duplicate independent nonfood income metadata')
+            for row in selected.to_dict('records'):
+                population_exponent = float(row['Nonfood_population_elasticity'])
+                if not np.isfinite(population_exponent) or any(
+                    pd.isna(row[f]) or not str(row[f]).strip()
+                    for f in ['Nonfood_source_id', 'Nonfood_income_definition']
+                ):
+                    raise ValueError('Invalid independent nonfood population/source metadata')
+                nonfood_parameters[(row['M49_Country_Code'], row['Commodity'])] = (
+                    population_exponent, row['Nonfood_source_id'], row['Nonfood_income_definition'])
     for n in nodes:
-        # income/population elasticity
-        setattr(n, 'eps_income_demand', float(eps_income.get(n.country, 0.0)))
-        setattr(n, 'eps_pop_demand', float(eps_pop.get(n.country, 0.0)))
         elast_key = emis_to_elast.get(n.commodity, n.commodity)
-        setattr(n, 'eps_demand', float(eps_own.get((n.country, n.commodity), eps_own.get((n.country, elast_key), 0.0))))
+        income_key = (n.country, n.commodity)
+        income = eps_income.get(income_key, eps_income.get((n.country, elast_key)))
+        setattr(n, 'eps_income_demand', float(income) if income is not None else 0.0)
+        setattr(n, 'eps_pop_demand', float(eps_pop.get(n.country, 0.0)))
+        meta = dict(getattr(n, 'meta', {}) or {})
+        meta.update(income_elasticity_key=income_key,
+                    income_elasticity_missing=income is None,
+                    income_elasticity_verified=False,
+                    income_elasticity_definition='unqualified_income_or_expenditure_aggregate',
+                    income_elasticity_source=elasticity_xlsx)
+        independent = nonfood_parameters.get((n.country, elast_key))
+        if independent is not None:
+            n.eps_pop_demand = independent[0]
+            meta.update(nonfood_parameter_source=independent[1],
+                        nonfood_income_definition=independent[2])
+        else:
+            # Reapplying an explicit legacy workbook must restore its contract.
+            meta.pop('nonfood_parameter_source', None)
+            meta.pop('nonfood_income_definition', None)
+        own = eps_own.get((n.country, n.commodity), eps_own.get((n.country, elast_key)))
+        meta.update(demand_price_missing=own is None, demand_price_source=elasticity_xlsx)
+        meta['demand_cross_price_groups'] = categories.get(income_key, categories.get((n.country, elast_key), ()))
+        n.meta = meta
+        # Zero-reference accounts need no price response; the builder checks
+        # the flag if this account actually enters a positive demand equation.
+        setattr(n, 'eps_demand', float(own) if own is not None else 0.0)
         # cross-price row dict
         eps_row = cross.get((n.country, n.commodity), cross.get((n.country, elast_key), {}))
         setattr(n, 'epsD_row', dict(eps_row))
@@ -3289,7 +3324,7 @@ def load_prices(csv_path: str, universe: Universe) -> pd.DataFrame:
     for col in year_cols:
         df[col] = pd.to_numeric(df[col], errors='coerce')
 
-    dict_path = os.path.join(get_src_base(), 'dict_v3.xlsx')
+    dict_path = get_data_path('dict_v3_path')
     mapping_df = _lc(_read_excel(dict_path, sheet_name='Emis_item'))
     price_col = 'Item_Price_Map'
     emis_col = 'Item_Emis'
@@ -3576,6 +3611,28 @@ def load_armington_elasticity(
     )
     return out
 
+def load_armington_source_elasticity(xlsx_path: str, universe: Universe) -> Dict[str, float]:
+    """Read GTAP ESUBM separately from domestic/import ESUBD.
+
+    Missing external files/columns and malformed populated values fail here.
+    Non-market rows with blank ESUBM are excluded; pool calibration requires a
+    positive value for every commodity that actually has a world trade market.
+    """
+    if not xlsx_path:
+        raise ValueError('Source price closure requires an Armington elasticity input file')
+    frame = pd.read_excel(xlsx_path, sheet_name='item_level')
+    required = {'Item_Emis', 'ESUBM'}
+    if not required.issubset(frame.columns):
+        raise ValueError(f'Source elasticity input missing columns: {sorted(required - set(frame.columns))}')
+    frame = frame.loc[frame.Item_Emis.isin(universe.commodities) & frame.ESUBM.notna()].copy()
+    if frame.Item_Emis.duplicated().any():
+        raise ValueError('Duplicate commodity in source elasticity input')
+    values = pd.to_numeric(frame.ESUBM, errors='raise').to_numpy(dtype=float)
+    if not np.isfinite(values).all() or (values <= 0).any():
+        raise ValueError('Source elasticities must be finite and strictly positive')
+    return dict(zip(frame.Item_Emis, values))
+
+
 # attach emission factors via FAO modules
 def attach_emission_factors_from_fao_modules(nodes: List[Node], params_wide: Optional[pd.DataFrame],
                                              production_df: pd.DataFrame,
@@ -3652,7 +3709,7 @@ def run_fao_modules_and_cache(nodes: List[Node], *, livestock_stock_df: pd.DataF
     Returns {module_key: df}. Keeps a copy under LAST_FAO_RUNS.
     """
     import importlib.util
-    from config_paths import get_input_base, get_src_base
+    from config_paths import get_data_path, get_input_base, get_src_base
 
     def _safe_import(path: str):
         spec = importlib.util.spec_from_file_location("mod_"+os.path.basename(path).replace('.py',''), path)
@@ -3674,7 +3731,7 @@ def run_fao_modules_and_cache(nodes: List[Node], *, livestock_stock_df: pd.DataF
                 load_wide = getattr(mod, 'load_parameters_wide', None)
                 run_wide = getattr(mod, 'run_lme_from_wide', None)
                 if callable(load_wide) and callable(run_wide):
-                    path_params = os.path.join(get_src_base(), 'Livestock_Manure_parameters.xlsx')
+                    path_params = get_data_path('livestock_manure_parameters_xlsx')
                     P = load_wide(path_params) if os.path.exists(path_params) else None
                     pop = livestock_stock_df.copy() if isinstance(livestock_stock_df, pd.DataFrame) else pd.DataFrame()
                     if P is not None and len(pop):
@@ -3715,8 +3772,9 @@ class EmisItemMappings:
     stock_item_to_comm: Dict[str, str]
     stock_element_by_item: Dict[str, str]
     stock_unit_by_item: Dict[str, str]
-    elasticity_by_item: Dict[str, str]
+    elasticity_by_item: Dict[str, List[str]]
     feed_item_to_comm: Dict[str, str]
+    production_element_by_item: Dict[str,str] = field(default_factory=dict)
 
 def load_emis_item_mappings(xls_path: str) -> EmisItemMappings:
     """Parse dict_v3.xlsx Emis_item sheet for multi-domain item mappings and units.
@@ -3728,6 +3786,14 @@ def load_emis_item_mappings(xls_path: str) -> EmisItemMappings:
     df = _lc(_read_excel(xls, 'Emis_item'))
 
     # columns
+    from item_dictionary import ItemDictionary
+    contract=ItemDictionary(df)
+    for domain in ('production','demand','nutrition','feed_species'):
+        contract.unique_aliases(domain)
+    for column in ('Item_Production_Element','Item_Demand_Element','Item_Demand_Extra',
+                   'Item_Yield_Element','Item_Yield_Unit','Item_Area_Element','Item_Area_Unit',
+                   'Item_Stock_Element','Item_Stock_Unit'):
+        contract.property(column)
     def col(name: str) -> Optional[str]:
         return name if name in df.columns else None
 
@@ -3771,12 +3837,8 @@ def load_emis_item_mappings(xls_path: str) -> EmisItemMappings:
     stock_item_to_comm: Dict[str, str] = {}
     stock_element_by_item: Dict[str, str] = {}
     stock_unit_by_item: Dict[str, str] = {}
-    elasticity_by_item: Dict[str, str] = {}
+    elasticity_by_item: Dict[str, List[str]] = {}
     feed_item_to_comm: Dict[str, str] = {}
-    feed_item_priority = {
-        'beef_cattle': ['Cattle, non-dairy', 'Mules and hinnies'],
-        'horse': ['Horses', 'Llamas'],
-    }
 
     for r in df.itertuples(index=False):
         # Get the model commodity name (Item_Emis) - this is the target for all mappings
@@ -3835,20 +3897,12 @@ def load_emis_item_mappings(xls_path: str) -> EmisItemMappings:
 
         elast_item = _clean(getattr(r, c_elast)) if c_elast else None
         if elast_item and commodity:
-            elasticity_by_item[elast_item] = commodity
+            targets=elasticity_by_item.setdefault(elast_item,[])
+            if commodity not in targets:targets.append(commodity)
 
         feed_item = _clean(getattr(r, c_feed)) if c_feed else None
         if feed_item and commodity:
-            existing = feed_item_to_comm.get(feed_item)
-            if existing:
-                priority = feed_item_priority.get(feed_item)
-                if priority:
-                    def _rank(name: str) -> int:
-                        return priority.index(name) if name in priority else len(priority)
-                    if _rank(commodity) < _rank(existing):
-                        feed_item_to_comm[feed_item] = commodity
-            else:
-                feed_item_to_comm[feed_item] = commodity
+            feed_item_to_comm[feed_item] = commodity
 
     return EmisItemMappings(
         production_by_item=production_by_item,
@@ -3867,6 +3921,8 @@ def load_emis_item_mappings(xls_path: str) -> EmisItemMappings:
         stock_unit_by_item=stock_unit_by_item,
         elasticity_by_item=elasticity_by_item,
         feed_item_to_comm=feed_item_to_comm,
+        production_element_by_item={alias:contract.property('Item_Production_Element').get(comm,'Production')
+            for alias,comm in production_by_item.items()},
     )
 def _match_element(row_element: Any, target: Optional[str]) -> bool:
     if target is None:
@@ -3971,14 +4027,14 @@ def build_faostat_production_indicators(production_csv: str,
         'stock': pd.DataFrame(columns=['M49_Country_Code','country','iso3','year','commodity','stock_head']),
     }
     if not os.path.exists(production_csv):
-        print(f"[ERROR] 关键文件不存在: {production_csv}")
+        print(f"[ERROR] Critical file does not exist: {production_csv}")
         raise FileNotFoundError(f"Production CSV file not found: {production_csv}")
     if maps is None:
-        maps = load_emis_item_mappings(os.path.join(get_src_base(), 'dict_v3.xlsx'))
+        maps = load_emis_item_mappings(get_data_path('dict_v3_path'))
     # Map Item_Production_Map -> Production_file_source (if provided in dict_v3)
     prod_source_by_item: Dict[str, str] = {}
     try:
-        emis_df = _lc(_read_excel(os.path.join(get_src_base(), 'dict_v3.xlsx'), 'Emis_item'))
+        emis_df = _lc(_read_excel(get_data_path('dict_v3_path'), 'Emis_item'))
         if 'Item_Production_Map' in emis_df.columns and 'Production_file_source' in emis_df.columns:
             for r in emis_df[['Item_Production_Map', 'Production_file_source']].itertuples(index=False):
                 item = str(getattr(r, _tuple_field('Item_Production_Map'))).strip()
@@ -4059,7 +4115,13 @@ def build_faostat_production_indicators(production_csv: str,
         return g
 
     # Production
-    prod = z[z['element'].str.contains('Production', case=False, na=False)].copy()
+    # Element is part of the dictionary key; a broad "Production" substring
+    # must not mix a yield, value or other activity into physical output.
+    from item_dictionary import key as item_key
+    mapped_production=z.item_raw.map(maps.production_by_item)
+    targets=z.item_raw.map(maps.production_element_by_item)
+    prod=z[mapped_production.notna()&targets.notna()&
+           z.element.map(item_key).eq(targets.map(item_key))].copy()
     if fbs_source_items and fbs_csv and os.path.exists(fbs_csv):
         prod = prod[~prod['item_raw'].isin(fbs_source_items)]
     prod['commodity'] = prod['item_raw'].map(maps.production_by_item).fillna(prod['item_raw'])
@@ -4149,6 +4211,15 @@ def build_faostat_production_indicators(production_csv: str,
     area['commodity'] = area['item_raw'].map(area_items).fillna(area['item_raw'])
     area['value'] = area.apply(lambda r: _convert_area_unit(float(r['value']), r['unit']), axis=1)
     area_df = _group(area, 'area_ha')
+    from oilcrop_accounts import residual_area,MODEL_ITEM as OTHER_OILCROPS
+    oil_area=residual_area(z,countries=universe.countries,
+        fao_items=_read_excel(get_data_path('dict_v3_path'),sheet_name='FAO_Item'))
+    if not oil_area.empty:
+        oil_area['iso3']=oil_area.country.map(universe.iso3_by_country)
+        oil_area['M49_Country_Code']=oil_area.country
+        area_df=pd.concat([area_df[~area_df.commodity.isin([OTHER_OILCROPS,'Rapeseed'])],
+            oil_area[['M49_Country_Code','country','iso3','year','commodity','area_ha']]],ignore_index=True)
+        area_df.attrs['oilcrop_area_audit']=oil_area
 
     # Yield (crop)
     yields = z[z['item_raw'].isin(maps.yield_item_to_comm.keys())].copy()
@@ -4161,6 +4232,12 @@ def build_faostat_production_indicators(production_csv: str,
     yields['commodity'] = yields['item_raw'].map(maps.yield_item_to_comm).fillna(yields['item_raw'])
     yields['value'] = yields.apply(lambda r: _convert_yield_unit(float(r['value']), r['unit']), axis=1)
     yield_df = _group(yields, 'yield_t_per_ha')
+    if not oil_area.empty:
+        oil_yield=oil_area.merge(production_df[['country','commodity','year','production_t']],
+            on=['country','commodity','year'],how='left')
+        oil_yield['yield_t_per_ha']=oil_yield.production_t/oil_yield.area_ha.replace(0,np.nan)
+        yield_df=pd.concat([yield_df[~yield_df.commodity.isin([OTHER_OILCROPS,'Rapeseed'])],
+            oil_yield[['M49_Country_Code','country','iso3','year','commodity','yield_t_per_ha']]],ignore_index=True)
 
     # Livestock yields for meat/milk/eggs
     # Meat: Yield/Carcass Weight.
@@ -4407,7 +4484,7 @@ def load_feed_requirement_per_head(feed_xlsx: str,
         'feed_requirement_kg_per_head','feed_requirement_kg_per_head_lower','feed_requirement_kg_per_head_upper'
     ]
     if not os.path.exists(feed_xlsx):
-        print(f"[ERROR] 关键文件不存在: {feed_xlsx}")
+        print(f"[ERROR] Critical file does not exist: {feed_xlsx}")
         raise FileNotFoundError(f"Feed requirement file not found: {feed_xlsx}")
     scheme_norm = str(feed_requirement_scheme or 'IPCC').strip().lower()
     if scheme_norm == 'gleam':
@@ -4419,7 +4496,7 @@ def load_feed_requirement_per_head(feed_xlsx: str,
         c_area = _maybe_find_col(df, ['M49_Country_Code'])
         year_cols = [c for c in df.columns if isinstance(c, str) and c.startswith('Y') and c[1:].isdigit()]
         if not all([c_species, c_area]) or not year_cols:
-            raise KeyError("total_kgDM_per_head_GLEAM 表结构异常（需 Species/M49_Country_Code/Yxxxx 列）")
+            raise KeyError("total_kgDM_per_head_GLEAM table has invalid structure (requires Species/M49_Country_Code/Yxxxx columns)")
         records: List[Dict[str, Any]] = []
         for row in df.itertuples(index=False):
             code_raw = getattr(row, c_area, None)
@@ -4465,7 +4542,7 @@ def load_feed_requirement_per_head(feed_xlsx: str,
         c_lower_col = _maybe_find_col(df, ['lower_kgDM_per_head'])
         c_upper_col = _maybe_find_col(df, ['upper_kgDM_per_head'])
         if not all([c_species, c_area, c_year_col, c_total_col]):
-            raise KeyError("total_kgDM_per_head_IPCC 表结构已更新（需 year/total/lower/upper 列），请检查输入文件")
+            raise KeyError("total_kgDM_per_head_IPCC table structure updated (requires year/total/lower/upper columns); check input file")
         records = []
         for row in df.itertuples(index=False):
             code_raw = getattr(row, c_area, None)
@@ -4520,7 +4597,7 @@ def load_manure_management_ratio(manure_csv: str,
     # Add M49_Country_Code.
     columns = ['M49_Country_Code','country','iso3','year','commodity','manure_management_ratio']
     if not os.path.exists(manure_csv):
-        print(f"[ERROR] 关键文件不存在: {manure_csv}")
+        print(f"[ERROR] Critical file does not exist: {manure_csv}")
         raise FileNotFoundError(f"Manure CSV file not found: {manure_csv}")
     df_raw = _read_csv(manure_csv)
     df_raw = _filter_select_rows(df_raw)
@@ -4565,20 +4642,22 @@ def load_manure_management_ratio(manure_csv: str,
     z['element_norm'] = z['element'].astype(str).str.strip().str.lower()
     treated_label = 'manure management (manure treated, n content)'
     excreted_label = 'amount excreted in manure (n content)'
-    z = z[z['element_norm'].isin([treated_label, excreted_label])]
+    ratio_label = 'manure management ratio'
+    z = z.loc[z['element_norm'].isin([ratio_label, treated_label, excreted_label])].copy()
     if z.empty:
         return pd.DataFrame(columns=columns)
     z['item_clean'] = z['item_raw'].astype(str).str.strip()
     
     # WARNING: use dict_v3 mapping and keep only items that map
     before_map = len(z)
-    z['commodity'] = z['item_clean'].map(maps.stock_item_to_comm)
-    if z['commodity'].isna().any():
-        z.loc[z['commodity'].isna(), 'commodity'] = z.loc[z['commodity'].isna(), 'item_clean'].map(maps.slaughter_item_to_comm)
+    stock_items = set(maps.stock_item_to_comm.values())
+    z['commodity'] = z['item_clean'].where(z['item_clean'].isin(stock_items))
+    z['commodity'] = z['commodity'].fillna(z['item_clean'].map(maps.stock_item_to_comm))
+    z['commodity'] = z['commodity'].fillna(z['item_clean'].map(maps.slaughter_item_to_comm))
     z = z.dropna(subset=['commodity'])
     after_map = len(z)
     if before_map > after_map:
-        print(f"[INFO] 过滤掉 {before_map - after_map} 行非dict_v3定义的manure Item")
+        print(f"[INFO] Filtered out {before_map - after_map} non-dict_v3 manure item rows")
     
     # WARNING: do not filter using universe.commodities!
     # Manure uses Item_Stock_Map names; universe.commodities uses Item_Production_Map names.
@@ -4589,21 +4668,25 @@ def load_manure_management_ratio(manure_csv: str,
     if 'M49_Country_Code' in z.columns:
         index_cols = ['M49_Country_Code'] + index_cols
     
-    pivot = z.pivot_table(index=index_cols,
-                          columns='element_norm',
-                          values='value',
-                          aggfunc='sum',
-                          fill_value=np.nan)
-    pivot = pivot.reset_index()
-    if treated_label not in pivot.columns or excreted_label not in pivot.columns:
-        return pd.DataFrame(columns=columns)
-    pivot['manure_management_ratio'] = pivot[treated_label] / pivot[excreted_label].replace(0, np.nan)
-    pivot = pivot.replace([np.inf, -np.inf], np.nan).dropna(subset=['manure_management_ratio'])
-    
-    # Include M49_Country_Code when selecting columns.
-    out_cols = ['country','iso3','year','commodity','manure_management_ratio']
-    if 'M49_Country_Code' in pivot.columns:
-        out_cols = ['M49_Country_Code'] + out_cols
-    out = pivot[out_cols].copy()
+    # GLE uses the prepared species-specific share, including split herds for
+    # which FAOSTAT only reports N quantities for the parent species.
+    reported = z.loc[z['element_norm'].eq(ratio_label)].copy()
+    reported['specific'] = reported['item_clean'].eq(reported['commodity'])
+    reported = reported.loc[reported['specific'].eq(reported.groupby(index_cols)['specific'].transform('max'))]
+    reported = reported[index_cols+['value']].drop_duplicates()
+    if reported.duplicated(index_cols).any():
+        raise ValueError(f'Conflicting manure management shares: {reported.loc[reported.duplicated(index_cols, keep=False)].head().to_dict("records")}')
+    shares = reported.set_index(index_cols)['value']
+    amounts = z.loc[z['element_norm'].ne(ratio_label)].pivot_table(
+        index=index_cols, columns='element_norm', values='value', aggfunc='sum')
+    if treated_label in amounts and excreted_label in amounts:
+        observed = amounts[treated_label].div(amounts[excreted_label].where(amounts[excreted_label].gt(0)))
+        shares = shares.combine_first(observed)
+    shares = shares.dropna()
+    # Nominally unit shares in the prepared CSV can exceed one by 2e-9.
+    invalid = ~shares.between(-1e-8, 1.+1e-8)
+    if invalid.any():
+        raise ValueError(f'Manure management shares outside [0, 1]: {shares.loc[invalid].head().to_dict()}')
+    out = shares.clip(0., 1.).rename('manure_management_ratio').reset_index()[columns]
     out = _extend_future_years(out, 'manure_management_ratio', universe)
     return out

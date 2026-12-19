@@ -118,7 +118,8 @@ def load_fixed_gfire_emissions(excel_path: str,
                                active_years: Optional[Sequence[int]],
                                *,
                                country_by_m49: Optional[Dict[str, str]] = None,
-                               iso3_by_country: Optional[Dict[str, str]] = None
+                               iso3_by_country: Optional[Dict[str, str]] = None,
+                               report_years: Optional[Sequence[int]] = None
                                ) -> Dict[str, pd.DataFrame]:
     """
     Load historical Savanna/Peatlands fire emissions, convert to kt gas,
@@ -136,6 +137,13 @@ def load_fixed_gfire_emissions(excel_path: str,
     year_cols = [col for col in YEAR_COLUMNS if col in raw_df.columns]
     if not year_cols:
         raise ValueError(f"No Y{YEAR_START}-Y{YEAR_END} columns found in {excel_path}")
+
+    if report_years is not None:
+        requested = {int(year) for year in report_years}
+        # The fixed future extension always needs the observed 2020 baseline.
+        if any(int(year) > YEAR_END for year in (active_years or [])):
+            requested.add(YEAR_END)
+        year_cols = [column for column in year_cols if int(column[1:]) in requested]
 
     select_mask = _select_mask(raw_df['Select'])
     filtered = raw_df[select_mask &

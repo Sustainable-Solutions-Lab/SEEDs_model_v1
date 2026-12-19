@@ -2,6 +2,7 @@
 """Allocate FAOSTAT bioenergy carriers to physical feedstocks."""
 
 from __future__ import annotations
+from config_paths import get_data_path
 
 import argparse
 from pathlib import Path
@@ -305,7 +306,7 @@ def prepare_historical_feedstocks(
 
 def main() -> None:
     paths = DataPaths()
-    input_dir = Path(get_input_base()) / "Bioenergy"
+    input_dir = Path(get_data_path('bioenergy'))
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--history",
@@ -346,7 +347,7 @@ def main() -> None:
         f"unmapped_tj={unmapped:.6g}"
     )
     if args.write_input:
-        input_dir = Path(get_input_base()) / "Bioenergy"
+        input_dir = Path(get_data_path('bioenergy'))
         input_dir.mkdir(parents=True, exist_ok=True)
         input_path = input_dir / "bioenergy_historical_feedstock.csv"
         if input_path.resolve() == output_path.resolve():

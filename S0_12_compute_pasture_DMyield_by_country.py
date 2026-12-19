@@ -3,6 +3,7 @@
 Calculate mean AGB (kg/ha) by country/area mask code and export Excel.
 
 """
+from config_paths import get_data_path
 
 import numpy as np
 import pandas as pd
@@ -13,10 +14,10 @@ from pathlib import Path
 from config_paths import get_input_base, get_luh2_data_base
 
 # Hardcoded paths; edit here for local paths.
-MASK_NC  = Path(get_luh2_data_base()) / "mask_pastureYield_0083d.nc"
-AGB_TIF  = Path(get_input_base()) / "Land" / "Feed_pasture" / "pastures_coi_AGB_kg_ha.tif"
-AREA_TIF = Path(get_input_base()) / "Land" / "Feed_pasture" / "pastures_coi_Area_ha.tif"
-OUT_XLSX = Path(get_input_base()) / "Land" / "Feed_pasture" / "Pasture_DM_yield_by_country.xlsx"
+MASK_NC  = Path(get_data_path('aux_mask_pastureyield_0083d_nc'))
+AGB_TIF  = Path(get_data_path('pastures_coi_agb_kg_ha_tif'))
+AREA_TIF = Path(get_data_path('pastures_coi_area_ha_tif'))
+OUT_XLSX = Path(get_data_path('pasture_dm_yield_xlsx'))
 
 
 def _load_agb_grid(path):
@@ -66,7 +67,7 @@ def _find_lat_lon_names(ds):
             if d.lower() in ["lon","longitude","x"]:
                 lon_name = d
     if not lat_name or not lon_name:
-        raise RuntimeError("mask NC 中找不到 lat/lon 坐标。")
+        raise RuntimeError("lat/lon coordinates not found in mask NetCDF file.")
     return lat_name, lon_name
 
 def _pick_mask_var(ds, lat_name, lon_name):
@@ -81,7 +82,7 @@ def _pick_mask_var(ds, lat_name, lon_name):
         da = ds[v]
         if da.ndim == 2 and set(da.dims) == set([lat_name, lon_name]):
             return v
-    raise RuntimeError("mask NC 中没有可用的二维掩码变量。")
+    raise RuntimeError("No usable 2D mask variable found in mask NetCDF file.")
 
 def _interp_mask_to_agb_grid(mask_nc, rows, cols, res_x, res_y):
     ds = xr.open_dataset(mask_nc)
@@ -145,7 +146,7 @@ def main():
 
     out = _compute_by_code(mask_codes, agb, area)
     out.to_excel(OUT_XLSX, index=False)
-    print(f"完成，已写出：{OUT_XLSX}")
+    print(f"Done; written to: {OUT_XLSX}")
     print(out.head(10))
 
 if __name__ == "__main__":

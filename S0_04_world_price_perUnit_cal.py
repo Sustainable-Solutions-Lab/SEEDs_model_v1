@@ -14,9 +14,9 @@ import pandas as pd
 import numpy as np
 import re
 
-VALUE_PATH = "../../input/Price_Cost/Price/Value_of_Production_E_All_Data_NOFLAG_test.csv"
-PROD_PATH  = "../../input/Production_Trade/Production_Crops_Livestock_E_All_Data_NOFLAG_yield_refilled_baseYearFilled.csv"
-OUT_PATH   = "../../input/Price_Cost/Price/World_Production_Value_per_Unit2.csv"
+VALUE_PATH = "input/Price_Cost/Price/Value_of_Production_E_All_Data_NOFLAG_test.csv"
+PROD_PATH  = "input/Production_Trade/Production_Crops_Livestock_E_All_Data_NOFLAG_yield_refilled_baseYearFilled.csv"
+OUT_PATH   = "input/Price_Cost/Price/World_Production_Value_per_Unit2.csv"
 
 # 1) Read
 value_df = pd.read_csv(VALUE_PATH, low_memory=False)

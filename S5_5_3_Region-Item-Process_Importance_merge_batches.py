@@ -17,6 +17,10 @@ import os
 from pathlib import Path
 from typing import Dict, Optional
 
+import pandas as pd
+
+from S5_4_2_merge_batches import _validate_merged_experiment_identity
+
 
 def _load_gen_module():
     module_path = Path(__file__).with_name("S5_5_1_Region-Item-Process_Importance_Gen.py")
@@ -46,8 +50,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help=(
-            "Compatibility only. Merge auto-detects and validates the complete "
-            "batch_XX_of_YY directory set from the directory names."
+            "Require this many batches and a complete sample status table. "
+            "Use zero or omit to auto-detect the batch directory set."
         ),
     )
     parser.add_argument("--target-nearest-n", type=int, default=None)
@@ -96,6 +100,25 @@ def main() -> None:
     root = gen._root_output_dir(cfg)
     out_dir = root / str(cfg.get("merged_structure_subdir", "merged_structure") or "merged_structure")
     batch_dirs = gen._batch_dirs_for_postprocess(root, cfg)
+    if args.total_batches:
+        if args.total_batches != len(batch_dirs):
+            raise ValueError(f"Expected {args.total_batches} S5.5 batches, found {len(batch_dirs)} in {root}")
+        frames = []
+        for directory in batch_dirs:
+            status = pd.read_csv(directory / "mc_sample_status.csv")
+            if status.empty or not status["batch_tag"].eq(directory.name).all():
+                raise ValueError(f"Missing or mismatched S5.5 sample status rows in {directory}")
+            frames.append(status)
+        status = pd.concat(frames, ignore_index=True)
+        _validate_merged_experiment_identity(status)
+        if not pd.to_numeric(status["batch_count"], errors="raise").eq(args.total_batches).all():
+            raise ValueError(f"S5.5 sample status rows disagree with --total-batches in {root}")
+        sample_ids = pd.to_numeric(status["sample_id"], errors="raise")
+        expected = set(range(1, int(cfg["samples"]) + 1))
+        if not sample_ids.is_unique or set(sample_ids) != expected:
+            raise ValueError(f"S5.5 merge requires one status per sample for all {len(expected)} draws in {root}")
+        if status["run_status"].isna().any() or status["run_status"].isin({"pending", "interrupted"}).any():
+            raise ValueError(f"S5.5 run status still incomplete in {root}")
 
     print(
         "[S5_5_MERGE] "

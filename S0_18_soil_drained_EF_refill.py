@@ -153,22 +153,23 @@ def compute_area_correlation(
 
 
 def fill_gaps(df: pd.DataFrame, year_cols: List[str], region_map: pd.DataFrame) -> pd.DataFrame:
+    """Retain source zeros and unknowns; do not invent drainage or gas factors.
+
+    The legacy routine masked zero and borrowed regional/global means for area
+    fractions. That turns FAOSTAT's explicit zero drainage into positive area.
+    Zero-area EF (0/0) remains unknown/not applicable. Source reconciliation in
+    organic_soil_reference validates area and both gases jointly before use.
+    ``region_map`` stays in the signature for old preparation callers only.
+    """
     if df.empty:
         return df
     out = df.copy()
-    out = out.merge(region_map, on="M49_Country_Code", how="left")
     values = out[year_cols].apply(pd.to_numeric, errors="coerce")
     values = values.replace([np.inf, -np.inf], np.nan)
-    values = values.mask(values == 0)
-    values = values.ffill(axis=1).bfill(axis=1)
-    region_keys = ["Item", "Process", "Element", "GHG", "Region_agg2"]
-    region_means = values.groupby([out[k] for k in region_keys]).transform("mean")
-    values = values.fillna(region_means)
-    global_keys = ["Item", "Process", "Element", "GHG"]
-    global_means = values.groupby([out[k] for k in global_keys]).transform("mean")
-    values = values.fillna(global_means)
+    if values.lt(0).any().any():
+        raise ValueError('Negative drained organic-soil parameter')
     out[year_cols] = values
-    return out.drop(columns=["Region_agg2"])
+    return out
 
 
 def trim_years(df: pd.DataFrame, year_cols: List[str]) -> pd.DataFrame:

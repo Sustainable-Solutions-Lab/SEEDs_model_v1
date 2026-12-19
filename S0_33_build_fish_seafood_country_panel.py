@@ -8,7 +8,7 @@ aquaculture yield proxy, and CH4/N2O emission factors.
 Key change vs. earlier versions
 -------------------------------
 - NO network download inside this script.
-- All required source files must be pre-downloaded into: ../../input/Aquaculture/raw_unused_retired (default)
+- All required source files must be pre-downloaded into: input/Aquaculture/raw_unused_retired (default)
 - Outputs are written to OUT_DIR.
 
 Required local inputs (place in DATA_DIR)
@@ -18,20 +18,20 @@ Required local inputs (place in DATA_DIR)
    - aquaculture-farmed-fish-production.csv
 
 2) Food balance sheet production (required for scaling):
-   - ../../input/Production_Trade/FoodBalanceSheets_E_All_Data_NOFLAG_demand_refilled*.csv / .xlsx
+   - input/Production_Trade/FoodBalanceSheets_E_All_Data_NOFLAG_demand_refilled*.csv / .xlsx
 
 3) FAOSTAT Land Use CSV (required for yield proxy):
-   - ../../input/Land/Inputs_LandUse_E_All_Data_NOFLAG_with_Pasture.csv
+   - input/Land/Inputs_LandUse_E_All_Data_NOFLAG_with_Pasture.csv
      Used to extract (sum): Land used for aquaculture + Inland waters used for aquac. or holding facilities.
      Also used to flag saline aquaculture (coastal/EEZ items) for CH4 EF selection.
 
 4) IPCC default EFs (required):
-   - ../../input/Aquaculture/raw_unused_retired/default_nonenergy_fish_CH4_N2O_EFs_IPCC.xlsx
+   - input/Aquaculture/raw_unused_retired/default_nonenergy_fish_CH4_N2O_EFs_IPCC.xlsx
      Used to populate EF columns (CH4/N2O, no CO2e conversion).
 
 Local mapping input (NOT in DATA_DIR by default)
 ------------------------------------------------
-- ../../src/dict_v3.xlsx (sheet: region)
+- Code/input/Model_config/dict_v3.xlsx (sheet: region)
   Provides Country ? ISO3 mapping and M49_Country_Code.
   Valid countries are those with Region_label_new != 'no'.
 
@@ -44,6 +44,7 @@ Notes
 - Emission factors are populated from IPCC defaults (CH4/N2O); no CO2e conversion is applied.
 """
 from __future__ import annotations
+from config_paths import get_data_path
 
 import argparse
 import json
@@ -55,6 +56,7 @@ from typing import Tuple, Optional, List, Dict
 
 import numpy as np
 import pandas as pd
+from config_paths import get_src_base
 
 
 
@@ -1269,27 +1271,27 @@ def write_outputs(panel: pd.DataFrame,
 
 def main():
     ap = argparse.ArgumentParser()
-    default_dict = str((Path(__file__).resolve().parent / "../../src/dict_v3.xlsx").resolve())
-    default_data_dir = str((Path(__file__).resolve().parent / "../../input/Aquaculture/raw_unused_retired").resolve())
-    default_out_dir = str((Path(__file__).resolve().parent / "../../input/Aquaculture").resolve())
-    default_land_dir = str((Path(__file__).resolve().parent / "../../input/Land").resolve())
-    default_prod_trade_dir = str((Path(__file__).resolve().parent / "../../input/Production_Trade").resolve())
+    default_dict = str((Path(get_data_path('dict_v3_path'))).resolve())
+    default_data_dir = str((Path(__file__).resolve().parent / "input/Aquaculture/raw_unused_retired").resolve())
+    default_out_dir = str((Path(__file__).resolve().parent / "input/Aquaculture").resolve())
+    default_land_dir = str((Path(__file__).resolve().parent / "input/Land").resolve())
+    default_prod_trade_dir = str((Path(__file__).resolve().parent / "input/Production_Trade").resolve())
 
     ap.add_argument("--dict", dest="dict_xlsx", default=default_dict,
-                    help="Path to dict_v3.xlsx (default: ../../src/dict_v3.xlsx relative to this script)")
+                    help="Path to dict_v3.xlsx (default: Code/input/Model_config/dict_v3.xlsx relative to this script)")
     ap.add_argument("--sheet", dest="region_sheet", default="region",
                     help="Sheet name in dict_v3.xlsx (default: region)")
     ap.add_argument("--data_dir", default=default_data_dir,
                     help="Folder containing all pre-downloaded input files "
-                         "(default: ../../input/Aquaculture/raw_unused_retired relative to this script)")
+                         "(default: input/Aquaculture/raw_unused_retired relative to this script)")
     ap.add_argument("--out_dir", default=default_out_dir,
-                    help="Folder to write outputs (default: ../../input/Aquaculture relative to this script)")
+                    help="Folder to write outputs (default: input/Aquaculture relative to this script)")
     ap.add_argument("--land_dir", default=default_land_dir,
                     help="Folder containing FAOSTAT land-use CSV (Inputs_LandUse_E_All_Data_(Normalized).csv). "
-                         "(default: ../../input/Land relative to this script)")
+                         "(default: input/Land relative to this script)")
     ap.add_argument("--prod_trade_dir", default=default_prod_trade_dir,
                     help="Folder containing FoodBalanceSheets_E_All_Data_NOFLAG_demand_refilled files "
-                         "(default: ../../input/Production_Trade relative to this script)")
+                         "(default: input/Production_Trade relative to this script)")
     args = ap.parse_args()
 
     _ensure_dir(args.data_dir)

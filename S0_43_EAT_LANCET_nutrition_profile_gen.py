@@ -2,12 +2,12 @@
 """Build EAT-Lancet (2500 kcal/d) nutrient-share vectors aligned to Emis_item.Item_Nutrition_Map.
 
 Inputs:
-  - ../../src/dict_v3.xlsx (sheet: Emis_item)
+  - Code/input/Model_config/dict_v3.xlsx (sheet: Emis_item)
 
 Outputs:
-  - ../../input/Driver/Nutrition/EAT_Lancet_energy_share_vector_via_EmisItem.xlsx
-  - ../../input/Driver/Nutrition/EAT_Lancet_energy_share_vector_via_EmisItem.csv
-  - ../../input/Driver/Nutrition/EAT_Lancet_energy_share_vector_via_EmisItem.json
+  - input/Driver/Nutrition/EAT_Lancet_energy_share_vector_via_EmisItem.xlsx
+  - input/Driver/Nutrition/EAT_Lancet_energy_share_vector_via_EmisItem.csv
+  - input/Driver/Nutrition/EAT_Lancet_energy_share_vector_via_EmisItem.json
 
 Notes:
   - EAT-Lancet Table-1 kcal/day by food group is used (rounded), then scaled to sum to exactly 2500.
@@ -17,21 +17,23 @@ Notes:
 """
 
 from __future__ import annotations
+from config_paths import get_data_path
 
 import json
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
+from config_paths import get_src_base
 
 
 def main() -> None:
     
     # Paths (relative to this script's location)
     base = Path(__file__).resolve().parent
-    dict_xlsx = (base / "../../src/dict_v3.xlsx").resolve()
+    dict_xlsx = (Path(get_data_path('dict_v3_path'))).resolve()
 
-    out_dir = (base / "../../input/Driver/Nutrition").resolve()
+    out_dir = (base / "input/Driver/Nutrition").resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
     out_xlsx = out_dir / "EAT_Lancet_energy_share_vector_via_EmisItem.xlsx"

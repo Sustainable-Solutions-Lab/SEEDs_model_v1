@@ -13,6 +13,7 @@ Merge later with:
   python S5_6_2_merge_batches.py
 """
 from __future__ import annotations
+from run_settings import workflow_config
 
 import argparse
 import copy
@@ -113,8 +114,9 @@ def _apply_overrides(base_cfg: Dict[str, object], args: Optional[argparse.Namesp
     cfg = copy.deepcopy(base_cfg)
 
     batch_index, source = _infer_batch_index(1)
-    total_batches = int(os.environ.get("S56_TOTAL_BATCHES", "") or 1)
-    assignment = str(os.environ.get("S56_BATCH_ASSIGNMENT", "") or "round_robin")
+    defaults = workflow_config("S5_6_batch")
+    total_batches = int(os.environ.get("S56_TOTAL_BATCHES", "") or defaults["total_batches"])
+    assignment = str(os.environ.get("S56_BATCH_ASSIGNMENT", "") or defaults["assignment"])
 
     output_dir_env = str(os.environ.get("S56_OUTPUT_DIR", "") or "").strip()
     if output_dir_env:
@@ -205,7 +207,7 @@ def _apply_overrides(base_cfg: Dict[str, object], args: Optional[argparse.Namesp
 
     root_output_dir = _root_output_dir(cfg)
     tag = _batch_tag(batch_index, total_batches)
-    cfg["output_dir"] = str(root_output_dir / "batches" / tag)
+    cfg["output_dir"] = str(root_output_dir / workflow_config("S5_6_2_merge_batches")["batches_subdir"] / tag)
     cfg["country_filter"] = list(batch_countries)
     cfg["_s56_batch"] = {
         "batch_index": int(batch_index),

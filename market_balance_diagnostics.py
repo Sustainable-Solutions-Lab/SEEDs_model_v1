@@ -3,12 +3,12 @@
 The linear solver uses two linked identities for each future commodity-year:
 
 1. Regional balance:
-   ``Qs + net_import = Qd + bioenergy``
+   ``Qs + net_import = Qd + bioenergy + primary_surplus``
 2. Global clearing:
    ``net_import + excess - shortage = 0``
 
 Combining them gives the physical global balance:
-``Qs + shortage = Qd + bioenergy + excess``.
+``Qs + shortage = Qd + bioenergy + primary_surplus + excess``.
 
 This module keeps those quantities explicit.  In particular, the raw
 ``Qd - Qs`` difference is never interpreted as solver shortage because it also
@@ -138,8 +138,11 @@ def build_market_balance_diagnostics(
     shortage: Optional[Mapping[Any, Any]],
     excess: Optional[Mapping[Any, Any]],
     hist_end_year: int = 2020,
+    primary_surplus: Optional[Mapping[Any, Any]] = None,
 ) -> List[Dict[str, Any]]:
     """Build one solver-faithful diagnostic row per future commodity-year."""
+    surplus_by_key = _aggregate_regional_mapping(primary_surplus)
+    surplus_by_region = _normalize_regional_mapping(primary_surplus)
     qs_by_key = _aggregate_regional_mapping(qs)
     qd_by_key = _aggregate_regional_mapping(qd)
     net_import_by_key = _aggregate_regional_mapping(net_import)
@@ -170,8 +173,9 @@ def build_market_balance_diagnostics(
         shortage_t = float(shortage_by_key.get((commodity, year), 0.0))
         excess_t = float(excess_by_key.get((commodity, year), 0.0))
 
+        surplus_t = float(surplus_by_key.get((commodity, year), 0.0))
         market_total_use_t = demand_t + bioenergy_t
-        regional_residual_t = supply_t + net_import_t - demand_t - bioenergy_t
+        regional_residual_t = supply_t + net_import_t - demand_t - bioenergy_t - surplus_t
         regional_keys = (
             set(qs_by_region)
             | set(qd_by_region)
@@ -183,6 +187,7 @@ def build_market_balance_diagnostics(
             + float(net_import_by_region.get((region, commodity, year), 0.0))
             - float(qd_by_region.get((region, commodity, year), 0.0))
             - float(bioenergy_by_region.get((region, commodity, year), 0.0))
+            - float(surplus_by_region.get((region, commodity, year), 0.0))
             for region, item, item_year in regional_keys
             if item == commodity and item_year == year
         ]
@@ -197,7 +202,7 @@ def build_market_balance_diagnostics(
             regional_sum_abs_residual_t = abs(regional_residual_t)
         clearing_residual_t = net_import_t + excess_t - shortage_t
         physical_residual_t = (
-            supply_t + shortage_t - excess_t - demand_t - bioenergy_t
+            supply_t + shortage_t - excess_t - demand_t - bioenergy_t - surplus_t
         )
         raw_qd_minus_qs_t = demand_t - supply_t
         if np.isfinite(market_total_use_t) and market_total_use_t > 0.0:
@@ -216,6 +221,8 @@ def build_market_balance_diagnostics(
                 "Qs": supply_t,
                 "Qd": demand_t,
                 "bioenergy_demand_t": bioenergy_t,
+                "primary_product_surplus_t": surplus_t,
+                "total_accounted_use_t": market_total_use_t + surplus_t,
                 "market_total_use_t": market_total_use_t,
                 "net_import_t": net_import_t,
                 "shortage_t": shortage_t,

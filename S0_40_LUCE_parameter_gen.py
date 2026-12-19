@@ -34,36 +34,9 @@ import openpyxl
 # CONFIG: change paths here (NO command-line args needed)
 
 
-CONFIG = {
-    # inputs
-    "REGION_XLSX": r"/mnt/data/region.xlsx",
-    "LUCE_WORKBOOK_XLSX": r"/mnt/data/LUCE_parameter_Tier1_LUH2_mapping.xlsx",
+from run_settings import workflow_config
 
-    # You need a country code + centroid table (M49 numeric -> ISO3 + centroid lat/lon).
-    # If your region.xlsx already includes ISO3 and centroid lat/lon columns, you can set this to None.
-    "COUNTRY_CODES_CSV": r"/mnt/data/countries_codes_and_coordinates.csv",
-
-    # Optional: ADM0 boundary file. If None or missing, all countries use point fallback only.
-    # Needs an ISO3 field, commonly ISO_A3 / ADM0_A3 / ISO3 etc.
-    "ADM0_BOUNDARY_FILE": None,  # e.g., r"/mnt/data/adm0.shp"
-
-    # ESDAC/IPCC Tier-1 rasters (IDRISI .rst + .RDC legend)
-    "ESDAC_CLIMATE_RST": r"/mnt/data/esdac/CLIMATE_ZONE.rst",
-    "ESDAC_CLIMATE_RDC": r"/mnt/data/esdac/CLIMATE_ZONE.RDC",
-    "ESDAC_SOIL_RST": r"/mnt/data/esdac/SOIL_TYPE.rst",
-    "ESDAC_SOIL_RDC": r"/mnt/data/esdac/SOIL_TYPE.RDC",
-
-    # WDI cache (the script downloads from World Bank API if not cached)
-    "WDI_CACHE_DIR": r"/mnt/data/wdi_cache",
-
-    # outputs
-    "OUT_REGION_XLSX": r"/mnt/data/region_with_Tier1_keys.xlsx",
-    "OUT_WORKBOOK_XLSX": r"/mnt/data/LUCE_parameter_Tier1_LUH2_mapping_with_country_keys.xlsx",
-
-    # parameters
-    "NODATA_CODE": 0,          # ESDAC rasters use 0 as nodata/ocean
-    "MAX_RADIUS_PX": 60,       # nearest-nonzero search radius (pixels)
-}
+CONFIG = workflow_config("S0_40_LUCE_parameter_gen")
 
 
 

@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """
 S5.3 panel data generator.
 
@@ -6,6 +6,10 @@ Runs the current main model over the yield / emission-factor grid and writes
 long-form CSV outputs for the downstream panel plotting scripts.
 """
 from __future__ import annotations
+from model_response import ModelResponseOptions, resolve_model_options
+from luc_response_identity import build_luc_response_identity
+from response_data_provenance import response_input_signature
+from response_identity import guard_summary_replacement, validate_response_output_identity, write_response_manifest
 
 import copy
 import gc
@@ -13,7 +17,7 @@ import os
 from pathlib import Path
 import re
 import shutil
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 import numpy as np
 import pandas as pd
@@ -70,90 +74,10 @@ PALE_RESULT_COLS = [
 _GLOBAL_POPULATION_BY_YEAR_CACHE: Optional[Dict[int, float]] = None
 
 
-CONFIG = {
-    "year": 2080,
-    "output_dir": "",  # empty -> <NZF_OUTPUT_DIR>/Panel_Yield_EF
-    "runs_subdir": "runs",
-    "results_csv": "figure_panel_dataset_long.csv",
-    "global_emissions_detail_csv": "figure_panel_global_emissions_detail_long.csv",
-    "resume": False,
-    "clear_existing_run_dirs_when_no_resume": True,
-    "clear_existing_run_dirs_on_resume_retry": True,
-    "save_per_run_dirs": True,
-    "write_every_n_runs": 1,
-    "max_runs": None,  # Optional debug limit; None runs all grid points.
-    "stop_on_error": False,  # Useful for debugging: stop at the first failed scenario.
-    # Default scan ranges.
-    "emission_factor_change_pct_range": (-60, 60, 2),
-    "yield_change_pct_range": (-60, 60, 2),
-    "emission_factor_change_pct_values": None,
-    "yield_change_pct_values": None,
-    # With low_land_new, these values are absolute ruminant kcal-share caps:
-    # 0, 1, ..., 100 map to Ruminate_Cap00, Ruminate_Cap01, ..., Ruminate_Cap100.
-    "ruminant_kcal_share_cap_pct_values": [1, 13, 25],
-    "forest_area_change_pct_values": [-30, 0, 30],
-    "forest_area_allocation_mode": "global_priority",  # 'uniform' | 'global_priority'
-    "domestic_supply_simulation_mode": "hard_equation",
-    "solve": True,
-    "use_fao_modules": True,
-    "use_linear": True,
-    "future_last_only": True,
-    "fast_emis_only": True,
-    "fast_emis_year": 2080,
-    "resume_retry_statuses": [
-        "TIME_LIMIT",
-        "INTERRUPTED",
-        "NUMERIC",
-        "MEM_LIMIT",
-        "WORK_LIMIT",
-        "ITERATION_LIMIT",
-        "NODE_LIMIT",
-        "SOLUTION_LIMIT",
-    ],
-    # Batch production runs should not trigger IIS/verbose diagnostic reruns:
-    # those reruns are memory-heavy and can OOM even when the normal run fits.
-    "failed_diag_sample_n": 0,
-    "failed_diag_runs_subdir": "runs_diag",
-    # Skip unnecessary BASE cost references for batch scans.
-    "override_cfg": {
-        "cost_calculation_method": "off",
-        "debug_level": 0,
-        "domestic_supply_simulation_mode": "hard_equation",
-        'supply_curtailment_enabled': False,
-        "supply_curtailment_penalty": 1e10,
-        "zero_price_shutdown_enabled": True,
-        "demand_method": "nutrition",
-        "max_slack_rate": 0.1,
-        "max_shortage_slack_rate": 0.1,
-        "max_excess_slack_rate": 0.1,
-        "slack_penalty": 1e10,
-        "armington_trade_slack_penalty": 1e10,
-        "trade_cap_exempt_all_pairs": True,
-        "forest_global_target_slack_enabled": True,
-        "forest_global_target_slack_penalty": 1e10,
-        "forest_global_target_slack_max_rate": None,
-        "luc_accounting_path_mode": "linear_to_target",
-        "luc_accounting_path_shape_power": 2.0,
-        # Post-run diagnostic is a mass-based all-commodity gap, while the model
-        # shortage cap is energy-based. Keep this as a quality screen, not a
-        # duplicate feasibility constraint.
-        "market_gap_max_rate": 0.08,
-        "batch_mode": True,
-        "linear_enable_infeasible_iis": False,
-        "linear_enable_violation_iis": False,
-        "linear_enable_output_diagnostics": False,
-        "linear_enable_verbose_logging": False,
-        "lightweight_diagnostic_outputs_enabled": True,
-        "nutrition_profile_sheet": "low_land_new",
-    },
-    "batch": {
-        "enabled": False,
-        "total_batches": 200,
-        "batch_index": 1,
-        "assignment": "round_robin",  # 'round_robin' | 'contiguous'
-        "batches_subdir": "batches",
-    },
-}
+from config_paths import workflow_output
+from run_settings import code_root, workflow_config
+
+CONFIG = workflow_config("S5_3_1_sensitivity_panel_yield_ef")
 
 
 def _ensure_dir(path: Path) -> None:
@@ -161,7 +85,7 @@ def _ensure_dir(path: Path) -> None:
 
 
 def _project_root() -> Path:
-    return Path(__file__).resolve().parents[2]
+    return code_root()
 
 
 def _resolve_abs_path(raw_path: Path) -> Path:
@@ -188,7 +112,7 @@ def _resolve_panel_output_root(raw_output_dir: object = "") -> Path:
     text = str(raw_output_dir or "").strip()
     if text:
         return _resolve_abs_path(Path(text))
-    return _default_output_base() / "Panel_Yield_EF"
+    return workflow_output("s53")
 
 
 def _sync_panel_output_environment(root_output_dir: Path) -> None:
@@ -205,9 +129,13 @@ def _panel_resume_fingerprint(
     yield_pct: float,
     ef_pct: float,
     cfg: Dict[str, object],
+    response_identity: Dict[str, Any],
+    luc_identity: Dict[str, Any],
 ) -> str:
     return build_resume_fingerprint(
         {
+            "model_response_identity": response_identity,
+            "luc_accounting_identity": luc_identity,
             "schema": 1,
             "runner": "S5_3_1_sensitivity_panel_yield_ef",
             "scenario_id": str(scenario_id),
@@ -232,15 +160,9 @@ def _panel_resume_fingerprint(
     )
 
 
-def _reset_output_file(path: Path) -> None:
-    try:
-        if path.exists():
-            path.unlink()
-    except Exception:
-        pass
-
-
-def _clear_existing_scenario_dir(scenario_dir: Path, runs_dir: Path) -> bool:
+def _clear_existing_scenario_dir(
+    scenario_dir: Path, runs_dir: Path, response_options: ModelResponseOptions,
+) -> bool:
     if not scenario_dir.exists():
         return False
     scenario_resolved = scenario_dir.resolve()
@@ -253,6 +175,7 @@ def _clear_existing_scenario_dir(scenario_dir: Path, runs_dir: Path) -> bool:
         ) from exc
     if scenario_resolved == runs_resolved or not scenario_resolved.name.startswith("FIG_PANEL_"):
         raise RuntimeError(f"Refuse to clear unexpected scenario dir: {scenario_resolved}")
+    validate_response_output_identity(scenario_resolved, response_options)
     shutil.rmtree(scenario_resolved)
     return True
 
@@ -340,7 +263,9 @@ def _build_panel_tasks(
     ruminant_values: List[float],
     yield_values: List[float],
     ef_values: List[float],
+    scenario_id_builder: Optional[Callable[..., str]] = None,
 ) -> List[Dict[str, object]]:
+    make_scenario_id = scenario_id_builder or _scenario_id
     tasks: List[Dict[str, object]] = []
     run_idx = 0
     for forest_idx, forest_pct in enumerate(forest_values, start=1):
@@ -348,7 +273,7 @@ def _build_panel_tasks(
             for yield_pct in yield_values:
                 for ef_pct in ef_values:
                     run_idx += 1
-                    scenario_id = _scenario_id(
+                    scenario_id = make_scenario_id(
                         forest_pct=forest_pct,
                         ruminant_pct=ruminant_pct,
                         yield_pct=yield_pct,
@@ -1353,13 +1278,6 @@ def main() -> None:
         cfg.get("global_emissions_detail_csv") or "figure_panel_global_emissions_detail_long.csv"
     )
     meta_path = output_dir / "run_meta.csv"
-    _ensure_dir(output_dir)
-    if cfg.get("save_per_run_dirs", True):
-        _ensure_dir(runs_dir)
-    _reset_output_file(out_path)
-    _reset_output_file(detail_out_path)
-    _reset_output_file(meta_path)
-
     paths = DataPaths()
     shared_cfg = ScenarioConfig()
     shared_universe = build_universe_from_dict_v3(paths.dict_v3_path, shared_cfg)
@@ -1380,6 +1298,23 @@ def main() -> None:
         raise ValueError("CONFIG grid value lists must not be empty")
     if forest_values:
         cfg.setdefault("override_cfg", {})["forest_global_target_enabled"] = True
+    run_settings = {**CFG, **(cfg.get("override_cfg") or {})}
+    response_options = resolve_model_options(
+        run_settings,
+        explicit={
+            "use_linear_model": bool(cfg.get("use_linear", True)),
+            "response_input_signature": response_input_signature(paths),
+        },
+    )
+    summary_paths = (out_path, detail_out_path, meta_path)
+    for path in summary_paths:
+        guard_summary_replacement(path, response_options)
+    response_identity = write_response_manifest(runs_dir, response_options)
+    for path in summary_paths:
+        path.unlink(missing_ok=True)
+    luc_identity = build_luc_response_identity(
+        run_settings, input_paths={"luc_param_xlsx": paths.luc_param_xlsx, "dict_v3_path": paths.dict_v3_path},
+    )
     tasks = _build_panel_tasks(
         forest_values=forest_values,
         ruminant_values=ruminant_values,
@@ -1432,7 +1367,7 @@ def main() -> None:
         assigned_runs = len(task_indices)
         max_runs = None
 
-    write_every = int(cfg.get("write_every_n_runs", 1) or 1)
+    write_every = int(cfg.get("write_every_n_runs", 10) or 10)
     if write_every <= 0:
         write_every = 1
 
@@ -1583,6 +1518,8 @@ def main() -> None:
                             yield_pct=float(yield_pct),
                             ef_pct=float(ef_pct),
                             cfg=cfg,
+                            response_identity=response_identity,
+                            luc_identity=luc_identity,
                         )
 
                         try:
@@ -1602,7 +1539,7 @@ def main() -> None:
                                         f"({resume_validation.reason})"
                                     )
                                     if bool(cfg.get("clear_existing_run_dirs_on_resume_retry", True)):
-                                        if _clear_existing_scenario_dir(scenario_dir, runs_dir):
+                                        if _clear_existing_scenario_dir(scenario_dir, runs_dir, response_options):
                                             print(
                                                 f"[FIG-PANEL][RERUN] cleared old run dir: {scenario_dir}"
                                             )
@@ -1659,7 +1596,7 @@ def main() -> None:
                                             row["error_message"] = neg_msg
                                         elif gap_msg:
                                             print(f"[FIG-PANEL][RESUME-RERUN] {scenario_id}: {gap_msg}")
-                                            if _clear_existing_scenario_dir(scenario_dir, runs_dir):
+                                            if _clear_existing_scenario_dir(scenario_dir, runs_dir, response_options):
                                                 print(f"[FIG-PANEL][RERUN] cleared old run dir: {scenario_dir}")
                                         else:
                                             row["run_status"] = "resumed"
@@ -1685,7 +1622,7 @@ def main() -> None:
                                             )
                                             if forest_msg:
                                                 print(f"[FIG-PANEL][RESUME-RERUN] {scenario_id}: {forest_msg}")
-                                                if _clear_existing_scenario_dir(scenario_dir, runs_dir):
+                                                if _clear_existing_scenario_dir(scenario_dir, runs_dir, response_options):
                                                     print(f"[FIG-PANEL][RERUN] cleared old run dir: {scenario_dir}")
                                                 if row["run_status"] == "resumed" and resume_count > 0:
                                                     resume_count -= 1
@@ -1723,7 +1660,7 @@ def main() -> None:
                                         "fast emissions files are missing, stale, or belong to another run"
                                     )
                                     if bool(cfg.get("clear_existing_run_dirs_on_resume_retry", True)):
-                                        if _clear_existing_scenario_dir(scenario_dir, runs_dir):
+                                        if _clear_existing_scenario_dir(scenario_dir, runs_dir, response_options):
                                             print(
                                                 f"[FIG-PANEL][RERUN] cleared old run dir: {scenario_dir}"
                                             )
@@ -1779,7 +1716,7 @@ def main() -> None:
                                         )
                                         if bool(cfg.get("clear_existing_run_dirs_on_resume_retry", True)):
                                             try:
-                                                if _clear_existing_scenario_dir(scenario_dir, runs_dir):
+                                                if _clear_existing_scenario_dir(scenario_dir, runs_dir, response_options):
                                                     print(
                                                         f"[FIG-PANEL][RESUME-RETRY] cleared old run dir: {scenario_dir}"
                                                     )
@@ -1839,7 +1776,7 @@ def main() -> None:
                                 not bool(cfg.get("resume", False))
                                 and bool(cfg.get("clear_existing_run_dirs_when_no_resume", True))
                             ):
-                                if _clear_existing_scenario_dir(scenario_dir, runs_dir):
+                                if _clear_existing_scenario_dir(scenario_dir, runs_dir, response_options):
                                     print(f"[FIG-PANEL][RERUN] cleared old run dir: {scenario_dir}")
 
                             outdir = run_one_pipeline(
@@ -1856,6 +1793,7 @@ def main() -> None:
                                 fast_emis_only=bool(cfg.get("fast_emis_only", True)),
                                 fast_emis_year=int(cfg.get("fast_emis_year", 2080) or 2080),
                                 resume_fingerprint=scenario_resume_fingerprint,
+                                response_options=response_options,
                                 prebuilt_config=shared_cfg,
                                 prebuilt_universe=shared_universe,
                                 prebuilt_run_cache=shared_run_cache,
@@ -1987,6 +1925,10 @@ def main() -> None:
                             _flush_buffers()
 
         _flush_buffers()
+        if not assigned_runs:
+            pd.DataFrame(columns=["scenario_id", "run_status"]).to_csv(
+                out_path, index=False, encoding="utf-8-sig",
+            )
         print(f"[FIG-PANEL] results written: {out_path}")
         if detail_written > 0:
             print(f"[FIG-PANEL] global emissions detail written: {detail_out_path}")
@@ -2036,8 +1978,11 @@ def main() -> None:
                 f"python S5_3_3_merge_panel_yield_ef_batches.py --total-batches {batch_state['count']}"
             )
     finally:
-        for key, value in cfg_backup.items():
-            CFG[key] = value
+        try:
+            _flush_buffers()
+        finally:
+            for key, value in cfg_backup.items():
+                CFG[key] = value
 
 
 if __name__ == "__main__":

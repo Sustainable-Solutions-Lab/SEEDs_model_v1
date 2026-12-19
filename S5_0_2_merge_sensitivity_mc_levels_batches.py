@@ -1,4 +1,5 @@
 from __future__ import annotations
+from config_paths import workflow_output
 
 import argparse
 import re
@@ -9,7 +10,7 @@ from config_paths import get_results_base
 import S5_0_1_sensitivity_mc_levels as mclevels
 
 
-def _detect_total_batches(root_output_dir: Path, batches_subdir: str) -> int:
+def _detect_total_batches(root_output_dir: Path, batches_subdir: str, *, strict: bool = True) -> int:
     batch_root = root_output_dir / str(batches_subdir)
     if not batch_root.exists():
         raise FileNotFoundError(f"Batch root not found: {batch_root}")
@@ -33,7 +34,7 @@ def _detect_total_batches(root_output_dir: Path, batches_subdir: str) -> int:
     total_batches = counts.pop()
     if indices:
         missing = [i for i in range(1, total_batches + 1) if i not in indices]
-        if missing:
+        if missing and strict:
             preview = ", ".join(str(i) for i in missing[:10])
             suffix = f" ... (+{len(missing) - 10} more)" if len(missing) > 10 else ""
             raise FileNotFoundError(
@@ -44,10 +45,13 @@ def _detect_total_batches(root_output_dir: Path, batches_subdir: str) -> int:
 
 def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Merge batched S5_0 MC sensitivity outputs.")
+    parser.add_argument('--strict', dest='strict', action='store_true', default=True)
+    parser.add_argument('--no-strict', dest='strict', action='store_false',
+                        help='Exclude invalid/missing runs and write an incomplete-merge audit.')
     parser.add_argument(
         "--output-dir",
         type=str,
-        default="",
+        default=mclevels.CONFIG["output_dir"],
         help="Root output dir. Default: <NZF_OUTPUT_DIR>/MC_Sensitivity",
     )
     parser.add_argument(
@@ -106,12 +110,12 @@ def main() -> None:
     args = parser.parse_args()
 
     targets = mclevels._parse_float_list(args.targets) if args.targets else None
-    base_out = Path(args.output_dir) if args.output_dir else Path(get_results_base()) / "MC_Sensitivity"
+    base_out = Path(args.output_dir) if args.output_dir else workflow_output('s50')
     batches_subdir = str(mclevels.CONFIG.get("batch", {}).get("batches_subdir", "batches"))
     total_batches = (
         int(args.total_batches)
         if int(args.total_batches or 0) > 0
-        else _detect_total_batches(base_out, batches_subdir)
+        else _detect_total_batches(base_out, batches_subdir, strict=args.strict)
     )
     print(f"[S5_0_MERGE] output_dir={base_out}")
     print(f"[S5_0_MERGE] total_batches={total_batches}")
@@ -126,6 +130,7 @@ def main() -> None:
         }
     }
     batch_state = mclevels._resolve_batch_settings(run_cfg)
+    batch_state['merge_strict'] = bool(args.strict)
 
     merged_outputs = mclevels._merge_batch_outputs(
         root_output_dir=base_out,

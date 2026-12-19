@@ -1,19 +1,22 @@
+from config_paths import get_data_path
 import pandas as pd
 import numpy as np
 import os
+from pathlib import Path
+from config_paths import get_src_base
 
 
 # 1. Configuration parameters
 
 # Raw MACC CSV data
-INPUT_MACC_FILE = '../../input/Price_Cost/Cost/macc_results_raw_AGRICULTURE.csv'
+INPUT_MACC_FILE = 'input/Price_Cost/Cost/macc_results_raw_AGRICULTURE.csv'
 
 # Excel dictionary
-INPUT_DICT_PATH = '../../src/dict_v3.xlsx'
+INPUT_DICT_PATH = get_data_path('dict_v3_path')
 DICT_SHEET_NAME = 'region'
 
 # Output file
-OUTPUT_EXCEL = '../../input/Price_Cost/Cost/MACC_2080_GapFilled_Final_overZero.xlsx'
+OUTPUT_EXCEL = 'input/Price_Cost/Cost/MACC_2080_GapFilled_Final_overZero.xlsx'
 
 # Priority years for 2080
 PRIORITY_ORDER = [2080, 2085, 2075, 2090, 2070, 2095, 2065, 2060, 2055, 2050, 2045, 2040, 2035, 2030]
@@ -56,7 +59,7 @@ def read_csv_robust(file_path):
             continue
         except Exception as e:
             raise e
-    raise ValueError(f" 无法读取文件 {file_path}，尝试了所有常见编码均失败。")
+    raise ValueError(f"Failed to read file {file_path} after trying all common encodings.")
 
 ag_mapping_rules = {
     'enteric': 'Enteric fermentation', '3nop': 'Enteric fermentation', 'asparagopsis': 'Enteric fermentation',
@@ -77,8 +80,8 @@ ag_mapping_rules = {
     'application': 'Manure applied to soils', 'spread': 'Manure applied to soils', 'injection': 'Manure applied to soils',
     'drained': 'Drained organic soils', 'organic soil': 'Drained organic soils', 'water table': 'Drained organic soils',
     'burning': 'Burning crop residues',
-    'reforestation': 'De/Reforestation_crop', 'afforestation': 'De/Reforestation_crop', 'forest': 'De/Reforestation_crop',
-    'silvopasture': 'De/Reforestation_pasture'
+    'reforestation': 'Reforestation_crop', 'afforestation': 'Reforestation_crop', 'forest': 'Reforestation_crop',
+    'silvopasture': 'Reforestation_pasture'
 }
 
 def match_ag_tech(tech_name):
@@ -93,11 +96,11 @@ def match_ag_tech(tech_name):
 # 4. Main processing logic
 
 def process_data():
-    print(">>> 1. 读取数据...")
+    print(">>> 1. Reading data...")
     if not os.path.exists(INPUT_MACC_FILE):
-        raise FileNotFoundError(f"未找到 MACC 文件: {INPUT_MACC_FILE}")
+        raise FileNotFoundError(f"MACC file not found: {INPUT_MACC_FILE}")
     if not os.path.exists(INPUT_DICT_PATH):
-        raise FileNotFoundError(f"未找到字典文件: {INPUT_DICT_PATH}")
+        raise FileNotFoundError(f"Dictionary file not found: {INPUT_DICT_PATH}")
 
     # A. Read MACC CSV data.
     df_macc = read_csv_robust(INPUT_MACC_FILE)
@@ -107,39 +110,39 @@ def process_data():
     
     # Filter negative costs.
     if FILTER_NEGATIVE_COSTS:
-        print(">>> 1.2. 根据配置过滤负成本 (Unit_Cost < 0)...")
+        print(">>> 1.2. Filtering negative costs (Unit_Cost < 0) per config...")
         before_neg_count = len(df_macc)
         df_macc = df_macc[df_macc['Unit_Cost'] >= 0]
-        print(f"    已移除 {before_neg_count - len(df_macc)} 行负成本数据。")
+        print(f"    Removed {before_neg_count - len(df_macc)} negative-cost rows.")
     else:
-        print(">>> 1.2. 配置为保留负成本数据，跳过过滤。")
+        print(">>> 1.2. Configured to keep negative costs; skipping filter.")
     
 
     # Filter outliers.
-    print(">>> 1.5. 过滤成本异常值...")
+    print(">>> 1.5. Filtering cost outliers...")
     if len(df_macc) == 0:
-        print("    警告：当前数据为空，跳过异常值过滤。")
+        print("    Warning: data is empty; skipping outlier filtering.")
     else:
         initial_rows = len(df_macc)
         # Calculate the 1st and 99th percentiles.
         lower_bound = df_macc['Unit_Cost'].quantile(0.01)
         upper_bound = df_macc['Unit_Cost'].quantile(0.99)
-        print(f"    成本范围 (1% to 99%): [{lower_bound:.2f}, {upper_bound:.2f}]")
+        print(f"    Cost range (1% to 99%): [{lower_bound:.2f}, {upper_bound:.2f}]")
         
         # Filter data.
         df_macc = df_macc[(df_macc['Unit_Cost'] >= lower_bound) & (df_macc['Unit_Cost'] <= upper_bound)]
         filtered_rows = len(df_macc)
-        print(f"    已移除 {initial_rows - filtered_rows} 行异常值数据。剩余行数: {filtered_rows}")
+        print(f"    Removed {initial_rows - filtered_rows} outlier rows. Remaining rows: {filtered_rows}")
 
     df_macc['Process'] = df_macc['Technology'].apply(match_ag_tech)
     
     # B. Read the Excel Region dictionary.
-    print(f"    读取字典 Excel: {INPUT_DICT_PATH} (Sheet: {DICT_SHEET_NAME})")
+    print(f"    Reading dictionary Excel: {INPUT_DICT_PATH} (Sheet: {DICT_SHEET_NAME})")
     df_dict = pd.read_excel(INPUT_DICT_PATH, sheet_name=DICT_SHEET_NAME)
     df_dict.columns = df_dict.columns.str.strip()
     
     # 2. Build country-name matching data.
-    print(">>> 2. 构建国家匹配库...")
+    print(">>> 2. Building country matching dictionary...")
     
     # Adjust candidate columns to the actual names reported in the error.
     # The actual file column is 'ISO3 Code'.
@@ -151,9 +154,9 @@ def process_data():
     dict_name_col = next((c for c in possible_name_cols if c in df_dict.columns), None)
     
     if not dict_iso_col:
-        raise KeyError(f"在字典 Sheet '{DICT_SHEET_NAME}' 中未找到 ISO3 代码列，现有列: {df_dict.columns.tolist()}")
+        raise KeyError(f"ISO3 code column not found in dictionary sheet '{DICT_SHEET_NAME}'; available columns: {df_dict.columns.tolist()}")
     else:
-        print(f"    成功识别 ISO3 列名: '{dict_iso_col}'")
+        print(f"    Identified ISO3 column name: '{dict_iso_col}'")
         
     # Build {Name -> ISO3} mappings.
     iso_mapper = {str(code).strip(): str(code).strip() for code in df_dict[dict_iso_col].dropna().unique()}
@@ -167,7 +170,7 @@ def process_data():
     iso_mapper.update(MANUAL_COUNTRY_FIX)
     
     # 3. Standardize MACC data.
-    print(">>> 3. 标准化 MACC 数据国家列...")
+    print(">>> 3. Standardizing MACC country column...")
     macc_country_raw_col = 'country_code' if 'country_code' in df_macc.columns else 'country'
     
     def standardize_country(val):
@@ -181,10 +184,10 @@ def process_data():
     
     # Drop unidentified countries to avoid errors in later Cartesian expansion.
     df_macc_clean = df_macc.dropna(subset=['ISO3_MATCHED']).copy()
-    print(f"    标准化后有效行数: {len(df_macc_clean)}")
+    print(f"    Valid rows after standardization: {len(df_macc_clean)}")
     
     # 4. Generate 2080 data using year priorities.
-    print(">>> 4. 生成 2080 优先级数据...")
+    print(">>> 4. Generating 2080 priority dataset...")
     def fill_priority(df):
         filled = []
         groups = df.groupby(['ISO3_MATCHED', 'Process'])
@@ -207,11 +210,11 @@ def process_data():
     df_2080_agg = df_2080.groupby(['ISO3_MATCHED', 'Process']).apply(calc_weighted_cost).reset_index(name='Direct_Cost')
 
     # 5. Build a Cartesian skeleton.
-    print(">>> 5. 构建正交骨架并计算基准值...")
+    print(">>> 5. Building orthogonal skeleton and computing baseline values...")
     
     # Select Region_label_new != 'no'.
     if 'Region_label_new' not in df_dict.columns:
-         raise KeyError(f"字典中缺少 'Region_label_new' 列，现有列: {df_dict.columns.tolist()}")
+         raise KeyError(f"Dictionary missing 'Region_label_new' column; available columns: {df_dict.columns.tolist()}")
          
     valid_countries = df_dict[df_dict['Region_label_new'] != 'no'].copy()
     
@@ -251,10 +254,10 @@ def process_data():
             })
     
     df_skeleton = pd.DataFrame(skeleton_rows)
-    print(f"    骨架构建完成，共 {len(df_skeleton)} 行")
+    print(f"    Skeleton built with {len(df_skeleton)} rows")
     
     # 6. Fill missing values.
-    print(">>> 6. 执行数据填补...")
+    print(">>> 6. Filling missing data...")
     
     df_final = df_skeleton.merge(
         df_2080_agg, 
@@ -291,7 +294,7 @@ def process_data():
     df_final[['Final_Unit_Cost', 'Data_Source']] = df_final.apply(fill_logic, axis=1)
     
     # 7. Save.
-    print(f">>> 7. 保存结果至: {OUTPUT_EXCEL}")
+    print(f">>> 7. Saving results to: {OUTPUT_EXCEL}")
     os.makedirs(os.path.dirname(OUTPUT_EXCEL), exist_ok=True)
     
     out_cols = ['M49_Country_Code', 'Region_agg2', 'Process', 'Final_Unit_Cost', 'Data_Source', 'Direct_Cost', 'ISO3_Target']
@@ -302,10 +305,10 @@ def process_data():
         pd.DataFrame(list(regional_benchmark.items()), columns=['Key', 'Cost']).to_excel(writer, sheet_name='Ref_Region_Benchmark')
         pd.DataFrame(list(global_benchmark.items()), columns=['Key', 'Cost']).to_excel(writer, sheet_name='Ref_Global_Benchmark')
         
-    print(">>> 全部完成！")
+    print(">>> All done.")
 
 if __name__ == "__main__":
     try:
         process_data()
     except Exception as e:
-        print(f" 运行错误: {e}")
+        print(f"Runtime error: {e}")

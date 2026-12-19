@@ -20,6 +20,7 @@ Year handling:
 """
 
 from __future__ import annotations
+from config_paths import get_data_path
 from typing import Dict, Any, Mapping, Optional, List, Tuple
 import os
 import tempfile
@@ -37,6 +38,8 @@ KT_CO2E_TO_T_CO2E = 1000.0
 ALWAYS_KEEP_ZERO_PROCESSES = {
     'Ag land abandonment_crop',
     'Ag land abandonment_pasture',
+    'Reforestation_crop', 'Reforestation_pasture',
+    'Agland abandonment_crop', 'Agland abandonment_pasture',
 }
 
 _DEBUG_SAMPLE_LOCK = threading.Lock()
@@ -184,7 +187,7 @@ class EmissionsAggregator:
         
         # Select valid countries with Region_label_new != 'no'.
         valid_regions = self.region_df[self.region_df['Region_label_new'] != 'no'].copy()
-        print(f"[INFO] dict_v3 中总共 {len(self.region_df)} 行，有效国家 {len(valid_regions)} 个")
+        print(f"[INFO] dict_v3 has {len(self.region_df)} total rows and {len(valid_regions)} valid countries")
         
         # Map standardized apostrophe-prefixed M49_Country_Code to Region_label_new.
         self.m49_to_region = {}
@@ -194,7 +197,7 @@ class EmissionsAggregator:
             if m49 and pd.notna(region):
                 self.m49_to_region[m49] = region
         
-        print(f"[INFO] 构建了 {len(self.m49_to_region)} 个国家的 Region 映射（仅有效国家）")
+        print(f"[INFO] Built Region mapping for {len(self.m49_to_region)} valid countries")
         
         # Load Emis_item.
         self.emis_item_df = read_excel_cached(self.dict_v3_path, sheet_name='Emis_item')
@@ -455,7 +458,7 @@ class EmissionsAggregator:
         unmatched = prepared[prepared['Region_label_new'].isna()]
         if not unmatched.empty:
             unmatch_countries = unmatched['M49_Country_Code'].dropna().unique()
-            print(f"[WARN] {len(unmatch_countries)} 个国家未能匹配到Region: {list(unmatch_countries)[:5]}...")
+            print(f"[WARN] {len(unmatch_countries)} countries could not be matched to a Region: {list(unmatch_countries)[:5]}...")
 
         # Explicitly preserve existing groupby behavior that drops missing Region records.
         return prepared.dropna(subset=['Region_label_new']).copy()
@@ -548,7 +551,7 @@ class EmissionsAggregator:
         prepared = self._prepare_summary_emissions(emissions_df)
         long_df = self._melt_emissions_long(prepared)
         if long_df.empty:
-            print(f"[WARN] Sheet1 没有生成任何记录")
+            print(f"[WARN] Sheet1 generated no records")
             return pd.DataFrame()
 
         detail_keys = ['M49_Country_Code', 'Region_label_new', 'Process', 'Item', 'Emis GHG', 'year']
@@ -561,7 +564,7 @@ class EmissionsAggregator:
         has_data = has_data | keep_zero_process
         long_df = long_df[has_data].copy()
         if long_df.empty:
-            print(f"[WARN] Sheet1 没有生成任何记录")
+            print(f"[WARN] Sheet1 generated no records")
             return pd.DataFrame()
 
         df = (
@@ -587,11 +590,11 @@ class EmissionsAggregator:
         n_countries = df['M49_Country_Code'].nunique()
         n_processes = df['Emis Process'].nunique()
         n_items = df['Emis Item'].nunique()
-        print(f"[INFO] Sheet1 统计: {len(df)} 行, {n_countries} 个国家, {n_processes} 个 Process, {n_items} 个 Item")
+        print(f"[INFO] Sheet1 stats: {len(df)} rows, {n_countries} countries, {n_processes} processes, {n_items} items")
         
         # Remove dairy/non-dairy merging.
         # Preserve the original dairy/non-dairy split defined by dict_v3.
-        print(f"[INFO] 保留dairy/non-dairy原始分拆形式（按dict_v3定义）")
+        print(f"[INFO] Keeping original dairy/non-dairy split (per dict_v3 definition)")
         return df
     
     def generate_process_ghg_summary(self, emissions_df: pd.DataFrame, years: List[int]) -> pd.DataFrame:
@@ -610,7 +613,7 @@ class EmissionsAggregator:
         prepared = self._prepare_summary_emissions(emissions_df)
         long_df = self._melt_emissions_long(prepared)
         if long_df.empty:
-            print(f"[WARN] Sheet2 没有生成任何记录")
+            print(f"[WARN] Sheet2 generated no records")
             return pd.DataFrame()
 
         grouped = (
@@ -626,7 +629,7 @@ class EmissionsAggregator:
             or (frame['value'] != 0).any()
         )
         if grouped.empty:
-            print(f"[WARN] Sheet2 没有生成任何记录")
+            print(f"[WARN] Sheet2 generated no records")
             return pd.DataFrame()
 
         df = (
@@ -650,7 +653,7 @@ class EmissionsAggregator:
 
         n_countries = df['M49_Country_Code'].nunique()
         n_processes = df['Emis Process'].nunique()
-        print(f"[INFO] Sheet2 统计: {len(df)} 行, {n_countries} 个国家, {n_processes} 个 Process")
+        print(f"[INFO] Sheet2 stats: {len(df)} rows, {n_countries} countries, {n_processes} processes")
         return df
     
     def generate_ghg_summary(self, emissions_df: pd.DataFrame, years: List[int]) -> pd.DataFrame:
@@ -719,49 +722,49 @@ class EmissionsAggregator:
             - Historical years <=2020: automatically select 2010-2020.
             - Future years >2020: use all configured model years.
         """
-        print("开始排放数据汇总...")
+        print("Starting emissions summary aggregation...")
         
         # 0. Filter years: historical 2010-2020 and all future years.
         filtered_years = filter_years_for_aggregation(years)
-        print(f"  - 年份过滤: {len(years)} ?? {len(filtered_years)} 年")
-        print(f"    原始年份范围: {min(years) if years else 'N/A'} - {max(years) if years else 'N/A'}")
-        print(f"    筛选后范围: {min(filtered_years) if filtered_years else 'N/A'} - {max(filtered_years) if filtered_years else 'N/A'}")
+        print(f"  - Year filter: {len(years)} -> {len(filtered_years)} years")
+        print(f"    Original year range: {min(years) if years else 'N/A'} - {max(years) if years else 'N/A'}")
+        print(f"    Filtered year range: {min(filtered_years) if filtered_years else 'N/A'} - {max(filtered_years) if filtered_years else 'N/A'}")
         
         if not filtered_years:
             print("  WARNING: no years remain after filtering")
             return
         
         # 1. Standardize emissions.
-        print("  - 标准化排放数据...")
+        print("  - Standardizing emissions data...")
         emissions_df = self._normalize_emissions_data(fao_results, extra_emis)
         
         if emissions_df.empty:
             print("  WARNING: no emissions data to aggregate")
             return
         
-        print(f"  [诊断] 标准化后: {len(emissions_df)} 行, {emissions_df['M49_Country_Code'].nunique()} 个国家")
+        print(f"  [Diag] After standardization: {len(emissions_df)} rows, {emissions_df['M49_Country_Code'].nunique()} countries")
         if 'year' in emissions_df.columns:
-            print(f"       年份范围: {emissions_df['year'].min()} - {emissions_df['year'].max()}")
+            print(f"       Year range: {emissions_df['year'].min()} - {emissions_df['year'].max()}")
         
         # 2. Filter by year.
-        print("  - 按年份筛选排放数据...")
+        print("  - Filtering emissions data by year...")
         emissions_df_filtered = emissions_df[emissions_df['year'].isin(filtered_years)].copy()
         
-        print(f"  [诊断] 年份筛选后: {len(emissions_df_filtered)} 行, {emissions_df_filtered['M49_Country_Code'].nunique()} 个国家")
-        print(f"  - 共收集 {len(emissions_df_filtered)} 条排放记录")
+        print(f"  [Diag] After year filter: {len(emissions_df_filtered)} rows, {emissions_df_filtered['M49_Country_Code'].nunique()} countries")
+        print(f"  - Collected {len(emissions_df_filtered)} emission records")
         
         # 3. Generate three summary levels.
-        print("  - 生成详细汇总表（Sheet1）...")
+        print("  - Generating detailed summary (Sheet1)...")
         sheet1 = self.generate_detailed_summary(emissions_df_filtered, filtered_years)
         
-        print("  - 生成Process+GHG汇总表（Sheet2）...")
+        print("  - Generating Process+GHG summary (Sheet2)...")
         sheet2 = self.generate_process_ghg_summary(emissions_df_filtered, filtered_years)
         
-        print("  - 生成GHG汇总表（Sheet3）...")
+        print("  - Generating GHG summary (Sheet3)...")
         sheet3 = self.generate_ghg_summary(emissions_df_filtered, filtered_years)
         
         # 4. Export Excel.
-        print(f"  - 导出到文件: {output_path}")
+        print(f"  - Exporting to file: {output_path}")
         with pd.ExcelWriter(output_path, engine='openpyxl') as writer:
             if not sheet1.empty:
                 sheet1.to_excel(writer, sheet_name='Detail_Summary', index=False)
@@ -770,11 +773,11 @@ class EmissionsAggregator:
             if not sheet3.empty:
                 sheet3.to_excel(writer, sheet_name='GHG_Summary', index=False)
         
-        print(f" 排放汇总完成！")
-        print(f"  - 汇总年份数: {len(filtered_years)} ({min(filtered_years) if filtered_years else 'N/A'}-{max(filtered_years) if filtered_years else 'N/A'})")
-        print(f"  - Sheet1 (详细): {len(sheet1)} 行")
-        print(f"  - Sheet2 (Process+GHG): {len(sheet2)} 行")
-        print(f"  - Sheet3 (GHG): {len(sheet3)} 行")
+        print(f" Emissions aggregation complete.")
+        print(f"  - Summary years: {len(filtered_years)} ({min(filtered_years) if filtered_years else 'N/A'}-{max(filtered_years) if filtered_years else 'N/A'})")
+        print(f"  - Sheet1 (detail): {len(sheet1)} rows")
+        print(f"  - Sheet2 (Process+GHG): {len(sheet2)} rows")
+        print(f"  - Sheet3 (GHG): {len(sheet3)} rows")
 
 
 # Backward-compatible functions preserving original interfaces
@@ -840,37 +843,34 @@ def summarize_emissions_from_detail(emission_detail_df: pd.DataFrame,
     allowed_processes = set()
     allowed_items = set()
     if dict_v3_path:
-        try:
-            emis_item_df = read_excel_cached(dict_v3_path, sheet_name='Emis_item')
-            allowed_processes = set(emis_item_df['Process'].dropna().unique())
-            allowed_items = set(emis_item_df['Item_Emis'].dropna().unique())
-            
-            # Do not add merged names; split historical emissions into dairy/non-dairy using stock shares.
-            # Summarize strictly using dict_v3's dairy/non-dairy definitions.
-            
-            print(f"[INFO] 从dict_v3加载: {len(allowed_processes)} 个Process, {len(allowed_items)} 个Item_Emis (含合并动物名称)")
-            print(f"[INFO] 允许的Process: {sorted(allowed_processes)}")
-        except Exception as e:
-            print(f"WARNING: failed to load dict_v3 Emis_item: {e}")
+        emis_item_df = read_excel_cached(dict_v3_path, sheet_name='Emis_item')
+        allowed_processes = set(emis_item_df['Process'].dropna().unique())
+        allowed_items = set(emis_item_df['Item_Emis'].dropna().unique())
+        
+        # Do not add merged names; split historical emissions into dairy/non-dairy using stock shares.
+        # Summarize strictly using dict_v3's dairy/non-dairy definitions.
+        
+        print(f"[INFO] Loaded from dict_v3: {len(allowed_processes)} processes, {len(allowed_items)} Item_Emis (including merged animal names)")
+        print(f"[INFO] Allowed processes: {sorted(allowed_processes)}")
     
     # WARNING: filter to Processes defined in dict_v3 that actually appear in data
     if allowed_processes and 'Process' in df.columns:
         process_series = _get_column_series(df, 'Process')
         process_values = _unique_column_values(df, 'Process')
-        print(f"[DEBUG] Process过滤前: {len(df)} 行")
-        print(f"  - 数据中的Process: {process_values}")
-        print(f"  - dict_v3中的Process: {sorted(list(allowed_processes))}")
+        print(f"[DEBUG] Before Process filter: {len(df)} rows")
+        print(f"  - Processes in data: {process_values}")
+        print(f"  - Processes in dict_v3: {sorted(list(allowed_processes))}")
         
         # Check whether any data match dict_v3 Processes.
         process_mask = process_series.isin(allowed_processes)
-        print(f"  - 匹配的Process行数: {process_mask.sum()}/{len(df)}")
+        print(f"  - Matched Process rows: {process_mask.sum()}/{len(df)}")
         
         if process_mask.any():
             unmatched = df[~process_mask]
             matched = df[process_mask]
             if len(unmatched):
-                print(f"[INFO] 发现 {len(unmatched)} 行 Process 未在 dict_v3 中定义，保留并继续处理")
-                print(f"  - 非dict_v3 Process 样例: {_unique_column_values(unmatched, 'Process')[:5]}")
+                print(f"[INFO] Found {len(unmatched)} rows with Process not in dict_v3; retaining and continuing")
+                print(f"  - Sample non-dict_v3 Processes: {_unique_column_values(unmatched, 'Process')[:5]}")
                 df = pd.concat([matched, unmatched], ignore_index=True)
             else:
                 rows_before = len(df)
@@ -878,72 +878,20 @@ def summarize_emissions_from_detail(emission_detail_df: pd.DataFrame,
                 rows_after = len(df)
                 if rows_before > rows_after:
                     dropped_processes = set(_unique_column_values(emission_detail_df, 'Process')) - allowed_processes
-                    print(f"[INFO] 过滤掉 {rows_before - rows_after} 行非dict_v3定义的Process: {dropped_processes}")
+                    print(f"[INFO] Filtered out {rows_before - rows_after} rows with non-dict_v3 Processes: {dropped_processes}")
         else:
             # No matches imply Process names are absent from dict_v3.
             # In that case, retain all data without filtering.
-            print(f"[INFO] 数据中的Process名称与dict_v3不匹配，不进行Process过滤")
-            print(f"  - 数据中的Process: {process_values}")
-            print(f"  - dict_v3中的Process: {sorted(list(allowed_processes))[:5]}...")
+            print(f"[INFO] Process names in data do not match dict_v3; skipping Process filter")
+            print(f"  - Processes in data: {process_values}")
+            print(f"  - Processes in dict_v3: {sorted(list(allowed_processes))[:5]}...")
         
-        print(f"[DEBUG] Process过滤后: {len(df)} 行")
+        print(f"[DEBUG] After Process filter: {len(df)} rows")
     
-    # WARNING: filter to Items defined in dict_v3 that actually appear in data
-    # Filter true emissions Items only, skipping GLE/GCE commodity names.
-    # Check _is_commodity_based, set by summarize_emissions.
-    has_commodity_flag = '_is_commodity_based' in df.columns
-    if has_commodity_flag:
-        # Separate commodity-name rows from emissions-Item rows.
-        commodity_rows = df[df['_is_commodity_based'] == True]
-        emission_rows = df[df['_is_commodity_based'] == False]
-        print(f"\n[DEBUG] 检测到_is_commodity_based标记:")
-        print(f"  - Commodity-based行（商品名，不过滤）: {len(commodity_rows)}")
-        print(f"  - Emission-based行（排放Item，需过滤）: {len(emission_rows)}")
-        df_to_filter = emission_rows
-        df_to_keep = commodity_rows
-    else:
-        # Without the flag, treat every row as an emissions Item.
-        df_to_filter = df.copy()
-        df_to_keep = pd.DataFrame()
-    
-    if allowed_items and 'Item' in df_to_filter.columns and not df_to_filter.empty:
-        item_series = _get_column_series(df_to_filter, 'Item')
-        item_values = _unique_column_values(df_to_filter, 'Item')
-        print(f"[DEBUG] Item过滤前（仅emission-based行）: {len(df_to_filter)} 行")
-        print(f"  - 数据中的Item: {item_values}")
-        print(f"  - dict_v3中的Item_Emis: {sorted(list(allowed_items))[:10]}...")
-        
-        # Check whether any Items match dict_v3.
-        item_mask = item_series.isin(allowed_items)
-        print(f"  - 匹配的Item行数: {item_mask.sum()}/{len(df_to_filter)}")
-        
-        if item_mask.any():
-            # Strict filtering: retain only dict_v3 Items.
-            unmatched_items = df_to_filter[~item_mask]
-            if len(unmatched_items):
-                dropped_item_names = _unique_column_values(unmatched_items, 'Item')
-                print(f"[INFO] 过滤掉 {len(unmatched_items)} 行非dict_v3定义的排放Item")
-                print(f"  - 被过滤的排放Item: {dropped_item_names[:10]}")
-            df_to_filter = df_to_filter[item_mask].copy()
-        else:
-            # No matches imply Item names are absent from dict_v3.
-            # In that unexpected case, retain all data without filtering.
-            print(f"[WARNING] 数据中的Item名称与dict_v3完全不匹配，保留所有数据")
-            print(f"  - 数据中的Item: {item_values[:10]}")
-            print(f"  - dict_v3中的Item: {sorted(list(allowed_items))[:5]}...")
-        
-        # Combine filtered emissions rows with unfiltered commodity rows.
-        if not df_to_keep.empty:
-            df = pd.concat([df_to_filter, df_to_keep], ignore_index=True)
-            print(f"[DEBUG] Item过滤后: {len(df_to_filter)} 排放行 + {len(df_to_keep)} 商品行 = {len(df)} 总行数")
-        else:
-            df = df_to_filter
-            print(f"[DEBUG] Item过滤后: {len(df)} 行")
-    elif has_commodity_flag and not df_to_keep.empty:
-        # No Item filtering occurred, but commodity rows still need combining.
-        df = pd.concat([df_to_filter, df_to_keep], ignore_index=True)
-        print(f"\n[DEBUG] 跳过Item过滤（没有allowed_items），保留所有数据: {len(df)} 行")
-    
+    # Emission modules emit a validated source ledger, including dynamic LUC
+    # activity names absent from the historical Item_Emis dictionary. Preserve
+    # those sources; livestock aggregate de-duplication is handled below.
+
     if df.empty:
         print("WARNING: result after filtering is empty")
         return {
@@ -972,42 +920,37 @@ def summarize_emissions_from_detail(emission_detail_df: pd.DataFrame,
     region_mapping = {}
     valid_countries_only = set()  # M49 codes for valid countries only
     if dict_v3_path:
-        try:
-            region_df = read_excel_cached(dict_v3_path, sheet_name='region')
+        region_df = read_excel_cached(dict_v3_path, sheet_name='region')
+        
+        # Normalize M49 and load valid countries only.
+        for _, row in region_df.iterrows():
+            m49_normalized = _norm_m49_code(row['M49_Country_Code'])
+            if not m49_normalized:
+                continue
+            region = row['Region_label_new']
             
-            # Normalize M49 and load valid countries only.
-            for _, row in region_df.iterrows():
-                m49_normalized = _norm_m49_code(row['M49_Country_Code'])
-                if not m49_normalized:
-                    continue
-                region = row['Region_label_new']
-                
-                # Load countries with Region_label_new != 'no'.
-                if pd.notna(region) and region != 'no':
-                    region_mapping[m49_normalized] = region
-                    valid_countries_only.add(m49_normalized)
-            
-            print(f"[DEBUG] 从dict_v3加载了 {len(region_mapping)} 个有效国家的region映射（已规范化M49代码）")
-        except Exception as e:
-            print(f"WARNING: failed to map dict_v3 regions: {e}")
+            # Load countries with Region_label_new != 'no'.
+            if pd.notna(region) and region != 'no':
+                region_mapping[m49_normalized] = region
+                valid_countries_only.add(m49_normalized)
+        
+        print(f"[DEBUG] Loaded region mapping for {len(region_mapping)} valid countries from dict_v3 (normalized M49)")
     
     # Inspect input structure.
-    print(f"\n[DEBUG] summarize_emissions_from_detail 输入数据:")
-    print(f"  - 形状: {df.shape}")
-    print(f"  - 列名: {list(df.columns)}")
+    print(f"\n[DEBUG] summarize_emissions_from_detail input data:")
+    print(f"  - Shape: {df.shape}")
+    print(f"  - Columns: {list(df.columns)}")
     if 'year' in df.columns:
         years_in_data = sorted(df['year'].unique())
-        print(f"  - 数据中的年份: {years_in_data} (共{len(years_in_data)}个)")
-        print(f"  - 年份范围: {df['year'].min()}-{df['year'].max()}")
-    print(f"  - 总行数: {len(df)}")
-    if 'value' in df.columns:
-        print(f"  - value非零行: {(df['value'] > 0).sum()}, 总计: {df['value'].sum():.2f}")
+        print(f"  - Years in data: {years_in_data} ({len(years_in_data)} total)")
+        print(f"  - Year range: {df['year'].min()}-{df['year'].max()}")
+    print(f"  - Total rows: {len(df)}")
     if 'M49_Country_Code' in df.columns:
         m49_null_count = df['M49_Country_Code'].isna().sum()
-        print(f"  - M49_Country_Code空值: {m49_null_count}/{len(df)}")
+        print(f"  - M49_Country_Code nulls: {m49_null_count}/{len(df)}")
     if 'Item' in df.columns:
         item_null_count = df['Item'].isna().sum()
-        print(f"  - Item空值: {item_null_count}/{len(df)}")
+        print(f"  - Item nulls: {item_null_count}/{len(df)}")
     
     # 1. Ensure integer years, then filter allowed_years.
     year_cols = [col for col in df.columns if col.lower() in ['year', 'yr']]
@@ -1033,7 +976,7 @@ def summarize_emissions_from_detail(emission_detail_df: pd.DataFrame,
     # Emissions_livestock_dairy_split.csv now performs the split at source.
     # Buffalo/Camel/Sheep/Goats dairy/non-dairy emissions are already separate.
     if False and 'Item' in df.columns and 'year' in df.columns and 'Process' in df.columns and production_df is not None:
-        print(f"\n[INFO] 开始拆分历史阶段的merged livestock排放...")
+        print(f"\n[INFO] Splitting historical merged livestock emissions...")
         
         # Merged animal names in historical Items that need splitting
         # Include only individual animals defined in dict_v3: Buffalo, Camels, Goats, Sheep.
@@ -1065,9 +1008,9 @@ def summarize_emissions_from_detail(emission_detail_df: pd.DataFrame,
         non_merged_rows = df[~merged_mask]
         
         if len(merged_rows) > 0:
-            print(f"  - 发现 {len(merged_rows)} 行merged livestock数据需要拆分")
-            print(f"  - 涉及Item: {merged_rows['Item'].unique()}")
-            print(f"  - 涉及年份: {sorted(merged_rows['year'].unique())}")
+            print(f"  - Found {len(merged_rows)} merged livestock rows to split")
+            print(f"  - Involved Items: {merged_rows['Item'].unique()}")
+            print(f"  - Involved years: {sorted(merged_rows['year'].unique())}")
             
             # Get stocks from production_df.
             # production_df: M49_Country_Code, Item, Item_Emis, year, stock, ...
@@ -1143,25 +1086,25 @@ def summarize_emissions_from_detail(emission_detail_df: pd.DataFrame,
                 # Report skipped invalid Items.
                 if skipped_invalid_items:
                     unique_skipped = set(skipped_invalid_items)
-                    print(f"   跳过 {len(skipped_invalid_items)} 行不在dict_v3中的项: {unique_skipped}")
-                    print(f"     这些项不应该出现在历史数据中，建议检查数据源过滤逻辑")
+                    print(f"   Skipped {len(skipped_invalid_items)} rows for items not in dict_v3: {unique_skipped}")
+                    print(f"     These items should not appear in historical data; check source filtering")
                 
                 if split_rows:
                     split_df = pd.DataFrame(split_rows)
                     # Remove original merged Items and retain dairy/non-dairy splits only.
                     df = pd.concat([non_merged_rows, split_df], ignore_index=True)
-                    print(f"   拆分完成: {len(merged_rows) - len(skipped_invalid_items)} 行有效merged数据 ?? {len(split_df)} 行dairy/non-dairy数据")
-                    print(f"   原始merged项已删除，仅保留dairy/non-dairy拆分结果")
+                    print(f"   Split complete: {len(merged_rows) - len(skipped_invalid_items)} valid merged rows -> {len(split_df)} dairy/non-dairy rows")
+                    print(f"   Removed original merged items; keeping dairy/non-dairy split results only")
                 else:
                     # If splitting failed, remove merged Items to avoid double counting.
                     df = non_merged_rows.copy()
-                    print(f"   未能拆分（缺少stock数据），已删除原始merged项以避免重复")
+                    print(f"   Could not split (missing stock data); removed original merged items to prevent double counting")
             else:
                 # If required columns are absent, remove merged Items to avoid duplication with future dairy/non-dairy data.
                 df = non_merged_rows.copy()
-                print(f"   production_df缺少stock或Item_Emis列，已删除merged项以避免重复")
+                print(f"   production_df missing stock or Item_Emis column; removed merged items to prevent double counting")
         else:
-            print(f"  - 未发现需要拆分的merged livestock数据")
+            print(f"  - No merged livestock rows found to split")
     
     # 1.4.1 Apply strict filtering only to merged livestock Items.
     # Do not globally filter all Items against dict_v3, which would also remove commodity-level LUC details,
@@ -1188,10 +1131,10 @@ def summarize_emissions_from_detail(emission_detail_df: pd.DataFrame,
             after_filter = len(df_strict)
             df = pd.concat([df_other, df_strict], ignore_index=True)
             if before_filter > after_filter:
-                print(f"\n[INFO]  严格过滤：删除 {before_filter - after_filter} 行不在dict_v3中的livestock merged Items")
-                print(f"  LUC等非livestock commodity Item保留进入最细汇总层")
+                print(f"\n[INFO] Strict filter: removed {before_filter - after_filter} livestock merged item rows not in dict_v3")
+                print(f"  Non-livestock commodity items (e.g. LUC) retained in finest summary level")
         else:
-            print(f"\n[DEBUG] 跳过全局严格Item过滤：未检测到需要约束的livestock merged项")
+            print(f"\n[DEBUG] Skipping strict global Item filter: no livestock merged items requiring restriction")
     
     # 1.5 Normalize M49, add Region_label_new, and filter invalid countries.
     if region_mapping and 'M49_Country_Code' in df.columns:
@@ -1209,17 +1152,31 @@ def summarize_emissions_from_detail(emission_detail_df: pd.DataFrame,
         # Count unmatched countries.
         unmatched = df[df['Region_label_new'].isna()]['M49_Country_Code'].unique()
         if len(unmatched) > 0:
-            print(f"[WARNING] 未匹配的M49代码（未在dict_v3中找到）: {list(unmatched)[:10]}")
+            print(f"[WARNING] Unmatched M49 codes (not found in dict_v3): {list(unmatched)[:10]}")
         
         # Exclude Region_label_new values that are NaN or 'no'.
         rows_before = len(df)
         df = df[df['Region_label_new'].notna() & (df['Region_label_new'] != 'no')].reset_index(drop=True)
         rows_after = len(df)
         if rows_before > rows_after:
-            print(f"[INFO] 过滤掉 {rows_before - rows_after} 行无效国家数据")
+            print(f"[INFO] Filtered out {rows_before - rows_after} invalid-country rows")
         
-        print(f"[INFO] 规范化和过滤后保留 {len(df)} 行，涉及 {df['M49_Country_Code'].nunique()} 个国家")
+        print(f"[INFO] Retained {len(df)} rows across {df['M49_Country_Code'].nunique()} countries after normalization and filtering")
     
+    # Distinguish source CO2e from derived totals, and validate the selected
+    # reporting scope once before constructing any aggregation level.
+    if 'row_type' in df.columns:
+        df = df.loc[df['row_type'].ne('co2eq_summary')].copy()
+    if 'GHG' in df.columns and 'value' in df.columns:
+        df['GHG'] = df['GHG'].astype(str).str.strip().str.upper().replace(
+            {'CO2EQ': 'CO2e', 'CO2E': 'CO2e'})
+        df['value'] = pd.to_numeric(df['value'], errors='coerce')
+        invalid = ~np.isfinite(df['value']) | ~df['GHG'].isin(
+            {'CO2', 'CH4', 'N2O', 'CO2e'})
+        if invalid.any():
+            raise ValueError('Invalid emissions in selected reporting scope: '
+                             + df.loc[invalid].head(5).to_json(orient='records'))
+
     # 1.9 Remove helper columns.
     if '_is_commodity_based' in df.columns:
         df = df.drop(columns=['_is_commodity_based'])
@@ -1261,8 +1218,8 @@ def summarize_emissions_from_detail(emission_detail_df: pd.DataFrame,
         if removed_aggregate_rows > 0:
             df_agg = df_agg.loc[~aggregate_item_mask].copy()
             print(
-                f"[INFO] 汇总层排除 {removed_aggregate_rows} 行aggregate item，"
-                f"避免By_Country_Process/By_Country重复计数"
+                f"[INFO] Excluded {removed_aggregate_rows} aggregate item rows at summary level "
+                f"to avoid double counting in By_Country_Process/By_Country"
             )
     elif has_process:
         df_agg['Process'] = df_agg['Process'].astype(str)
@@ -1271,7 +1228,7 @@ def summarize_emissions_from_detail(emission_detail_df: pd.DataFrame,
     # dict_v3 already defines separate dairy/non-dairy Item_Emis entries; do not create merged ones.
     # Sheet1 directly displays dict_v3 dairy/non-dairy Items.
     # Sheet2/3 use normal groupby aggregation without special exclusions.
-    print(f"[INFO] 保留dairy/non-dairy原始分拆形式（按dict_v3定义）")
+    print(f"[INFO] Retaining original dairy/non-dairy split (as defined by dict_v3)")
     
     # 3. Country-process-commodity summary using M49_Country_Code, not Country.
     groupby_cols_cpc = []
@@ -1325,9 +1282,9 @@ def summarize_emissions_from_detail(emission_detail_df: pd.DataFrame,
             sort_cols.append('GHG')
         result_by_ctry_proc_comm = result_by_ctry_proc_comm.sort_values(by=sort_cols, ascending=True).reset_index(drop=True)
         
-        print(f"[DEBUG] by_ctry_proc_comm结果形状: {result_by_ctry_proc_comm.shape}")
+        print(f"[DEBUG] by_ctry_proc_comm shape: {result_by_ctry_proc_comm.shape}")
     else:
-        print(f"[DEBUG] 跳过by_ctry_proc_comm groupby (条件不满足: len={len(groupby_cols_cpc)}, value_exists={'value' in df_agg.columns})")
+        print(f"[DEBUG] Skipping by_ctry_proc_comm groupby (condition not met: len={len(groupby_cols_cpc)}, value_exists={'value' in df_agg.columns})")
         result_by_ctry_proc_comm = pd.DataFrame()
     
     # 4. Country-process summary using M49_Country_Code only.
@@ -1352,7 +1309,7 @@ def summarize_emissions_from_detail(emission_detail_df: pd.DataFrame,
             livestock_procs = ['Enteric fermentation', 'Manure management', 'Manure applied to soils', 'Manure left on pasture']
             for proc in livestock_procs:
                 df_2080_proc = df_agg[(df_agg['year']==2080) & (df_agg['Process']==proc)]
-                logging.info(f"  - {proc} 2080年: {len(df_2080_proc)}行, value非零={sum(df_2080_proc['value'].notna() & (df_2080_proc['value']!=0))}, 总计={df_2080_proc['value'].sum():.2f}")
+                logging.info(f"  - {proc} year 2080: {len(df_2080_proc)} rows, non-zero value={sum(df_2080_proc['value'].notna() & (df_2080_proc['value']!=0))}, total={df_2080_proc['value'].sum():.2f}")
 
         # Sheet2 groups all data directly without excluding dairy/non-dairy.
         # groupby aggregates by Process without double counting.
@@ -1368,7 +1325,7 @@ def summarize_emissions_from_detail(emission_detail_df: pd.DataFrame,
         if 'year' in result_by_ctry_proc.columns and 'Process' in result_by_ctry_proc.columns:
             for proc in livestock_procs:
                 res_2080_proc = result_by_ctry_proc[(result_by_ctry_proc['year']==2080) & (result_by_ctry_proc['Process']==proc)]
-                logging.info(f"  - {proc} 2080年: {len(res_2080_proc)}行, total非零={sum(res_2080_proc['total_emissions'].notna() & (res_2080_proc['total_emissions']!=0))}, 总计={res_2080_proc['total_emissions'].sum():.2f}")
+                logging.info(f"  - {proc} year 2080: {len(res_2080_proc)} rows, non-zero total={sum(res_2080_proc['total_emissions'].notna() & (res_2080_proc['total_emissions']!=0))}, sum={res_2080_proc['total_emissions'].sum():.2f}")
         
         # Region_label_new already exists in df.
         if 'Region_label_new' not in result_by_ctry_proc.columns and region_mapping:
@@ -1397,9 +1354,9 @@ def summarize_emissions_from_detail(emission_detail_df: pd.DataFrame,
             sort_cols.append('GHG')
         result_by_ctry_proc = result_by_ctry_proc.sort_values(by=sort_cols, ascending=True).reset_index(drop=True)
         
-        print(f"[DEBUG] by_ctry_proc结果形状: {result_by_ctry_proc.shape}")
+        print(f"[DEBUG] by_ctry_proc shape: {result_by_ctry_proc.shape}")
     else:
-        print(f"[DEBUG] 跳过by_ctry_proc groupby (条件不满足)")
+        print(f"[DEBUG] Skipping by_ctry_proc groupby (condition not met)")
         result_by_ctry_proc = pd.DataFrame()
     
     # 5. Country summary using M49_Country_Code only.
@@ -1442,15 +1399,15 @@ def summarize_emissions_from_detail(emission_detail_df: pd.DataFrame,
             sort_cols.append('GHG')
         result_by_ctry = result_by_ctry.sort_values(by=sort_cols, ascending=True).reset_index(drop=True)
         
-        print(f"[DEBUG] by_ctry结果形状: {result_by_ctry.shape}")
+        print(f"[DEBUG] by_ctry shape: {result_by_ctry.shape}")
     else:
-        print(f"[DEBUG] 跳过by_ctry groupby (条件不满足)")
+        print(f"[DEBUG] Skipping by_ctry groupby (condition not met)")
         result_by_ctry = pd.DataFrame()
     
     # Pivot years to wide format, replacing the previous format.
     # Pivot every summary level, replacing long-format results.
     import logging
-    logging.info(f"\n[DEBUG-PIVOT-LOOP] 开始pivot循环")
+    logging.info(f"\n[DEBUG-PIVOT-LOOP] Starting pivot loop")
     logging.info(f"  - result_by_ctry_proc_comm: {type(result_by_ctry_proc_comm)}, empty={result_by_ctry_proc_comm.empty if isinstance(result_by_ctry_proc_comm, pd.DataFrame) else 'N/A'}")
     logging.info(f"  - result_by_ctry_proc: {type(result_by_ctry_proc)}, empty={result_by_ctry_proc.empty if isinstance(result_by_ctry_proc, pd.DataFrame) else 'N/A'}")
     logging.info(f"  - result_by_ctry: {type(result_by_ctry)}, empty={result_by_ctry.empty if isinstance(result_by_ctry, pd.DataFrame) else 'N/A'}")
@@ -1458,18 +1415,18 @@ def summarize_emissions_from_detail(emission_detail_df: pd.DataFrame,
     for key, df_result in [('by_ctry_proc_comm', result_by_ctry_proc_comm),
                            ('by_ctry_proc', result_by_ctry_proc),
                            ('by_ctry', result_by_ctry)]:
-        logging.info(f"\n[DEBUG-PIVOT-LOOP] 检查{key}: type={type(df_result)}, empty={df_result.empty if isinstance(df_result, pd.DataFrame) else 'N/A'}, has_year={'year' in df_result.columns if isinstance(df_result, pd.DataFrame) else 'N/A'}")
+        logging.info(f"\n[DEBUG-PIVOT-LOOP] Checking {key}: type={type(df_result)}, empty={df_result.empty if isinstance(df_result, pd.DataFrame) else 'N/A'}, has_year={'year' in df_result.columns if isinstance(df_result, pd.DataFrame) else 'N/A'}")
         if isinstance(df_result, pd.DataFrame) and not df_result.empty and 'year' in df_result.columns:
             
-            print(f"[DEBUG] 透视前{key}: 行={len(df_result)}, M49值={sorted(df_result['M49_Country_Code'].unique().tolist()) if 'M49_Country_Code' in df_result.columns else 'N/A'}")
-            print(f"[DEBUG] 透视前{key}完整数据:\n{df_result[['M49_Country_Code', 'year', 'total_emissions']].head(10) if 'M49_Country_Code' in df_result.columns else 'N/A'}")
+            print(f"[DEBUG] Pre-pivot {key}: rows={len(df_result)}, M49={sorted(df_result['M49_Country_Code'].unique().tolist()) if 'M49_Country_Code' in df_result.columns else 'N/A'}")
+            print(f"[DEBUG] Pre-pivot {key} sample:\n{df_result[['M49_Country_Code', 'year', 'total_emissions']].head(10) if 'M49_Country_Code' in df_result.columns else 'N/A'}")
             
             
             # Index columns exclude year and total_emissions.
             index_cols = [col for col in df_result.columns 
                          if col not in ['year', 'total_emissions']]
             
-            print(f"[DEBUG] {key} 的index_cols: {index_cols}")
+            print(f"[DEBUG] index_cols for {key}: {index_cols}")
             
             if index_cols:
                 try:
@@ -1483,11 +1440,11 @@ def summarize_emissions_from_detail(emission_detail_df: pd.DataFrame,
                     ).reset_index()
                     
                     import logging
-                    logging.info(f"[DEBUG] 透视后{key}: 行={len(pivot_df)}, M49值={sorted(pivot_df['M49_Country_Code'].unique().tolist()) if 'M49_Country_Code' in pivot_df.columns else 'N/A'}")
+                    logging.info(f"[DEBUG] Post-pivot {key}: rows={len(pivot_df)}, M49={sorted(pivot_df['M49_Country_Code'].unique().tolist()) if 'M49_Country_Code' in pivot_df.columns else 'N/A'}")
                     
                     # Check pivoted year columns.
                     year_cols_before_rename = [col for col in pivot_df.columns if isinstance(col, (int, float)) and not pd.isna(col)]
-                    logging.info(f"[DEBUG-PIVOT] {key}透视后的年份列: {sorted(year_cols_before_rename)}")
+                    logging.info(f"[DEBUG-PIVOT] Year columns after pivot for {key}: {sorted(year_cols_before_rename)}")
                     if 2080 in year_cols_before_rename:
                         livestock_procs = ['Enteric fermentation', 'Manure management', 'Manure applied to soils', 'Manure left on pasture']
                         if key == 'by_ctry_proc' and 'Process' in pivot_df.columns:
@@ -1500,11 +1457,11 @@ def summarize_emissions_from_detail(emission_detail_df: pd.DataFrame,
                                         y2080_nonzero = (proc_rows_no_global[2080].notna() & (proc_rows_no_global[2080] != 0)).sum()
                                         y2080_sum = proc_rows_no_global[2080].sum()
                                         y2080_global = proc_rows[proc_rows['M49_Country_Code'] == "'000"][2080].sum() if "'000" in proc_rows['M49_Country_Code'].values else 0
-                                        logging.info(f"[DEBUG-PIVOT] {proc}: {len(proc_rows)}行(含Global), Y2080非零={y2080_nonzero}(不含Global), 总计={y2080_sum:.2f}(不含Global), Global={y2080_global:.2f}")
+                                        logging.info(f"[DEBUG-PIVOT] {proc}: {len(proc_rows)} rows (incl. Global), Y2080 non-zero={y2080_nonzero} (excl. Global), total={y2080_sum:.2f} (excl. Global), Global={y2080_global:.2f}")
                                     else:
                                         y2080_nonzero = (proc_rows[2080].notna() & (proc_rows[2080] != 0)).sum()
                                         y2080_sum = proc_rows[2080].sum()
-                                        logging.info(f"[DEBUG-PIVOT] {proc}: {len(proc_rows)}行, Y2080非零={y2080_nonzero}, 总计={y2080_sum:.2f}")
+                                        logging.info(f"[DEBUG-PIVOT] {proc}: {len(proc_rows)} rows, Y2080 non-zero={y2080_nonzero}, total={y2080_sum:.2f}")
                     
                     # Rename years to Y2010, Y2020, etc.
                     year_columns = {col: f'Y{col}' for col in pivot_df.columns 
@@ -1525,7 +1482,7 @@ def summarize_emissions_from_detail(emission_detail_df: pd.DataFrame,
                         result_by_ctry = pivot_df
                 except Exception as e:
                     # Skip if pivoting fails.
-                    print(f"[ERROR] {key} 透视失败: {e}")
+                    print(f"[ERROR] Failed to pivot {key}: {e}")
                     pass
     
     # Append CO2eq rows to each pivot table through GHG values.
@@ -1538,15 +1495,15 @@ def summarize_emissions_from_detail(emission_detail_df: pd.DataFrame,
             return pivot_df
         non_year_cols = [col for col in pivot_df.columns if not col.startswith('Y')]
         groupby_cols = [col for col in non_year_cols if col != 'GHG']
-        gas_rows = pivot_df[pivot_df['GHG'].isin(['CH4', 'N2O', 'CO2'])].copy()
+        gas_rows = pivot_df[pivot_df['GHG'].isin(['CH4', 'N2O', 'CO2', 'CO2e'])].copy()
         if gas_rows.empty:
             return pivot_df
 
-        gwp_map = {'CO2': 1.0, 'CH4': 27.2, 'N2O': 273.0}
+        gwp_map = {'CO2': 1.0, 'CH4': 27.2, 'N2O': 273.0, 'CO2e': 1.0}
         gas_rows['_gwp'] = gas_rows['GHG'].map(gwp_map).fillna(0.0)
         gas_rows[year_cols] = gas_rows[year_cols].mul(gas_rows['_gwp'], axis=0)
 
-        ghg_co2eq_rows = gas_rows.copy()
+        ghg_co2eq_rows = gas_rows.loc[gas_rows['GHG'].ne('CO2e')].copy()
         ghg_co2eq_rows['GHG'] = ghg_co2eq_rows['GHG'].astype(str) + '_CO2eq'
         ghg_co2eq_rows = ghg_co2eq_rows.drop(columns=['_gwp'], errors='ignore')
 
@@ -1636,7 +1593,7 @@ def summarize_saved_detail_long(detail_long_path: str,
         if not years.empty:
             inferred_years = sorted(years.astype(int).unique().tolist())
 
-    resolved_dict_v3 = dict_v3_path or str(Path(get_src_base()) / 'dict_v3.xlsx')
+    resolved_dict_v3 = dict_v3_path or get_data_path('dict_v3_path')
     return summarize_emissions_from_detail(
         detail_df,
         allowed_years=allowed_years or inferred_years,
@@ -1677,6 +1634,181 @@ def write_summary_tables_from_detail_long(detail_long_path: str,
         df.to_csv(csv_path, index=False, encoding='utf-8-sig')
         written[key] = csv_path
     return written
+
+
+def _report_zero_product_stock(production, market, feed, reference_path, reference_year):
+    """Restore zero resident stock only when the solved activity and physical conversion both identify it."""
+    candidates = feed.index[
+        (feed.index.get_level_values('year') > reference_year) & feed.background_herd.eq(False) &
+        feed.total_dm_t.eq(0.) & production.production_t.reindex(feed.index).eq(0.) &
+        market.Qs.reindex(feed.index).eq(0.)]
+    if candidates.empty:
+        return candidates
+    if not reference_path.is_file():
+        # Historical exports without this physical ledger cannot identify a resident herd size.
+        return candidates[:0]
+    reference = pd.read_csv(reference_path).rename(columns={'Item_Emis': 'commodity'})
+    reference['M49_Country_Code'] = reference.M49_Country_Code.map(_norm_m49_code)
+    physical = reference.set_index(['M49_Country_Code', 'commodity'])
+    if not physical.index.is_unique:
+        raise ValueError(f'Nonunique country and commodity in livestock stock reference: {reference_path}')
+    coefficients = physical[['yield_per_stock', 'theta_reference']]
+    identified = (physical.status.eq('reconciled_preserve_production_stock_feed') &
+                  np.isfinite(coefficients).all(axis=1) & coefficients.gt(0.).all(axis=1))
+    closed = candidates[candidates.droplevel('year').isin(physical.index[identified])]
+    if closed.empty:
+        return closed
+    # The calibrated slaughter flow is defined only for meat products with a verified carcass yield.
+    from processing_output_reference import MEAT_ACTIVITIES
+    carcass = physical.yield_per_animal_reference.reindex(closed.droplevel('year')).to_numpy()
+    slaughter = closed[closed.get_level_values('commodity').isin(MEAT_ACTIVITIES) &
+                       np.isfinite(carcass) & (carcass > 0.)]
+    for column, index in [('stock_head', closed), ('slaughter_head', slaughter)]:
+        reported = production.loc[index, column].dropna()
+        if reported.ne(0.).any():
+            raise ValueError(f"Positive or invalid {column} conflicts with zero resident product activity: "
+                             f"{reported.index[reported.ne(0.)].tolist()[:3]}")
+        production.loc[index, column] = 0.
+    return closed
+
+
+def complete_saved_reporting(output_dir: str | Path, *, reference_year: int = 2020) -> Dict[str, Any]:
+    """Complete full S4 reports from solved ledgers without changing the solution.
+
+    Commodity feed use is an end use of a market commodity. Livestock feed is
+    total dry-matter intake allocated to an animal account; the two quantities
+    must not overwrite each other. Per-head values are reporting ratios to the
+    exported stock, not new DMI assumptions. Emissions use the final FAO/LUC
+    summary in kt CO2-eq, while the solver proxy remains explicitly available.
+    """
+    import json
+
+    root = Path(output_dir)
+    keys = ['M49_Country_Code', 'year', 'commodity']
+    files = {
+        'node': 'DS/detailed_node_summary.csv',
+        'production': 'DS/production_summary.csv',
+        'market': 'DS/market_summary.csv',
+        'country': 'DS/country_year_summary.csv',
+        'emissions': 'Emis/emissions_summary_By_Country.csv',
+    }
+    frames = {name: pd.read_csv(root / path, dtype={'M49_Country_Code': str},
+                              float_precision='round_trip') for name, path in files.items()}
+    for name in ('node', 'production', 'market', 'country'):
+        frame = frames[name]
+        index_keys = keys if name != 'country' else keys[:2]
+        frame['M49_Country_Code'] = frame['M49_Country_Code'].map(_norm_m49_code)
+        frame['year'] = pd.to_numeric(frame['year'], errors='raise').astype(int)
+        if frame[index_keys].isna().any().any() or frame['M49_Country_Code'].eq('').any():
+            raise ValueError(f'{name} report has missing account keys')
+        frames[name] = frame.set_index(index_keys, verify_integrity=True)
+    node, production, market, country = (frames[name] for name in ('node', 'production', 'market', 'country'))
+    prices = market['price_global'].reindex(node.index)
+    price_mask = prices.notna()
+    missing_prices = node['price_global'].isna() & price_mask
+    node.loc[price_mask, 'price_global'] = prices.loc[price_mask]
+    node['price_global_basis'] = np.where(price_mask, 'market_producer_price', 'reference_or_not_modeled')
+    # Preserve an unavailable net-of-cost price as unavailable, not as a fake
+    # copy of the producer price when the feedback block was not simulated.
+    net_prices = market['price_net'].reindex(node.index)
+    node.loc[net_prices.notna(), 'price_net'] = net_prices.loc[net_prices.notna()]
+
+    # Retain the old all-year market summary alongside the newer solver-native
+    # diagnostic. Its implied gap is not the solver's shortage variable.
+    legacy_balance = market.groupby(level=['year', 'commodity'])[
+        ['Qs', 'Qd', 'food_t', 'feed_t', 'residual_t', 'net_import_t', 'net_export_t']
+    ].sum(min_count=1)
+    legacy_balance['global_qd_minus_qs_t'] = legacy_balance['Qd'] - legacy_balance['Qs']
+    legacy_balance['implied_shortage_t'] = legacy_balance['global_qd_minus_qs_t'].clip(lower=0.)
+    legacy_balance['implied_excess_t'] = (-legacy_balance['global_qd_minus_qs_t']).clip(lower=0.)
+    legacy_balance['net_import_minus_export_t'] = legacy_balance['net_import_t'] - legacy_balance['net_export_t']
+    legacy_balance['diagnostic_source'] = 'legacy_market_aggregation_not_solver_slack'
+    diagnostic_dir = root / 'Diagnostics'
+    diagnostic_dir.mkdir(exist_ok=True)
+    legacy_balance.reset_index().to_csv(diagnostic_dir / 'commodity_balance_legacy_summary.csv',
+                                       index=False, encoding='utf-8-sig')
+
+    feed_path = root / 'feed_dm_by_livestock_result.csv'
+    reference_path = root / 'feed_dm_reference_by_livestock.csv'
+    feed_counts: Dict[str, Any] = {'status': 'not_available'}
+    if feed_path.is_file() and reference_path.is_file():
+        reference = pd.read_csv(reference_path, float_precision='round_trip')
+        future = pd.read_csv(feed_path, float_precision='round_trip')
+        reference = reference.assign(
+            year=int(reference_year), total_dm_t=reference['simulated_feed_dm_kg'] / 1000.,
+            industrial_2020_reference_dm_t=reference['industrial_reference_dm_kg'] / 1000.)
+        feed_columns = ['country', 'year', 'livestock_commodity', 'total_dm_t',
+                        'industrial_2020_reference_dm_t', 'background_herd']
+        feed = pd.concat([reference[feed_columns], future[feed_columns]], ignore_index=True)
+        feed = feed.rename(columns={'country': 'M49_Country_Code', 'livestock_commodity': 'commodity'})
+        feed['M49_Country_Code'] = feed['M49_Country_Code'].map(_norm_m49_code)
+        feed['year'] = pd.to_numeric(feed['year'], errors='raise').astype(int)
+        feed['total_dm_t'] = pd.to_numeric(feed['total_dm_t'], errors='raise')
+        if feed[keys].isna().any().any() or not np.isfinite(feed['total_dm_t']).all() or feed['total_dm_t'].lt(0).any():
+            raise ValueError('Invalid livestock dry-matter reporting ledger')
+        feed = feed.set_index(keys, verify_integrity=True)
+        zero_stock = _report_zero_product_stock(production, market, feed, root/'livestock_stock_reference.csv', reference_year)
+        stock = pd.to_numeric(production['stock_head'], errors='raise').reindex(feed.index)
+        feed['reported_stock_head'] = stock
+        feed['allocated_dm_kg_per_reported_head_year'] = feed['total_dm_t'] * 1000. / stock.where(stock.gt(0.))
+        feed['per_head_basis'] = np.where(stock.gt(0.), 'allocated_DM_over_reported_model_stock', 'no_positive_reported_stock')
+        feed.loc[zero_stock, 'per_head_basis'] = 'not_applicable_zero_product_stock'
+        feed['production_summary_account_present'] = feed.index.isin(production.index)
+        feed['total_dm_unit'] = 't DM/year'
+        feed['industrial_scope'] = '2020_reference_only_excluded_from_total_DM'
+        quantity = feed['total_dm_t'].reindex(production.index)
+        per_head = feed['allocated_dm_kg_per_reported_head_year'].reindex(production.index)
+        mask = quantity.notna()
+        production['feed_use_as_commodity_t'] = market['feed_t'].reindex(production.index)
+        production['feed_amount_basis'] = 'legacy_report_or_commodity_feed_use'
+        production.loc[mask, 'feed_amount_t'] = quantity.loc[mask]
+        production.loc[mask, 'feed_amount_unit'] = 't DM/year'
+        production.loc[mask, 'feed_amount_basis'] = 'livestock_total_DM'
+        production.loc[mask, 'feed_requirement_kg_per_head'] = per_head.loc[mask]
+        production.loc[mask, 'feed_requirement_unit'] = 'kg DM/head/year'
+        production['feed_requirement_basis'] = 'legacy_or_not_available'
+        production.loc[mask, 'feed_requirement_basis'] = feed['per_head_basis'].reindex(production.index).loc[mask]
+        feed_counts = {
+            'status': 'completed', 'ledger_rows': len(feed),
+            'production_accounts_updated': int(mask.sum()),
+            'per_head_accounts_available': int(per_head.loc[mask].notna().sum()),
+            'verified_zero_product_stock_accounts': len(zero_stock),
+            'physical_stock_reference_available': (root/'livestock_stock_reference.csv').is_file(),
+            'positive_dm_without_positive_reported_stock': int((feed.total_dm_t.gt(0.) & ~stock.gt(0.)).sum()),
+            'ledger_accounts_outside_production_summary': int((~feed.production_summary_account_present).sum()),
+            'total_dm_t_by_year': {str(year): float(value) for year, value in feed.groupby(level='year').total_dm_t.sum().items()},
+        }
+        feed.reset_index().to_csv(root / 'DS/livestock_feed_summary.csv', index=False, encoding='utf-8-sig')
+
+    emissions = frames['emissions']
+    emissions = emissions.loc[emissions['GHG'].eq('CO2eq')].copy()
+    emissions['M49_Country_Code'] = emissions['M49_Country_Code'].map(_norm_m49_code)
+    year_columns = [c for c in emissions if c.startswith('Y') and c[1:].isdigit()]
+    totals = emissions.melt(id_vars=['M49_Country_Code'], value_vars=year_columns,
+                            var_name='year', value_name='total_emissions')
+    totals['year'] = totals['year'].str[1:].astype(int)
+    totals = totals.set_index(keys[:2], verify_integrity=True)['total_emissions'].reindex(country.index)
+    if not np.isfinite(totals).all():
+        raise ValueError('Final CO2-eq summary is incomplete for country-year reports')
+    if 'solver_emissions_proxy_ktco2eq' not in country:
+        country['solver_emissions_proxy_ktco2eq'] = country['total_emissions']
+    country['total_emissions'] = totals
+    country['total_emissions_tco2eq'] = totals * 1000.
+    country['total_emissions_unit'] = 'kt CO2-eq/year'
+    country['total_emissions_basis'] = 'final_Emis_By_Country_CO2eq'
+    node['emissions_total_basis'] = 'solver_proxy_ktCO2eq_not_full_FAO_LUC_total'
+    for name in ('node', 'production', 'country'):
+        frames[name].reset_index().to_csv(root / files[name], index=False, encoding='utf-8-sig')
+    report = {
+        'schema': 'S4_full_reporting_v1', 'market_quantities_or_solution_changed': False,
+        'node_prices_filled': int(missing_prices.sum()), 'livestock_feed': feed_counts,
+        'country_emissions_reconciled': len(country),
+        'source_of_truth': 'Unchanged market, livestock DM and final emission ledgers',
+        'note': 'Per-head DM is a reporting allocation to exported stock, not a new model input. '
+                'Unavailable stock or net price remains missing. National land stocks are not repeated on commodity rows.',
+    }
+    (root / 'Log/full_reporting_reconciliation.json').write_text(json.dumps(report, ensure_ascii=False, indent=2))
+    return report
 
 
 def summarize_emissions(fao_results: Dict[str, Any],
@@ -1795,7 +1927,7 @@ def summarize_emissions(fao_results: Dict[str, Any],
         
         import logging
         logger = logging.getLogger(__name__)
-        logger.info(f"[DEBUG-S4_1] 处理模块 {module_name}, 类型: {type(module_results)}")
+        logger.info(f"[DEBUG-S4_1] Processing module {module_name}, type: {type(module_results)}")
             
         # module_results may be a DataFrame, list, or dictionary.
         if isinstance(module_results, pd.DataFrame):
@@ -1809,15 +1941,15 @@ def summarize_emissions(fao_results: Dict[str, Any],
                 if 'module' not in df.columns:
                     df['module'] = module_name
                 all_emis_dfs.append(df)
-                print(f"  添加DataFrame: {len(df)} 行")
+                print(f"  Added DataFrame: {len(df)} rows")
         elif isinstance(module_results, list):
-            print(f"  List包含 {len(module_results)} 个元素")
+            print(f"  List contains {len(module_results)} items")
             for idx, item in enumerate(module_results):
                 if isinstance(item, pd.DataFrame) and not item.empty:
                     # Preserve process columns in list-contained DataFrames.
-                    print(f"  [List项{idx}] 原始数据 - 形状: {item.shape}, 列: {list(item.columns)}")
+                    print(f"  [List item {idx}] raw - shape: {item.shape}, cols: {list(item.columns)}")
                     if 'process' in item.columns:
-                        print(f"    process列值: {_unique_column_values(item, 'process')}")
+                        print(f"    process values: {_unique_column_values(item, 'process')}")
                     
                     df = ensure_scalar_process(item, process_value=None)
                     
@@ -1831,35 +1963,35 @@ def summarize_emissions(fao_results: Dict[str, Any],
                     }
                     df = df.rename(columns=rename_map)
                     
-                    print(f"  [List项{idx}] ensure_scalar_process后 - 形状: {df.shape}, 列: {list(df.columns)}")
+                    print(f"  [List item {idx}] after ensure_scalar_process - shape: {df.shape}, cols: {list(df.columns)}")
                     if 'Process' in df.columns:
-                        print(f"    Process列值: {_unique_column_values(df, 'Process')}")
+                        print(f"    Process values: {_unique_column_values(df, 'Process')}")
                     
                     if 'module' not in df.columns:
                         df['module'] = module_name
                     
                     # WARNING: debug: inspect emission values
-                    print(f"  [List项{idx}] 最终形状: {df.shape}")
+                    print(f"  [List item {idx}] final shape: {df.shape}")
                     for gas_col in ['ch4_kt', 'n2o_kt', 'co2_kt', 'CH4_kt', 'N2O_kt', 'CO2_kt']:
                         if gas_col in df.columns:
                             non_zero = (df[gas_col] > 0).sum()
                             total = df[gas_col].sum()
-                            print(f"    {gas_col}: {non_zero}个非零值, 总计={total:.2f}")
+                            print(f"    {gas_col}: {non_zero} non-zero, total={total:.2f}")
                     
-                    print(f"  [List项{idx}] 添加到all_emis_dfs前 - 行数: {len(df)}")
+                    print(f"  [List item {idx}] before appending to all_emis_dfs - rows: {len(df)}")
                     # Check year distribution.
                     if 'year' in df.columns:
                         years_in_df = sorted(df['year'].unique())
-                        print(f"    年份: {years_in_df}")
-                        print(f"    包含2080: {2080 in years_in_df}")
+                        print(f"    Years: {years_in_df}")
+                        print(f"    Includes 2080: {2080 in years_in_df}")
                     all_emis_dfs.append(df)
-                    print(f"  [List项{idx}] 已添加到all_emis_dfs (总计现在有{len(all_emis_dfs)}个DataFrame)")
+                    print(f"  [List item {idx}] appended to all_emis_dfs (total now {len(all_emis_dfs)} DataFrames)")
         elif isinstance(module_results, dict):
-            print(f"  Dict包含 {len(module_results)} 个process")
+            print(f"  Dict contains {len(module_results)} processes")
             # FAO format: {'GCE': {'Residues': df, 'Burning': df, ...}}.
             for process_name, process_df in module_results.items():
                 if isinstance(process_df, pd.DataFrame) and not process_df.empty:
-                    print(f"  [Dict项 {process_name}] 原始数据 - 形状: {process_df.shape}, 列: {list(process_df.columns)}")
+                    print(f"  [Dict item {process_name}] raw - shape: {process_df.shape}, cols: {list(process_df.columns)}")
                     
                     # Preserve Process in dictionary-contained DataFrames; do not overwrite with dictionary keys.
                     df = ensure_scalar_process(process_df, process_value=None)
@@ -1876,20 +2008,20 @@ def summarize_emissions(fao_results: Dict[str, Any],
                     if 'module' not in df.columns:
                         df['module'] = module_name
                     
-                    print(f"  [Dict项 {process_name}] 标准化后 - 形状: {df.shape}, 列: {list(df.columns)}")
+                    print(f"  [Dict item {process_name}] standardized - shape: {df.shape}, cols: {list(df.columns)}")
                     all_emis_dfs.append(df)
-                    print(f"  [Dict项 {process_name}] 已添加到all_emis_dfs (总计现在有{len(all_emis_dfs)}个DataFrame)")
+                    print(f"  [Dict item {process_name}] appended to all_emis_dfs (total now {len(all_emis_dfs)} DataFrames)")
 
     # Add extra emissions data (DataFrame, list, or dict).
     extra_frames = collect_extra_frames(extra_emis)
     if extra_frames:
-        print(f"[DEBUG] 额外排放输入共 {len(extra_frames)} 个DataFrame")
+        print(f"[DEBUG] Extra emission inputs: {len(extra_frames)} DataFrames")
     for idx, extra_df in enumerate(extra_frames):
         df = ensure_scalar_process(extra_df, process_value=None)
         if 'module' not in df.columns:
             df['module'] = 'extra_emis'
         all_emis_dfs.append(df)
-        print(f"  [EXTRA {idx}] 行数: {len(df)}, 列: {list(df.columns)}")
+        print(f"  [EXTRA {idx}] rows: {len(df)}, cols: {list(df.columns)}")
     
     if not all_emis_dfs:
         return {
@@ -1919,8 +2051,8 @@ def summarize_emissions(fao_results: Dict[str, Any],
     after_exact_dedup = len(combined_df)
     if before_exact_dedup > after_exact_dedup:
         print(
-            f" [WARN] 发现并移除 {before_exact_dedup - after_exact_dedup} 行完全重复排放记录 "
-            f"({before_exact_dedup} ?? {after_exact_dedup})"
+            f" [WARN] Detected and removed {before_exact_dedup - after_exact_dedup} exact duplicate emission rows "
+            f"({before_exact_dedup} -> {after_exact_dedup})"
         )
     if len(existing_key_cols) >= 4:
         same_key_rows = int(combined_df.duplicated(subset=existing_key_cols, keep=False).sum())
@@ -1932,26 +2064,26 @@ def summarize_emissions(fao_results: Dict[str, Any],
                 ].drop_duplicates().shape[0]
             )
             print(
-                f"[INFO] 发现 {same_key_rows} 行共享排放键、覆盖 {same_key_groups} 个键；"
-                "这些行将保留并在后续汇总中求和。"
+                f"[INFO] Found {same_key_rows} rows sharing emission keys across {same_key_groups} groups; "
+                "these rows are preserved and summed in downstream aggregation."
             )
     
     
     import logging
-    logging.info(f"\n[DEBUG] Combined后的DataFrame:")
-    logging.info(f"  - 总行数: {len(combined_df)}")
-    logging.info(f"  - 列: {list(combined_df.columns)}")
+    logging.info(f"\n[DEBUG] Combined DataFrame:")
+    logging.info(f"  - Total rows: {len(combined_df)}")
+    logging.info(f"  - Columns: {list(combined_df.columns)}")
     if 'year' in combined_df.columns:
         years_in_combined = sorted(combined_df['year'].unique())
-        logging.info(f"  - 年份范围: {years_in_combined}")
-        logging.info(f"  - 2080是否在combined_df: {2080 in years_in_combined}")
+        logging.info(f"  - Years: {years_in_combined}")
+        logging.info(f"  - 2080 in combined_df: {2080 in years_in_combined}")
         if 2080 in years_in_combined:
             livestock_2080 = combined_df[(combined_df['year'] == 2080) & (combined_df['module'] == 'GLE')]
-            logging.info(f"  - GLE模块2080年数据: {len(livestock_2080)} 行")
+            logging.info(f"  - GLE module year 2080 rows: {len(livestock_2080)}")
     if 'module' in combined_df.columns:
-        logging.info(f"  - module分布: {combined_df['module'].value_counts().to_dict()}")
+        logging.info(f"  - module distribution: {combined_df['module'].value_counts().to_dict()}")
     if 'Process' in combined_df.columns:
-        logging.info(f"  - Process分布: {combined_df['Process'].value_counts().to_dict()}")
+        logging.info(f"  - Process distribution: {combined_df['Process'].value_counts().to_dict()}")
     
     # WARNING: filter allowed years to prevent stray years
     import logging
@@ -1979,16 +2111,16 @@ def summarize_emissions(fao_results: Dict[str, Any],
     if 'commodity' in combined_df.columns:
         combined_df['_is_commodity_based'] = True
         n_marked = len(combined_df)
-        print(f"[DEBUG] 标记了 {n_marked} 行为commodity-based（FAO商品数据）")
+        print(f"[DEBUG] Marked {n_marked} rows as commodity-based (FAO commodity data)")
     elif 'process' in combined_df.columns or 'Process' in combined_df.columns:
         # Emissions modules such as GLE/GCE/GOS have a process column and emissions Items (e.g., 'Cattle, dairy').
         # Retain these rows by marking them True to bypass dict_v3 Item_Emis filtering.
         combined_df['_is_commodity_based'] = True
         n_marked = len(combined_df)
-        print(f"[DEBUG] 标记了 {n_marked} 行为commodity-based（排放模块数据，包含Process列）")
+        print(f"[DEBUG] Marked {n_marked} rows as commodity-based (emission module data with Process column)")
     else:
         combined_df['_is_commodity_based'] = False
-        print(f"[DEBUG] 标记了 {len(combined_df)} 行为emission-based（需要dict_v3 Item_Emis过滤）")
+        print(f"[DEBUG] Marked {len(combined_df)} rows as emission-based (requires dict_v3 Item_Emis filter)")
     
     # Standardize column names.
     column_mapping = {
@@ -2056,26 +2188,26 @@ def summarize_emissions(fao_results: Dict[str, Any],
                     pass
     
     # Diagnostic: inspect the combined_df structure.
-    print(f"\n[DEBUG] Combined DataFrame 结构:")
-    print(f"  - 形状: {combined_df.shape}")
-    print(f"  - 列名: {list(combined_df.columns)}")
+    print(f"\n[DEBUG] Combined DataFrame structure:")
+    print(f"  - Shape: {combined_df.shape}")
+    print(f"  - Columns: {list(combined_df.columns)}")
     process_values = _unique_column_values(combined_df, 'Process')
     if not combined_df.empty:
-        print(f"  - Process唯一值: {process_values[:10] if process_values.size else '无Process列'}")
-        print(f"  - 年份范围: {combined_df['year'].min()}-{combined_df['year'].max() if 'year' in combined_df.columns else '无year列'}")
+        print(f"  - Unique Processes: {process_values[:10] if process_values.size else 'no Process column'}")
+        print(f"  - Year range: {combined_df['year'].min()}-{combined_df['year'].max() if 'year' in combined_df.columns else 'no year column'}")
         # Inspect gas-column values.
         for gas_col in ['CH4_kt', 'N2O_kt', 'CO2_kt', 'ch4_kt', 'n2o_kt', 'co2_kt']:
             if gas_col in combined_df.columns:
                 non_zero = int((combined_df[gas_col] > 0).sum())
                 total_val = float(combined_df[gas_col].sum())
-                print(f"  - {gas_col}: {non_zero}个非零值, 总计={total_val:.2f}")
+                print(f"  - {gas_col}: {non_zero} non-zero, total={total_val:.2f}")
         # Inspect null values in Country and Item.
         if 'Country' in combined_df.columns:
             country_null_count = combined_df['Country'].isna().sum()
-            print(f"  - Country空值: {country_null_count}/{len(combined_df)}")
+            print(f"  - Country nulls: {country_null_count}/{len(combined_df)}")
         if 'Item' in combined_df.columns:
             item_null_count = combined_df['Item'].isna().sum()
-            print(f"  - Item空值: {item_null_count}/{len(combined_df)}")
+            print(f"  - Item nulls: {item_null_count}/{len(combined_df)}")
     
     # Standardize column names: rename lowercase gas columns to uppercase format, avoiding duplicates.
     col_rename_map = {
@@ -2095,7 +2227,7 @@ def summarize_emissions(fao_results: Dict[str, Any],
     if has_gas_cols and has_ghg_value:
         # Mixed formats: handle wide-format GLE/GCE and long-format LUC data separately.
         import logging
-        logging.info(f"[INFO] 检测到混合格式数据（wide+long），分别处理...")
+        logging.info(f"[INFO] Detected mixed format data (wide+long); processing separately...")
         
         # 1. Identify rows already in long format.
         # Use module to help identify long-format rows so future LUC rows with value=NaN are not classified as wide format.
@@ -2105,23 +2237,23 @@ def summarize_emissions(fao_results: Dict[str, Any],
             # Treat other modules as long format when both GHG and value are populated.
             is_other_long = combined_df['GHG'].notna() & combined_df['value'].notna()
             is_long = is_luc | is_other_long
-            logging.info(f"  - 使用module列识别Long格式: LUC={is_luc.sum()}, Other_Long={is_other_long.sum()}, Total_Long={is_long.sum()}")
+            logging.info(f"  - Identified Long format via module col: LUC={is_luc.sum()}, Other_Long={is_other_long.sum()}, Total_Long={is_long.sum()}")
         else:
             is_long = combined_df['GHG'].notna() & combined_df['value'].notna()
-            logging.info(f"  - 使用GHG/value列识别Long格式: Total_Long={is_long.sum()}")
+            logging.info(f"  - Identified Long format via GHG/value cols: Total_Long={is_long.sum()}")
             
         long_data = combined_df[is_long].copy()
         wide_data = combined_df[~is_long].copy()
-        logging.info(f"  - Long格式（LUC等）: {len(long_data)} 行")
-        logging.info(f"  - Wide格式（GLE/GCE等）: {len(wide_data)} 行")
+        logging.info(f"  - Long format (LUC, etc.): {len(long_data)} rows")
+        logging.info(f"  - Wide format (GLE/GCE, etc.): {len(wide_data)} rows")
         # Inspect the year distribution in long_data.
         if 'year' in long_data.columns and not long_data.empty:
             long_years = sorted(long_data['year'].unique())
-            logging.info(f"  - Long格式年份: {long_years}")
-            logging.info(f"  - Long格式包含2080: {2080 in long_years}")
+            logging.info(f"  - Long format years: {long_years}")
+            logging.info(f"  - Long format includes 2080: {2080 in long_years}")
             if 'Process' in long_data.columns:
                 long_processes = long_data['Process'].value_counts().to_dict()
-                logging.info(f"  - Long格式Process分布: {long_processes}")
+                logging.info(f"  - Long format Process distribution: {long_processes}")
         # 2. Convert wide format to long format.
         # Retain the original units (kt); do not convert to CO2eq here.
         # Apply GWP conversion centrally in generate_detailed_summary to avoid double conversion.
@@ -2149,9 +2281,9 @@ def summarize_emissions(fao_results: Dict[str, Any],
         # 3. Combine existing long-format data with converted wide-format data.
         all_dfs = [long_data] + gas_dfs
         combined_df = pd.concat(all_dfs, ignore_index=True)
-        logging.info(f"  - 合并后总行数: {len(combined_df)}")
+        logging.info(f"  - Total merged rows: {len(combined_df)}")
         if 'Process' in combined_df.columns:
-            logging.info(f"  - 合并后Process分布: {combined_df['Process'].value_counts().to_dict()}")
+            logging.info(f"  - Merged Process distribution: {combined_df['Process'].value_counts().to_dict()}")
     elif has_gas_cols:
         # For wide-format data only, follow the original logic.
         # Retain the original units (kt); do not convert to CO2eq here.
@@ -2177,14 +2309,14 @@ def summarize_emissions(fao_results: Dict[str, Any],
             gas_dfs.append(co2_df)
         if gas_dfs:
             combined_df = pd.concat(gas_dfs, ignore_index=True)
-            print(f"\n[DEBUG] 气体拆分后:")
-            print(f"  - 形状: {combined_df.shape}")
+            print(f"\n[DEBUG] After gas split:")
+            print(f"  - Shape: {combined_df.shape}")
             if 'value' in combined_df.columns:
                 non_zero = (combined_df['value'] > 0).sum()
                 total_val = combined_df['value'].sum()
-                print(f"  - value: {non_zero}个非零值, 总计={total_val:.2f}")
+                print(f"  - value: {non_zero} non-zero, total={total_val:.2f}")
             if 'GHG' in combined_df.columns:
-                print(f"  - GHG分布: {combined_df['GHG'].value_counts().to_dict()}")
+                print(f"  - GHG distribution: {combined_df['GHG'].value_counts().to_dict()}")
         else:
             if 'GHG' not in combined_df.columns:
                 combined_df['GHG'] = 'Mixed'
@@ -2245,7 +2377,7 @@ def summarize_market(model,
 
     # Build the M49 -> Region_label_new mapping.
     region_mapping: Dict[str, str] = {}
-    dict_v3_path = os.path.join(get_src_base(), 'dict_v3.xlsx')
+    dict_v3_path = get_data_path('dict_v3_path')
     if os.path.exists(dict_v3_path):
         try:
             region_df = read_excel_cached(dict_v3_path, sheet_name='region',
@@ -2269,7 +2401,7 @@ def summarize_market(model,
 
     def _get_x(v):
         try:
-            return float(v.X)
+            return float(getattr(v, 'X', v))
         except Exception:
             return np.nan
 
@@ -2311,8 +2443,11 @@ def summarize_market(model,
         # Historical Qd is observed domestic supply and already contains
         # bioenergy. Future Qd excludes explicit crop-bioenergy demand.
         q_total_use = q_demand if int(t) <= hist_end_year else q_demand + q_bioenergy
-        imp = max(q_total_use - q_supply, 0.0) if np.isfinite(q_supply) and np.isfinite(q_total_use) else np.nan
-        exp = max(q_supply - q_total_use, 0.0) if np.isfinite(q_supply) and np.isfinite(q_total_use) else np.nan
+        surplus_var = var.get('primary_product_surplus', {}).get((i,j,t))
+        q_surplus = _get_x(surplus_var) if surplus_var is not None else 0.
+        q_accounted_use = q_total_use + q_surplus
+        imp = max(q_accounted_use - q_supply, 0.0) if np.isfinite(q_supply) and np.isfinite(q_total_use) else np.nan
+        exp = max(q_supply - q_accounted_use, 0.0) if np.isfinite(q_supply) and np.isfinite(q_total_use) else np.nan
         price = Pc.get((i, j, t))
         if price is None:
             price = Pc.get((j, t))
@@ -2323,7 +2458,7 @@ def summarize_market(model,
         m49 = country_to_m49.get(i, '')
         key = (i, t, j)  # Used for deduplication.
         if key not in seen:
-            rows.append((m49, i, t, j, q_supply, q_demand, q_bioenergy, q_total_use, imp, exp, price_val, price_net_val))
+            rows.append((m49, i, t, j, q_supply, q_demand, q_bioenergy, q_total_use, imp, exp, price_val, price_net_val, q_surplus, q_accounted_use, q_supply-q_surplus))
             seen.add(key)
 
     import_slack = var.get('Import') or {}
@@ -2346,13 +2481,13 @@ def summarize_market(model,
             rows.append(('', 'ROW', t, j, np.nan, np.nan, np.nan, np.nan,
                          imp_val if np.isfinite(imp_val) else np.nan,
                          exp_val if np.isfinite(exp_val) else np.nan,
-                         np.nan, np.nan))
+                         np.nan, np.nan, 0., np.nan, np.nan))
             seen.add(slack_key)
 
     # Do not append Q0/D0 data from nodes: the model has already been solved.
 
     out = pd.DataFrame(rows, columns=['M49_Country_Code','country','year','commodity','Qs','Qd','bioenergy_demand_t','market_total_use_t','net_import_t','net_export_t',
-                                      'price_global','price_net'])
+                                      'price_global','price_net','primary_product_surplus_t','total_accounted_use_t','marketed_production_t'])
     out['food_t'] = np.nan
     out['feed_t'] = np.nan
     out['residual_t'] = np.nan
@@ -2414,11 +2549,21 @@ def summarize_market(model,
     if future_mask.any():
         out.loc[future_mask, 'feed_t'] = out.loc[future_mask, 'feed_t'].fillna(0.0)
         out.loc[future_mask, 'residual_t'] = out.loc[future_mask, 'residual_t'].fillna(0.0)
-        out.loc[future_mask, 'food_t'] = np.where(
-            np.isfinite(out.loc[future_mask, 'Qd']),
-            out.loc[future_mask, 'Qd'] - out.loc[future_mask, 'feed_t'] - out.loc[future_mask, 'residual_t'],
-            np.nan
-        )
+        # Qd contains net purchased feed. feed_t is the gross ration, including
+        # biofuel coproducts that replace purchases of this commodity.
+        future = out.loc[future_mask & out.Qd.notna()]
+        keys = list(future[['country', 'commodity', 'year']].itertuples(index=False, name=None))
+        credits = var.get('feed_credit', {})
+        credit = pd.Series([_get_x(credits[k]) if k in credits else 0. for k in keys], index=future.index)
+        net_feed = future.feed_t - credit
+        out.loc[future.index, 'feed_credit_t'] = credit
+        out.loc[future.index, 'net_market_feed_t'] = net_feed
+        food = future.Qd - net_feed - future.residual_t
+        solved_food = var.get('human_food_demand', {})
+        for idx, key in zip(future.index, keys):
+            if key in solved_food:
+                food.at[idx] = _get_x(solved_food[key])
+        out.loc[future.index, 'food_t'] = food
     if price_df is not None and len(price_df):
         out = out.merge(price_df[['country','year','commodity','price']],
                         on=['country','year','commodity'], how='left')
@@ -2537,7 +2682,7 @@ def _cost_summary_region_to_m49(raw: Any) -> str:
 
 
 def _load_cost_country_metadata(dict_v3_path: Optional[str]) -> pd.DataFrame:
-    path = Path(dict_v3_path) if dict_v3_path else Path(get_src_base()) / 'dict_v3.xlsx'
+    path = Path(dict_v3_path) if dict_v3_path else Path(get_data_path('dict_v3_path'))
     columns = ['M49_Country_Code', 'ISO3', 'Country', 'Region_label_new']
     if not path.exists():
         return pd.DataFrame(columns=columns)
@@ -2883,7 +3028,7 @@ def generate_cost_summary(var: Dict, unit_cost_data: Dict, baseline_scenario_res
     import pandas as pd
     
     print("\n" + "=" * 80)
-    print("生成减排成本汇总表")
+    print("Generating abatement cost summary table")
     print("=" * 80)
     
     # Extract variables. strategy_abatement_blocks uses three-part keys
@@ -2940,7 +3085,7 @@ def generate_cost_summary(var: Dict, unit_cost_data: Dict, baseline_scenario_res
     )
     
     if not abatement_vars and not abatement_cost_vars and not strategy_abatement_blocks:
-        print("[WARN] 未找到减排量变量，导出空成本汇总文件")
+        print("[WARN] No abatement variables found; exporting empty cost summary file")
         empty_df = pd.DataFrame(columns=_COST_SUMMARY_COLUMNS)
         empty_df.to_csv(output_path, index=False)
         write_measure_cost_summaries(
@@ -2949,13 +3094,13 @@ def generate_cost_summary(var: Dict, unit_cost_data: Dict, baseline_scenario_res
             scenario_id=str(scenario_id or ''),
             dict_v3_path=dict_v3_path,
         )
-        print(f"  [OK] 空成本汇总已导出: {output_path}")
+        print(f"  [OK] Empty cost summary exported: {output_path}")
         return
     
-    print(f"  - 减排量变量数: {len(abatement_vars)}")
-    print(f"  - MACC计价减排变量数: {len(abatement_cost_vars)}")
-    print(f"  - 单位成本记录数: {len(abatement_costs_map)}")
-    print(f"  - 策略减排块数: {len(strategy_abatement_blocks)}")
+    print(f"  - Abatement variables: {len(abatement_vars)}")
+    print(f"  - MACC-priced abatement variables: {len(abatement_cost_vars)}")
+    print(f"  - Unit cost records: {len(abatement_costs_map)}")
+    print(f"  - Strategy abatement blocks: {len(strategy_abatement_blocks)}")
     
     # Build result records.
     records = []
@@ -3089,7 +3234,7 @@ def generate_cost_summary(var: Dict, unit_cost_data: Dict, baseline_scenario_res
                     'total_cost_usd': total_cost
                 })
         except Exception as e:
-            print(f"    [WARN] 提取过程减排数据失败: {key}: {e}")
+            print(f"    [WARN] Failed to extract process abatement data: {key}: {e}")
             continue
 
 
@@ -3252,11 +3397,11 @@ def generate_cost_summary(var: Dict, unit_cost_data: Dict, baseline_scenario_res
                     'total_cost_usd': priced_reduction * unit_cost if is_priced else 0.0,
                 })
             except Exception as e:
-                print(f"    [WARN] 提取策略减排数据失败: {key}: {e}")
+                print(f"    [WARN] Failed to extract strategy abatement data: {key}: {e}")
                 continue
     
     if not records:
-        print("[WARN] 未找到有效的减排记录，生成空文件")
+        print("[WARN] No valid abatement records found; generating empty file")
         df = pd.DataFrame(columns=_COST_SUMMARY_COLUMNS)
     else:
         df = pd.DataFrame(records, columns=_COST_SUMMARY_COLUMNS)
@@ -3272,17 +3417,17 @@ def generate_cost_summary(var: Dict, unit_cost_data: Dict, baseline_scenario_res
         total_priced_reduction = df.loc[priced_mask, 'priced_reduction_tco2eq'].sum()
         total_cost = df.loc[priced_mask, 'total_cost_usd'].sum()
         
-        print(f"\n  [OK] 成本汇总统计:")
-        print(f"    - 记录数: {len(df):,}")
-        print(f"    - 区域数: {df['region'].nunique()}")
-        print(f"    - 商品数: {df['commodity'].nunique()}")
-        print(f"    - 过程数: {df['process'].nunique()}")
-        print(f"    - 年份范围: {df['year'].min()}-{df['year'].max()}")
-        print(f"    - 总物理减排量: {total_abatement:,.2f} tCO2eq")
-        print(f"    - 总计价减排量: {total_priced_reduction:,.2f} tCO2eq")
-        print(f"    - 总成本: ${total_cost:,.2f} USD")
+        print(f"\n  [OK] Cost summary statistics:")
+        print(f"    - Records: {len(df):,}")
+        print(f"    - Regions: {df['region'].nunique()}")
+        print(f"    - Commodities: {df['commodity'].nunique()}")
+        print(f"    - Processes: {df['process'].nunique()}")
+        print(f"    - Year range: {df['year'].min()}-{df['year'].max()}")
+        print(f"    - Total physical abatement: {total_abatement:,.2f} tCO2eq")
+        print(f"    - Total priced abatement: {total_priced_reduction:,.2f} tCO2eq")
+        print(f"    - Total cost: ${total_cost:,.2f} USD")
         print(
-            f"    - 平均单位成本: "
+            f"    - Average unit cost: "
             f"${total_cost/total_priced_reduction:.2f} USD/tCO2eq"
             if total_priced_reduction > 0 else ""
         )
@@ -3295,7 +3440,7 @@ def generate_cost_summary(var: Dict, unit_cost_data: Dict, baseline_scenario_res
         scenario_id=str(scenario_id or ''),
         dict_v3_path=dict_v3_path,
     )
-    print(f"\n  [OK] 成本汇总已导出: {output_path}")
-    print(f"  [OK] 国家-措施成本汇总已导出: {measure_paths['country_measure']}")
-    print(f"  [OK] 全球-措施成本汇总已导出: {measure_paths['global_measure']}")
+    print(f"\n  [OK] Cost summary exported: {output_path}")
+    print(f"  [OK] Country-measure cost summary exported: {measure_paths['country_measure']}")
+    print(f"  [OK] Global-measure cost summary exported: {measure_paths['global_measure']}")
     print("=" * 80 + "\n")

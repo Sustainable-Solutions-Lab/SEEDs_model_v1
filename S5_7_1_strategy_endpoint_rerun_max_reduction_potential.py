@@ -51,6 +51,8 @@ Outputs:
 - <results>/Strategy_Endpoint_Max_Reduction_Potential/macc_strategy_curve_sp_m3a.xlsx
 """
 from __future__ import annotations
+from config_paths import get_data_path, workflow_output
+from response_identity import model_response_identity
 
 import argparse
 import copy
@@ -64,7 +66,8 @@ from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 import numpy as np
 import pandas as pd
 
-from config_paths import get_results_base
+from config_paths import get_results_base, get_src_base
+from luc_response_identity import build_luc_response_identity
 import S5_4_1_monte_carlo_full_variables as fullmc
 import S5_6_1_max_emission_reduction_potential as s56
 
@@ -121,138 +124,17 @@ STRATEGY_DISPLAY_NAMES = {
 }
 
 DEFAULT_STRATEGY_PROCESS_CONFIG = (
-    Path(__file__).resolve().parents[2] / "src" / "S5_7_strategy_process_config.json"
+    Path(get_data_path('strategy_process'))
 )
 
 
-CONFIG = {
-    **copy.deepcopy(s56.CONFIG),
-    "output_dir": "",  # empty -> <NZF_OUTPUT_DIR>/Strategy_Endpoint_Max_Reduction_Potential
-    "runs_subdir": "runs",
-    "scenario_prefix": "S5_7",
-    "baseline_scenario_id": "S5_7_BASE",
-    "global_all_scenario_id": "S5_7_GLOBAL_ALL_ENDPOINT_MAX_REDUCTION",
-    "nutrition_profile_sheet": "low_land_new",
-    "mc_sheet_prefer": "MC_effect_low_land_new",
-    "run_baseline": True,
-    "run_global_all_levers": True,
-    "run_global_individual_levers": True,
-    # S5.7 is Strategy-type potential by default. Country runs can be enabled
-    # in CONFIG or with --country-runs.
-    "run_country_one_at_a_time": False,
-    "run_country_individual_levers": False,
-    "detailed_country_accounting": False,
-    "fast_emis_only": True,
-    "resume": False,
-    "clear_existing_run_dirs_when_no_resume": False,
-    "eligible_kinds": list(STRATEGY_KIND_ORDER),
-    # The process mapping table is the primary source for S5.7 strategy
-    # membership, row-specific endpoints, and neutral values. It keeps the
-    # source model kind as emission_factor while assigning each EF row to an
-    # SP_M3a-compatible strategy category.
-    "strategy_process_config_path": str(DEFAULT_STRATEGY_PROCESS_CONFIG),
-    "strategy_process_config_strict": True,
-    # Fallback values are used only if a mapping row omits endpoint_value.
-    "endpoint_value_by_kind": {
-        "yield_rate": 1.0,
-        "feed_intensity": -0.75,
-        "losses_ratio": -0.75,
-        "ruminant_reduction": 0.0,
-        "enteric_fermentation_management": -0.95,
-        "rice_cultivation": -0.95,
-        "land_carbon_price": 2000.0,
-    },
-    # Fallback only for kinds missing from endpoint_value_by_kind.
-    "endpoint_u_by_kind": {
-        "yield_rate": 1.0,
-        "feed_intensity": 0.0,
-        "losses_ratio": 0.0,
-        "ruminant_reduction": 0.0,
-        "enteric_fermentation_management": 0.0,
-        "manure_management": 0.0,
-        "crop_residue_soil_management": 0.0,
-        "rice_cultivation": 0.0,
-        "fertilizer_efficiency": 0.0,
-        "land_carbon_price": 1.0,
-        "land_co2_price": 1.0,
-    },
-    "decomposition": {
-        # "single" keeps the baseline, package, and singleton workflow.
-        # "shapley" runs every non-empty coalition of eligible strategies.
-        "method": "shapley",
-        "run_shapley": True,
-        "keep_standard_global_scenarios": False,
-        "max_strategies": 12,
-    },
-    "batch": {
-        "enabled": False,
-        "batch_index": 1,
-        "total_batches": 1,
-        "assignment": "round_robin",  # round_robin | contiguous
-    },
-    "cost_curve": {
-        "enabled": True,
-        "year": 2080,
-        "cost_levels_usd_per_tco2eq": [0, 10, 20, 30, 40, 50, 100, 200, 300, 500, 700, 900, 1000],
-        "detailed_singleton_runs": True,
-        "detailed_full_package_run": False,
-        "minimum_positive_abatement_tco2eq": 1e-6,
-        "bioenergy_case": "configured_case",
-        "write_excel": True,
-        "excel_filename": "macc_strategy_curve_sp_m3a.xlsx",
-    },
-    "cdr_price": {
-        "kind": CDR_PRICE_KIND,
-        "target_emissions_gt": 0.0,
-        "land_price_grid_usd_per_tco2eq": [
-            0,
-            10,
-            20,
-            30,
-            40,
-            50,
-            75,
-            100,
-            150,
-            200,
-            300,
-            500,
-            750,
-            1000,
-            1500,
-            2000,
-            3000,
-            5000,
-        ],
-        "partial_baseline_value_by_kind": {
-            "yield_rate": 0.0,
-            "feed_intensity": 0.0,
-            "losses_ratio": 0.0,
-            "ruminant_reduction": "max_bound",
-            "enteric_fermentation_management": 0.0,
-            "manure_management": 0.0,
-            "crop_residue_soil_management": 0.0,
-            "rice_cultivation": 0.0,
-            "fertilizer_efficiency": 0.0,
-        },
-    },
-    "override_cfg": {
-        **copy.deepcopy(s56.CONFIG.get("override_cfg", {}) or {}),
-        "nutrition_profile_sheet": "low_land_new",
-        "cost_calculation_method": "unit_cost",
-        "debug_level": 0,
-        "batch_mode": False,
-        "linear_enable_infeasible_iis": False,
-        "linear_enable_violation_iis": False,
-        "linear_enable_output_diagnostics": False,
-        "linear_enable_verbose_logging": False,
-    },
-    "write_summary_outputs": True,
-}
+from run_settings import code_root, workflow_config
+
+CONFIG = workflow_config("S5_7_1_strategy_endpoint_rerun_max_reduction_potential")
 
 
 def _default_output_dir() -> Path:
-    return Path(get_results_base()) / "Strategy_Endpoint_Max_Reduction_Potential"
+    return workflow_output('s57')
 
 
 def _output_dir(cfg: Mapping[str, object]) -> Path:
@@ -358,7 +240,10 @@ def _cost_resume_fingerprint(
     design_signature: str = "",
 ) -> str:
     payload = {
+        "model_response_identity": model_response_identity(fullmc.CFG),
         "active_strategy_cost_keys": list(active_keys),
+        # main() applies runner overrides to fullmc.CFG before plan/resume checks.
+        "luc_accounting_identity": build_luc_response_identity(fullmc.CFG),
         "strategy_cost_regions": list(strategy_cost_regions or ()),
         "cost_database_version": str(identity.get("cost_database_version", "") or ""),
         "cost_database_sha256": str(identity.get("cost_database_sha256", "") or ""),
@@ -385,6 +270,7 @@ def _cost_design_signature(
         for row in param_rows
     )
     payload = {
+        "model_response_identity": model_response_identity(fullmc.CFG),
         "scenario_id": str(plan.scenario_id),
         "scope": str(plan.scope),
         "strategy_name": str(plan.strategy_name),
@@ -510,7 +396,7 @@ def _strategy_process_config_path(cfg: Mapping[str, object]) -> Path:
     raw = str(cfg.get("strategy_process_config_path", "") or "").strip()
     path = Path(raw) if raw else DEFAULT_STRATEGY_PROCESS_CONFIG
     if not path.is_absolute():
-        path = Path(__file__).resolve().parents[2] / path
+        path = code_root() / path
     return path.resolve()
 
 

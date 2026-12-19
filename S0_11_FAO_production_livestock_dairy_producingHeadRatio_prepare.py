@@ -15,6 +15,7 @@ Key fixes:
   - Before computing Production ratio, fill pivot tables with 0 to avoid NaN propagation.
   - pivot(values=year_cols) yields hierarchical (year,item); swaplevel ?? (item,year).
 """
+from config_paths import get_data_path
 
 import pandas as pd
 import numpy as np
@@ -22,12 +23,13 @@ import re
 import logging
 from pathlib import Path
 from typing import List, Dict, Tuple, Set
+from config_paths import get_src_base
 
 # Configuration
-IN_PATH      = Path("../../input/Production_Trade/retired-unused-raw/Production_Crops_Livestock_E_All_Data_NOFLAG_2.csv")
-OUT_PATH     = Path("../../input/Production_Trade/Production_Crops_Livestock_E_All_Data_NOFLAG.csv")
-DICT_V3_PATH = Path("../../src/dict_v3.xlsx")
-LOG_PATH     = Path("../../input/Production_Trade/retired-unused-raw") / f"{Path(__file__).stem}.log"
+IN_PATH      = Path("input/Production_Trade/retired-unused-raw/Production_Crops_Livestock_E_All_Data_NOFLAG_2.csv")
+OUT_PATH     = Path("input/Production_Trade/Production_Crops_Livestock_E_All_Data_NOFLAG.csv")
+DICT_V3_PATH = Path(get_data_path('dict_v3_path'))
+LOG_PATH     = Path("input/Production_Trade/retired-unused-raw") / f"{Path(__file__).stem}.log"
 
 logging.basicConfig(
     filename=LOG_PATH,
@@ -45,7 +47,7 @@ RUN_SANITY_CHECKS = False
 def detect_year_cols(df: pd.DataFrame) -> List[str]:
     years = [c for c in df.columns if isinstance(c, str) and re.fullmatch(r"Y\d{4}", c)]
     if not years:
-        raise ValueError("未发现年度列（形如 'Y2010'）")
+        raise ValueError("No annual columns found (expected format like 'Y2010')")
     return years
 
 def normalize_m49(series: pd.Series) -> pd.Series:
@@ -137,7 +139,7 @@ def main(in_path: Path = IN_PATH, out_path: Path = OUT_PATH, run_checks: bool = 
     area_col    = "Area" if "Area" in df.columns else None
     m49_col     = "M49_Country_Code" if "M49_Country_Code" in df.columns else None
     if not m49_col:
-        raise ValueError("缺少 'M49_Country_Code' 列，无法定位国家。")
+        raise ValueError("Missing 'M49_Country_Code' column; cannot identify countries.")
     element_col = "Element"
     item_col    = "Item"
     unit_col    = "Unit" if "Unit" in df.columns else None
@@ -154,7 +156,7 @@ def main(in_path: Path = IN_PATH, out_path: Path = OUT_PATH, run_checks: bool = 
     if "Select" not in df.columns: df["Select"] = 1
     if "Note"   not in df.columns: df["Note"]   = ""
 
-    # dict_v3 region sheet：map M49 -> Region metadata
+    # dict_v3 region sheet: map M49 -> Region metadata
     region_meta = pd.read_excel(
         DICT_V3_PATH,
         sheet_name="region",

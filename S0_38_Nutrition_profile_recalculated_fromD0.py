@@ -43,7 +43,8 @@ ELEMENT_META = {
 
 
 def _load_item_nutrition_map(dict_v3_path: str) -> tuple[dict, dict]:
-    df = pd.read_excel(dict_v3_path, sheet_name="Emis_item")
+    from item_dictionary import load_item_dictionary
+    df = load_item_dictionary(dict_v3_path).rows
     df.columns = [str(c).strip() for c in df.columns]
     required = {"Item_Emis", "Item_Nutrition_Map"} | {
         meta["value_col"] for meta in ELEMENT_META.values()
@@ -85,48 +86,16 @@ def _load_area_map(dict_v3_path: str) -> dict:
     return {r.m49: str(r.NAME).strip() for r in df.itertuples(index=False) if r.m49}
 
 
-def _build_food_from_fbs(fbs_xlsx: str, dict_v3_path: str, universe) -> pd.DataFrame:
-    if not fbs_xlsx or not os.path.exists(fbs_xlsx):
-        return pd.DataFrame(columns=["country", "year", "commodity", "food_t"])
-    item_map = _load_demand_item_map(dict_v3_path)
-    if not item_map:
-        return pd.DataFrame(columns=["country", "year", "commodity", "food_t"])
-    df_raw = _read_fbs_table(fbs_xlsx)
-    df_raw = _filter_select_rows(df_raw)
-    df = _lc(_faostat_wide_to_long(df_raw))
-    c_area = _find_col(df, ["Area"])
-    c_year = _find_col(df, ["Year"])
-    c_item = _find_col(df, ["Item"])
-    c_elem = _find_col(df, ["Element"])
-    c_val = _find_col(df, ["Value"])
-    c_unit = _maybe_find_col(df, ["Unit"])
-    keep_cols = [c_area, c_year, c_item, c_elem, c_val]
-    if c_unit:
-        keep_cols.append(c_unit)
-    z = df[keep_cols].copy()
-    rename_map = {c_area: "area", c_year: "year", c_item: "item_raw", c_elem: "element", c_val: "value"}
-    if c_unit:
-        rename_map[c_unit] = "unit"
-    z = z.rename(columns=rename_map)
-    if "M49_Country_Code" in df.columns:
-        z["M49_Country_Code"] = df["M49_Country_Code"]
-    z = _attach_country_from_m49(df, z, universe, context=f"FBS food ({fbs_xlsx})")
-    z["item_raw"] = z["item_raw"].astype(str).str.strip()
-    z["commodity"] = z["item_raw"].map(item_map)
-    z = z.dropna(subset=["commodity"])
-    z = z[z["element"].astype(str).str.strip().str.lower() == "food"]
-    if z.empty:
-        return pd.DataFrame(columns=["country", "year", "commodity", "food_t"])
-    z["value"] = pd.to_numeric(z["value"], errors="coerce").fillna(0.0)
-    if "unit" in z.columns:
-        factors = z["unit"].astype(str).str.contains("1000", case=False, na=False).replace(
-            {True: 1000.0, False: 1.0}
-        )
-        z["value"] = z["value"] * factors
-    z["year"] = pd.to_numeric(z["year"], errors="coerce").astype(int)
-    result = z.groupby(["country", "year", "commodity"], as_index=False)["value"].sum()
-    result = result.rename(columns={"value": "food_t"})
-    return result[["country", "year", "commodity", "food_t"]]
+
+def _build_food_from_fbs(fbs_xlsx, dict_v3_path, universe):
+    from S2_0_load_data import (DataPaths,build_demand_components_from_fbs,
+        build_faostat_production_indicators,load_emis_item_mappings)
+    paths=DataPaths();maps=load_emis_item_mappings(dict_v3_path)
+    prod=build_faostat_production_indicators(paths.production_faostat_csv,universe,maps,fbs_csv=fbs_xlsx)['production']
+    lookup={(r.country,r.commodity,int(r.year)):float(r.production_t) for r in prod.itertuples(index=False)}
+    components=build_demand_components_from_fbs(fbs_xlsx,universe,production_lookup=lookup,dict_v3_path=dict_v3_path)
+    if components.food_t.isna().any():raise ValueError('Nutrition profile has missing reported FBS food')
+    return components[['country','year','commodity','food_t']].copy()
 
 
 def run() -> None:

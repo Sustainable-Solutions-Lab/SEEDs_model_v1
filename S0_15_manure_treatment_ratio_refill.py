@@ -6,15 +6,17 @@
 4) Append ratio rows (Unit='ratio'), sorted by Area->Item.
 5) Outputs: CSV + Excel log (warnings/corrections).
 """
+from config_paths import get_data_path
 import pandas as pd
 import numpy as np
 from pathlib import Path
+from config_paths import get_src_base
 
-env_path  = Path("../../input/Manure_Stock/retired-unused-raw/Environment_LivestockManure_E_All_Data_NOFLAG.csv")
-dict_path = Path("../../src/dict_v3.xlsx")
+env_path  = Path("input/Manure_Stock/retired-unused-raw/Environment_LivestockManure_E_All_Data_NOFLAG.csv")
+dict_path = Path(get_data_path('dict_v3_path'))
 
-out_csv   = Path("../../input/Manure_Stock/Environment_LivestockManure_with_ratios_v2.csv")
-logs_xlsx = Path("../../input/Manure_Stock/retired-unused-raw/Environment_LivestockManure_ratios_logs.xlsx")
+out_csv   = Path("input/Manure_Stock/Environment_LivestockManure_with_ratios_v2.csv")
+logs_xlsx = Path("input/Manure_Stock/retired-unused-raw/Environment_LivestockManure_ratios_logs.xlsx")
 
 df = pd.read_csv(env_path, dtype={"M49_Country_Code": str})
 region_map = pd.read_excel(dict_path, sheet_name="region", dtype={"M49_Country_Code": str})

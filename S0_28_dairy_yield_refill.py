@@ -1,15 +1,18 @@
+from config_paths import get_data_path
 import pandas as pd
 import numpy as np
 import os
 import warnings
+from pathlib import Path
+from config_paths import get_src_base
 
 # Ignore warnings such as division by zero.
 warnings.filterwarnings('ignore')
 
 # Configure paths.
-base_dict_path = "../../src/dict_v3.xlsx"
-input_file_path = "../../input/Production_Trade/Production_Crops_Livestock_E_All_Data_NOFLAG.csv"
-output_file_path = "../../input/Production_Trade/Production_Crops_Livestock_E_All_Data_NOFLAG_yield_refilled_baseYearFilled.csv"
+base_dict_path = get_data_path('dict_v3_path')
+input_file_path = "input/Production_Trade/Production_Crops_Livestock_E_All_Data_NOFLAG.csv"
+output_file_path = "input/Production_Trade/Production_Crops_Livestock_E_All_Data_NOFLAG_yield_refilled_baseYearFilled.csv"
 
 # Target Items
 target_items = [
@@ -65,12 +68,12 @@ def fill_with_means(df, value_cols, group_cols, region_map_df):
 # Main program
 
 def main():
-    print("开始执行 S0_27_dairy_yield_refill.py (无 Select 预筛选版) ...")
+    print("Starting S0_28_dairy_yield_refill.py (no Select pre-filter) ...")
 
     # 1. Read the dictionary and select valid countries.
-    print("步骤 1: 读取字典并筛选 Region_label_new != 'no' 的国家...")
+    print("Step 1: Reading dictionary and filtering countries with Region_label_new != 'no'...")
     if not os.path.exists(base_dict_path):
-        print(f"错误: 找不到文件 {base_dict_path}")
+        print(f"Error: file not found: {base_dict_path}")
         return
 
     df_region = pd.read_excel(base_dict_path, sheet_name='region')
@@ -85,12 +88,12 @@ def main():
     # Prepare regional mappings for filling.
     region_map = df_region.loc[valid_mask, ['clean_m49', 'Region_agg2']].rename(columns={'clean_m49': 'M49_Country_Code'})
     
-    print(f"  - 有效国家数量: {len(valid_countries)}")
+    print(f"  - Valid country count: {len(valid_countries)}")
 
     # 2. Read production data without Select filtering.
-    print("步骤 2: 读取 FAO 生产数据 (保留所有 Select 状态)...")
+    print("Step 2: Reading FAO production data (retaining all Select statuses)...")
     if not os.path.exists(input_file_path):
-        print(f"错误: 找不到文件 {input_file_path}")
+        print(f"Error: file not found: {input_file_path}")
         return
 
     df_prod = pd.read_csv(input_file_path, encoding='utf-8', low_memory=False)
@@ -99,7 +102,7 @@ def main():
     df_prod['clean_m49'] = clean_m49_to_string(df_prod['M49_Country_Code'])
     
     # 3. Calculate Yield.
-    print("步骤 3: 反算 Yield (kg/An) ...")
+    print("Step 3: Back-calculating Yield (kg/An) ...")
     
     # Select relevant Items.
     # Use original Item names without mapping.
@@ -108,7 +111,7 @@ def main():
     # Calculate only for valid countries, even though Select is not filtered.
     df_relevant = df_relevant[df_relevant['clean_m49'].isin(valid_countries)]
     
-    print(f"  - 相关 Item 的数据行数: {len(df_relevant)}")
+    print(f"  - Relevant item rows: {len(df_relevant)}")
     
     # Keys
     id_vars = ['clean_m49', 'M49_Country_Code', 'Area', 'Item'] 
@@ -124,14 +127,14 @@ def main():
     df_a = df_relevant[anim_mask][id_vars + year_cols].set_index(id_vars)
     df_a = df_a[~df_a.index.duplicated(keep='first')] # Deduplicate.
     
-    print(f"  - Production 数据行数: {len(df_p)}")
-    print(f"  - Milk Animals 数据行数: {len(df_a)}")
+    print(f"  - Production rows: {len(df_p)}")
+    print(f"  - Milk Animals rows: {len(df_a)}")
     
     # Align data.
     common_indices = df_p.index.intersection(df_a.index)
     
     if len(common_indices) == 0:
-        print("  警告: 仍未找到匹配的 Production 和 Milk Animals 数据。")
+        print("  Warning: still no matching Production and Milk Animals data found.")
         return
 
     df_p = df_p.loc[common_indices]
@@ -148,7 +151,7 @@ def main():
     df_yield = df_yield_values.reset_index()
     
     # 4. Fill missing values.
-    print("步骤 4: 填充缺失数据 (Time -> Region -> World) ...")
+    print("Step 4: Filling missing values (Time -> Region -> World) ...")
     
     # Prepare filling using clean_m49.
     df_yield_for_fill = df_yield.copy()
@@ -159,7 +162,7 @@ def main():
     df_filled = fill_with_means(df_yield_for_fill, year_cols, ['Item'], region_map)
     
     # 5. Format new rows.
-    print("步骤 5: 格式化新生成的行 ...")
+    print("Step 5: Formatting newly generated rows ...")
     df_final_yield = df_filled.copy()
     
     # Set metadata.
@@ -203,10 +206,10 @@ def main():
             
     df_final_yield = df_final_yield[original_columns]
     
-    print(f"  - 新增 Yield 行数: {len(df_final_yield)}")
+    print(f"  - Added Yield rows: {len(df_final_yield)}")
 
     # 6. Combine and save.
-    print("步骤 6: 合并并保存结果 ...")
+    print("Step 6: Merging and saving results ...")
     
     if 'clean_m49' in df_prod.columns:
         df_prod = df_prod.drop(columns=['clean_m49'])
@@ -221,8 +224,8 @@ def main():
         os.makedirs(os.path.dirname(output_file_path), exist_ok=True)
         
     df_combined.to_csv(output_file_path, index=False, encoding='utf-8')
-    print(f"  - 文件已生成: {output_file_path}")
-    print("全部完成！")
+    print(f"  - Output file generated: {output_file_path}")
+    print("All done.")
 
 if __name__ == "__main__":
     main()

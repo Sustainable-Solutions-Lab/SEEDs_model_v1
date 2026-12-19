@@ -57,6 +57,11 @@ Interpretation:
   formal mixed-integer optimization over all possible strategy combinations.
 """
 from __future__ import annotations
+from config_paths import workflow_output
+from response_identity import guard_summary_replacement, validate_response_output_identity
+from model_response import resolve_model_options
+from response_identity import validate_response_output_identity
+from model_response import resolve_model_options
 
 import argparse
 import copy
@@ -75,9 +80,11 @@ from S2_0_load_data import DataPaths, build_universe_from_dict_v3
 from S4_0_main import CFG, MCPrecheckFailed, build_run_baseline_cache, run_one_pipeline
 import S5_4_1_monte_carlo_full_variables as fullmc
 from S5_cost_summary_outputs import write_sensitivity_cost_summaries
+from scenario_run_identity import plain, design_signature, input_content_identity, write_design_record, validate_design_record
 from model_run_status import (
     ResumeValidation,
     artifact_matches_validated_run,
+    build_resume_fingerprint,
     validate_run_for_resume,
 )
 
@@ -97,86 +104,9 @@ MAX_REDUCTION_KIND_ORDER = [
 GLOBAL_ONLY_KINDS = {"land_carbon_price", "land_co2_price"}
 
 
-CONFIG = {
-    "year": 2080,
-    "output_dir": "",  # empty -> <NZF_OUTPUT_DIR>/Max_Emission_Reduction_Potential
-    "runs_subdir": "runs",
-    "baseline_scenario_id": "S5_6_BASE",
-    "global_all_scenario_id": "S5_6_GLOBAL_MAX_REDUCTION",
-    "nutrition_profile_sheet": "low_land_new",
-    # S5.6 is tied to the low-land nutrition profile, so read the matching
-    # endpoint range sheet explicitly instead of relying on implicit remapping.
-    "mc_sheet_prefer": "MC_effect_low_land_new",
-    "aggregate_non_ef": False,
-    "run_baseline": True,
-    # Apply every eligible endpoint globally in one combined stress-test run.
-    "run_global_all_levers": True,
-    # Apply one eligible endpoint globally per run.
-    "run_global_individual_levers": True,
-    # Country one-at-a-time scenarios answer:
-    # "How much global 2080 AFOLU emissions fall if only this country applies
-    # the endpoint max-reduction strategy?"
-    "run_country_one_at_a_time": True,
-    # This creates country-by-strategy runs and is normally much larger than the
-    # default country all-strategy workflow.
-    "run_country_individual_levers": False,
-    "country_filter": [],  # [] -> all countries; accepts M49 ('156/156), ISO3, or country name
-    "max_countries": None,  # e.g. 5 for smoke tests
-    "resume": False,
-    "clear_existing_run_dirs_when_no_resume": False,
-    "stop_on_error": False,
-    "dry_run": False,
-    # Fast mode is used for one-at-a-time country scenarios. Baseline and the
-    # global-all strategy can be forced through the detailed emissions path below
-    # to build country domestic accounting.
-    "fast_emis_only": True,
-    "detailed_country_accounting": True,
-    "validate_fast_nonluc_emissions": True,
-    "validate_market_balance": True,
-    "market_gap_max_rate": 0.05,
-    # IMPORTANT: values below are normalized endpoint selectors, not the actual
-    # scenario values. 0.0 selects the sheet Min_bound; 1.0 selects Max_bound.
-    # Example: for manure_management_ratio / crop_soil_management_ratio,
-    # 0.0 selects the actual MC_effect_low_land_new Min_bound value -0.6.
-    # These two levers are direct multipliers in the current emissions modules,
-    # so their low-emission endpoint is Min_bound rather than Max_bound.
-    "endpoint_u_by_kind": {
-        "yield_rate": 1.0,
-        "feed_intensity": 0.0,
-        "losses_ratio": 0.0,
-        "ruminant_reduction": 0.0,
-        "emission_factor": 0.0,
-        "fertilizer_rate": 0.0,
-        "manure_management_ratio": 0.0,
-        "crop_soil_management_ratio": 0.0,
-        "land_carbon_price": 1.0,
-        "land_co2_price": 1.0,
-    },
-    "unknown_kind_u": 0.5,
-    "eligible_kinds": list(MAX_REDUCTION_KIND_ORDER),
-    "sampling": {
-        **copy.deepcopy(fullmc.CONFIG.get("sampling", {}) or {}),
-        "method": "endpoint",
-        "scope": "row",
-        "shuffle": False,
-        "quantile_bounds": (0.0, 1.0),
-    },
-    "override_cfg": {
-        **copy.deepcopy(fullmc.CONFIG.get("override_cfg", {}) or {}),
-        "nutrition_profile_sheet": "low_land_new",
-        "cost_calculation_method": "off",
-        "debug_level": 0,
-        "batch_mode": False,
-        "linear_enable_infeasible_iis": False,
-        "linear_enable_violation_iis": False,
-        "linear_enable_output_diagnostics": True,
-        "linear_enable_verbose_logging": False,
-        "max_slack_rate": 0.1,
-        "max_shortage_slack_rate": 0.1,
-        "max_excess_slack_rate": 0.1,
-        "market_gap_max_rate": 0.05,
-    },
-}
+from run_settings import workflow_config
+
+CONFIG = workflow_config("S5_6_1_max_emission_reduction_potential")
 
 
 @dataclass(frozen=True)
@@ -195,7 +125,7 @@ def _ensure_dir(path: Path) -> None:
 
 
 def _default_output_dir() -> Path:
-    return Path(get_results_base()) / "Max_Emission_Reduction_Potential"
+    return workflow_output('s56')
 
 
 def _output_dir(cfg: Mapping[str, object]) -> Path:
@@ -529,6 +459,33 @@ def _build_plans(cfg: Mapping[str, object], universe, specs: pd.DataFrame) -> Li
     return plans
 
 
+def _scenario_resume_payload(plan, param_rows, design_rows, cfg, paths, shared_cfg):
+    from response_identity import model_response_identity
+    from luc_response_identity import build_luc_response_identity
+    effective = dict(CFG)
+    effective.update(cfg.get('override_cfg') or {})
+    return plain({
+        'schema': 1, 'runner': 'S5_6', 'plan': plan,
+        'year': int(cfg.get('year', 2080) or 2080),
+        'param_rows': param_rows, 'design_signature': design_signature(design_rows),
+        'model_response_identity': model_response_identity(effective),
+        'luc_accounting_identity': build_luc_response_identity(effective),
+        'model_config': effective, 'scenario_config': shared_cfg,
+        'input_files': input_content_identity(paths),
+        'effect_options': {key: cfg.get(key) for key in (
+            'mc_non_ef_mode', 'mc_ef_mode', 'ef_process_mode', 'nutrition_profile_sheet',
+            'mc_sheet_prefer', 'aggregate_non_ef', 'sampling')},
+    })
+
+
+def _bind_design_to_run(status, design_rows, payload, scenario_dir):
+    for row in design_rows:
+        row.update({key: status.get(key, '') for key in ('run_id', 'resume_fingerprint', 'design_signature')})
+    if status.get('run_status') in {'ok', 'resumed'}:
+        write_design_record(scenario_dir, status, payload, design_rows)
+    return status, design_rows
+
+
 def _clear_scenario_dir(scenario_dir: Path, runs_dir: Path) -> None:
     try:
         scenario_resolved = scenario_dir.resolve()
@@ -540,11 +497,31 @@ def _clear_scenario_dir(scenario_dir: Path, runs_dir: Path) -> None:
     if not str(scenario_resolved).startswith(str(runs_resolved)):
         raise RuntimeError(f"Refuse to clear path outside runs root: {scenario_resolved}")
     if scenario_dir.exists():
+        validate_response_output_identity(scenario_dir, resolve_model_options(CFG))
         shutil.rmtree(scenario_dir)
 
 
 def _country_detail_path(scenario_dir: Path) -> Path:
     return scenario_dir / "Emis" / "emissions_summary_By_Country.csv"
+
+
+def _output_validation(
+    scenario_dir: Path,
+    *,
+    expected_scenario_id: str,
+    expected_resume_fingerprint: Optional[str] = None,
+) -> ResumeValidation:
+    try:
+        validate_response_output_identity(scenario_dir, resolve_model_options(CFG))
+    except ValueError as exc:
+        return ResumeValidation(allowed=False, reason=str(exc))
+    from luc_response_identity import build_luc_response_identity
+    return validate_run_for_resume(
+        scenario_dir,
+        expected_scenario_id=expected_scenario_id,
+        expected_resume_fingerprint=expected_resume_fingerprint,
+        expected_luc_identity=build_luc_response_identity(CFG),
+    )
 
 
 def _resume_validation(
@@ -553,7 +530,7 @@ def _resume_validation(
     *,
     expected_resume_fingerprint: Optional[str] = None,
 ) -> ResumeValidation:
-    return validate_run_for_resume(
+    return _output_validation(
         scenario_dir,
         expected_scenario_id=plan.scenario_id,
         expected_resume_fingerprint=expected_resume_fingerprint,
@@ -604,6 +581,7 @@ def _can_resume(
     scenario_dir: Path,
     *,
     expected_resume_fingerprint: Optional[str] = None,
+    expected_design_rows: Optional[List[Dict[str, object]]] = None,
 ) -> bool:
     # Status/manifest provenance is checked before opening any output CSV.  This
     # prevents a failed new run from silently reusing a stale previous summary.
@@ -614,6 +592,15 @@ def _can_resume(
     )
     if not validation.allowed:
         return False
+    if expected_design_rows is not None:
+        identity = {'scenario_id': plan.scenario_id, 'run_id': validation.run_id,
+                    'resume_fingerprint': expected_resume_fingerprint,
+                    'design_signature': design_signature(expected_design_rows)}
+        try:
+            validate_design_record(scenario_dir, identity,
+                                   [dict(row, **identity) for row in expected_design_rows])
+        except (ValueError, TypeError, KeyError, OSError):
+            return False
     fast_path = scenario_dir / "Emis" / "emissions_fast_summary.csv"
     if not artifact_matches_validated_run(fast_path, validation):
         return False
@@ -632,12 +619,16 @@ def _can_resume(
 
 def _read_country_co2eq(scenario_dir: Path, *, year: int, universe) -> pd.DataFrame:
     path = _country_detail_path(scenario_dir)
-    if not path.exists():
+    validation = validate_run_for_resume(scenario_dir, expected_scenario_id=scenario_dir.name)
+    if not artifact_matches_validated_run(path, validation):
         return pd.DataFrame()
     try:
         df = pd.read_csv(path)
     except Exception:
         return pd.DataFrame()
+    for key, expected in (('run_id', validation.run_id), ('scenario_id', validation.scenario_id)):
+        if key in df and not df[key].fillna('').astype(str).eq(expected).all():
+            return pd.DataFrame()
     ycol = f"Y{int(year)}"
     if df.empty or ycol not in df.columns or "M49_Country_Code" not in df.columns or "GHG" not in df.columns:
         return pd.DataFrame()
@@ -684,15 +675,42 @@ def _finalize_status_from_outputs(
     scenario_dir: Path,
     cfg: Mapping[str, object],
 ) -> Dict[str, object]:
-    fast_df = fullmc._read_fast_summary_df(scenario_dir)
+    # Fresh runs need the same terminal-status and module-manifest guard as
+    # resumed runs. Never keep a previous total when any validation fails.
+    row["afolu_emissions_gt_co2eq_yr"] = np.nan
     log_diag = fullmc._apply_log_diagnostics(row, scenario_dir)
-    total_gt = fullmc._fast_summary_total_gt(fast_df)
+    validation = _output_validation(
+        scenario_dir,
+        expected_scenario_id=str(row.get("scenario_id", "") or "").strip(),
+        expected_resume_fingerprint=row.get('resume_fingerprint') or None,
+    )
+    row["run_id"] = validation.run_id or (validation.payload or {}).get("run_id", "")
+    if not validation.allowed:
+        if not fullmc._apply_model_status_failure(row, log_diag):
+            row["run_status"] = (
+                "nonoptimal" if validation.reason.startswith("solver_not_optimal:") else "failed"
+            )
+        row["error_type"] = "RunStatusValidation"
+        row["error_message"] = validation.reason
+        return row
 
     if fullmc._apply_model_status_failure(row, log_diag):
         return row
 
+    fast_df = fullmc._read_validated_fast_summary_df(scenario_dir, validation)
+    detail_df = fullmc._read_validated_fast_global_detail_df(scenario_dir, validation)
+    if not all(_fast_summary_identity_matches(frame, validation) for frame in (fast_df, detail_df)):
+        row["run_status"] = "missing_fast_summary"
+        row["error_type"] = "MissingCurrentRunArtifact"
+        row["error_message"] = (
+            "required fast-emissions summary or detail is missing, stale, empty, "
+            "or has a run_id/scenario_id mismatch"
+        )
+        return row
+    total_gt = fullmc._fast_summary_total_gt(fast_df)
+
     if bool(cfg.get("validate_fast_nonluc_emissions", True)):
-        neg_msg = fullmc._validate_nonluc_fast_emissions(scenario_dir)
+        neg_msg = fullmc._validate_nonluc_fast_emissions(scenario_dir, validation=validation)
         if neg_msg:
             row["run_status"] = "invalid_fast_emissions"
             row["error_type"] = "NegativeNonLUCEmissions"
@@ -706,6 +724,12 @@ def _finalize_status_from_outputs(
         return row
 
     if bool(cfg.get("validate_market_balance", True)):
+        market_path = scenario_dir / "Diagnostics" / "commodity_balance_by_commodity.csv"
+        if not artifact_matches_validated_run(market_path, validation):
+            row["run_status"] = "invalid_market_balance"
+            row["error_type"] = "MissingCurrentRunArtifact"
+            row["error_message"] = "market-balance diagnostic is missing, empty, or stale for this run"
+            return row
         gap_msg = fullmc._validate_market_balance_gap(
             scenario_dir,
             max_gap_rate=float(cfg.get("market_gap_max_rate", 0.05) or 0.05),
@@ -724,6 +748,8 @@ def _finalize_status_from_outputs(
 
     row["run_status"] = "ok"
     row["afolu_emissions_gt_co2eq_yr"] = float(total_gt)
+    row["error_type"] = ""
+    row["error_message"] = ""
     return row
 
 
@@ -747,12 +773,19 @@ def _run_plan(
         status["run_status"] = "dry_run"
         return status, design_rows
 
-    if bool(cfg.get("resume", True)) and _can_resume(plan, scenario_dir):
+    payload = _scenario_resume_payload(plan, param_rows, design_rows, cfg, paths, shared_cfg)
+    status['resume_fingerprint'] = build_resume_fingerprint(payload)
+    status['design_signature'] = payload['design_signature']
+    status['target_year'] = int(cfg.get('year', 2080) or 2080)
+    if bool(cfg.get("resume", True)) and _can_resume(
+        plan, scenario_dir, expected_resume_fingerprint=status['resume_fingerprint'],
+        expected_design_rows=design_rows,
+    ):
         status["run_status"] = "resumed"
         status = _finalize_status_from_outputs(status, scenario_dir, cfg)
         if status["run_status"] == "ok":
             status["run_status"] = "resumed"
-        return status, design_rows
+        return _bind_design_to_run(status, design_rows, payload, scenario_dir)
 
     if not bool(cfg.get("resume", True)) and bool(cfg.get("clear_existing_run_dirs_when_no_resume", False)):
         _clear_scenario_dir(scenario_dir, runs_dir)
@@ -773,6 +806,7 @@ def _run_plan(
             use_linear=True,
             fast_emis_only=bool(plan.fast_emis_only),
             fast_emis_year=int(cfg.get("year", 2080) or 2080),
+            resume_fingerprint=status['resume_fingerprint'],
             prebuilt_config=shared_cfg,
             prebuilt_universe=shared_universe,
             prebuilt_run_cache=shared_run_cache,
@@ -790,7 +824,7 @@ def _run_plan(
         status["error_message"] = str(exc)
         if bool(cfg.get("stop_on_error", False)):
             raise
-    return status, design_rows
+    return _bind_design_to_run(status, design_rows, payload, scenario_dir)
 
 
 def _write_csv(df: pd.DataFrame, path: Path) -> None:
@@ -828,13 +862,21 @@ def _write_summary_outputs(
     reduction_df = _add_reduction_columns(status_df, baseline_id)
     _write_csv(reduction_df, out_dir / "scenario_reduction_summary.csv")
 
+    # A partial re-merge must not leave an old "best"/country comparison on disk
+    # when the corresponding current scenario has been rejected.
+    _write_csv(reduction_df.iloc[:0], out_dir / 'global_max_reduction_summary.csv')
+    for name in ('global_max_strategy_long.csv', 'country_best_tested_strategy_long.csv'):
+        _write_csv(design_df.iloc[:0], out_dir / name)
+    _write_csv(pd.DataFrame(columns=['m49', 'emission_reduction_gt', 'emission_reduction_pct']),
+               out_dir / 'country_reduction_under_global_strategy.csv')
+
     usable = reduction_df[reduction_df["run_status"].isin(["ok", "resumed"])].copy()
     global_df = usable[(usable["scope"] == "global") & (usable["scenario_id"] != baseline_id)].copy()
     if not global_df.empty:
         global_df = global_df.sort_values("emission_reduction_gt", ascending=False)
     _write_csv(global_df, out_dir / "global_strategy_summary.csv")
 
-    global_max = global_df.head(1).copy() if not global_df.empty else pd.DataFrame()
+    global_max = global_df[global_df['emission_reduction_gt'].notna()].head(1).copy()
     _write_csv(global_max, out_dir / "global_max_reduction_summary.csv")
     if not global_max.empty:
         best_id = str(global_max.iloc[0]["scenario_id"])
@@ -865,6 +907,7 @@ def _write_summary_outputs(
     _write_csv(own_strategy, out_dir / "country_own_max_strategy_long.csv")
     _write_csv(own_strategy, out_dir / "country_max_strategy_long.csv")
 
+    country_df = country_df[country_df['emission_reduction_gt'].notna()]
     if not country_df.empty:
         # This is a diagnostic "best among scenarios we actually tested". It
         # may differ from country_own_max_endpoint_strategy only when
@@ -877,7 +920,7 @@ def _write_summary_outputs(
             .sort_values("emission_reduction_gt", ascending=False)
         )
     else:
-        country_best_tested = pd.DataFrame()
+        country_best_tested = country_df.iloc[:0].copy()
     _write_csv(country_best_tested, out_dir / "country_best_tested_strategy_summary.csv")
     if not country_best_tested.empty:
         best_ids = set(country_best_tested["scenario_id"].astype(str))

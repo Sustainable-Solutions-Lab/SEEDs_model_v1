@@ -5,9 +5,9 @@ import os
 
 # 1. Configuration parameters
 
-INPUT_FILE = '../../input/Price_Cost/Cost/macc_results_raw_AGRICULTURE.csv'
+INPUT_FILE = 'input/Price_Cost/Cost/macc_results_raw_AGRICULTURE.csv'
 # Use the optimized 2080 output filename.
-OUTPUT_EXCEL = '../../input/Price_Cost/Cost/MACC_2080_Optimized_Analysis.xlsx'
+OUTPUT_EXCEL = 'input/Price_Cost/Cost/MACC_2080_Optimized_Analysis.xlsx'
 
 # Priority years for filling missing 2080 data
 PRIORITY_ORDER = [
@@ -40,8 +40,8 @@ ag_mapping_rules = {
     'application': 'Manure applied to soils', 'spread': 'Manure applied to soils', 'injection': 'Manure applied to soils',
     'drained': 'Drained organic soils', 'organic soil': 'Drained organic soils', 'water table': 'Drained organic soils',
     'burning': 'Burning crop residues',
-    'reforestation': 'De/Reforestation_crop', 'afforestation': 'De/Reforestation_crop', 'forest': 'De/Reforestation_crop',
-    'silvopasture': 'De/Reforestation_pasture'
+    'reforestation': 'Reforestation_crop', 'afforestation': 'Reforestation_crop', 'forest': 'Reforestation_crop',
+    'silvopasture': 'Reforestation_pasture'
 }
 
 def match_ag_tech(tech_name):
@@ -86,7 +86,7 @@ def fill_data_with_priority(df, priority_list):
     # although MACC gaps usually affect an entire Process.
     groups = df.groupby([country_col, 'Process'])
     
-    print(f"开始扫描 {len(groups)} 个 Country-Process 组合...")
+    print(f"Scanning {len(groups)} Country-Process combinations...")
     
     for (country, process), group in groups:
         # Get all available years in the group.
@@ -126,9 +126,9 @@ if __name__ == "__main__":
         os.makedirs(output_dir)
 
     # 1. Read data.
-    print(f"正在读取文件: {INPUT_FILE}")
+    print(f"Reading file: {INPUT_FILE}")
     if not os.path.exists(INPUT_FILE):
-        raise FileNotFoundError("未找到输入文件！")
+        raise FileNotFoundError("Input file not found.")
         
     df_raw = pd.read_csv(INPUT_FILE)
     df_raw.columns = df_raw.columns.str.strip()
@@ -143,11 +143,11 @@ if __name__ == "__main__":
         df_raw['year'] = df_raw['year'].fillna(0).astype(int)
     
     # 3. Fill missing data to build the optimized 2080 dataset.
-    print(f"\n>>> 正在构建 2080 优化数据集 (优先级填补)...")
+    print(f"\n>>> Building 2080 optimized dataset (priority gap-fill)...")
     df_2080_optimized = fill_data_with_priority(df_raw, PRIORITY_ORDER)
     
     if df_2080_optimized.empty:
-        print("错误：无法生成任何数据，请检查年份列。")
+        print("Error: unable to generate any data; please check the year column.")
     else:
         # 4. Calculate weighted average costs.
         country_col = 'country' if 'country' in df_raw.columns else 'country_code'
@@ -168,21 +168,21 @@ if __name__ == "__main__":
         df_result = df_result.sort_values(by=[country_col, 'Process'])
 
         # 5. Save results.
-        print(f"\n>>> 正在保存 Excel: {OUTPUT_EXCEL}")
+        print(f"\n>>> Saving Excel: {OUTPUT_EXCEL}")
         try:
             with pd.ExcelWriter(OUTPUT_EXCEL, engine='openpyxl') as writer:
                 # Sheet 1: final calculated results.
                 df_result.to_excel(writer, sheet_name='2080_Optimized', index=False)
-                print("    已写入 Sheet: 2080_Optimized")
+                print("    Written Sheet: 2080_Optimized")
                 
                 # Sheet 2: source tracking by Country-Process and year actually used.
                 # This table makes country data gaps easy to identify.
                 source_stats = df_2080_optimized.groupby([country_col, 'Process', 'Year_Used']).size().reset_index(name='Tech_Rows')
                 source_stats = source_stats.sort_values(by=[country_col, 'Process'])
                 source_stats.to_excel(writer, sheet_name='Source_Tracking', index=False)
-                print("    已写入 Sheet: Source_Tracking (来源年份追踪)")
+                print("    Written Sheet: Source_Tracking (source year tracking)")
                 
-            print(f"\n>>> 全部完成！请查看生成的文件。")
+            print(f"\n>>> All done. Check the generated file.")
             
         except Exception as e:
-            print(f"\n 保存失败: {e}")
+            print(f"\nSave failed: {e}")

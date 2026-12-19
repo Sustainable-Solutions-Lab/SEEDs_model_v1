@@ -14,6 +14,7 @@ Main data sources:
 """
 
 from __future__ import annotations
+from config_paths import get_data_path
 
 import argparse
 import json
@@ -990,7 +991,7 @@ def write_outputs(
         frame.to_csv(out_path, index=False, encoding="utf-8-sig")
         print(f"wrote {out_path} rows={len(frame)}")
     if write_input:
-        input_dir = Path(get_input_base()) / "Bioenergy"
+        input_dir = Path(get_data_path('bioenergy'))
         input_dir.mkdir(parents=True, exist_ok=True)
         input_path = input_dir / "bioenergy_resource_constraints.csv"
         if input_path.resolve() == constraints_path.resolve():
@@ -1006,7 +1007,7 @@ def write_outputs(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    default_input_dir = Path(get_input_base()) / "Bioenergy"
+    default_input_dir = Path(get_data_path('bioenergy'))
     parser.add_argument("--output-dir", default=str(default_input_dir))
     parser.add_argument("--scenario", default="default")
     parser.add_argument("--profile-csv", default=str(default_input_dir / "bioenergy_country_profiles.csv"))
@@ -1089,7 +1090,7 @@ def main() -> None:
             country_mask = (
                 Path(args.country_mask_nc)
                 if args.country_mask_nc
-                else Path(get_input_base()) / "Land" / "LUH2_GCB2019" / "data" / "mask_LUH2_025d.nc"
+                else Path(get_data_path('aux_mask_luh2_025d_nc'))
             )
             yield_lookup, yield_df, yield_diag = build_li2020_country_yields(
                 yield_nc_path=str(li_nc),

@@ -12,9 +12,10 @@ Output layout::
 
 Merge completed batches with
 ``S5_9_2_bioenergy_scenario_marginal_abatement_cost_curves_merge_batches``.
-All persistent output is rejected unless it is below ``Code/output``.
+Persistent output follows the configured local results root; explicit legacy Code/output targets remain supported.
 """
 from __future__ import annotations
+from run_settings import settings as get_setting
 
 import argparse
 import copy
@@ -32,7 +33,7 @@ import S5_7_1_strategy_endpoint_rerun_max_reduction_potential as s57
 import S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves as chain
 
 
-DEFAULT_OUTPUT_ROOT = chain.ALLOWED_OUTPUT_ROOT / "Bioenergy_Scenario_MACC_Batches"
+DEFAULT_OUTPUT_ROOT = chain.DEFAULT_OUTPUT_ROOT.parent / get_setting("outputs","s59_batches")
 
 
 @dataclass(frozen=True)
@@ -111,19 +112,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def resolve_settings(args: argparse.Namespace) -> BatchSettings:
-    mode = str(args.mode or os.environ.get("S59_MODE", "") or "exact").strip().lower()
+    mode = str(args.mode or os.environ.get("S59_MODE", "") or get_setting("slurm","bioenergy_mode")).strip().lower()
     if mode not in {"quick", "exact"}:
         raise ValueError(f"mode must be quick or exact, got {mode!r}")
 
     output_raw = args.output_root or os.environ.get("S59_OUTPUT_ROOT", "") or DEFAULT_OUTPUT_ROOT
     output_root = chain.resolve_output_root(output_raw)
-    case_raw = args.cases or os.environ.get("S59_CASES", "") or "low,medium,high"
+    case_raw = args.cases or os.environ.get("S59_CASES", "") or get_setting("slurm","bioenergy_cases")
     cases = chain.parse_cases(case_raw)
 
     inferred_index, inferred_source = _infer_batch_index()
     batch_index = int(args.batch_index) if args.batch_index is not None else inferred_index
     batch_index_source = "--batch-index" if args.batch_index is not None else inferred_source
-    default_batches = 32 if mode == "exact" else 3
+    default_batches = get_setting("slurm","s59")["batches"] if mode == "exact" else get_setting("slurm","quick_batches")
     total_raw = (
         args.total_batches
         if args.total_batches is not None
@@ -131,12 +132,12 @@ def resolve_settings(args: argparse.Namespace) -> BatchSettings:
     )
     total_batches = _parse_int(total_raw, name="total_batches")
     assignment = str(
-        args.assignment or os.environ.get("S59_BATCH_ASSIGNMENT", "") or "round_robin"
+        args.assignment or os.environ.get("S59_BATCH_ASSIGNMENT", "") or get_setting("workflows","S5_9")["assignment"]
     ).strip().lower()
     if assignment not in {"round_robin", "contiguous"}:
         raise ValueError("assignment must be round_robin or contiguous")
 
-    threads_raw = args.threads if args.threads is not None else os.environ.get("S59_THREADS", "") or 3
+    threads_raw = args.threads if args.threads is not None else os.environ.get("S59_THREADS", "") or get_setting("slurm","s59")["cpus"]
     threads = _parse_int(threads_raw, name="threads")
     if total_batches <= 0:
         raise ValueError("total_batches must be positive")
@@ -159,13 +160,13 @@ def resolve_settings(args: argparse.Namespace) -> BatchSettings:
         assignment=assignment,
         threads=threads,
         dry_run=_optional_bool(args.dry_run, "S59_DRY_RUN", False),
-        resume=_optional_bool(args.resume, "S59_RESUME", True),
+        resume=_optional_bool(args.resume, "S59_RESUME", get_setting("workflows","S5_9")["resume"]),
         clear_existing_runs=_optional_bool(
             args.clear_existing_runs,
             "S59_CLEAR_EXISTING_RUNS",
             False,
         ),
-        stop_on_error=_optional_bool(args.stop_on_error, "S59_STOP_ON_ERROR", True),
+        stop_on_error=_optional_bool(args.stop_on_error, "S59_STOP_ON_ERROR", get_setting("workflows","S5_9")["stop_on_error"]),
         batch_index_source=batch_index_source,
     )
 
@@ -178,7 +179,7 @@ def _panel_config(
     cfg = chain._configure_panel(base_config, case)
     tag = _batch_tag(settings.batch_index, settings.total_batches)
     panel_root = settings.output_root / case.scenario
-    cfg["output_dir"] = str(panel_root / "batches" / tag)
+    cfg["output_dir"] = str(panel_root / get_setting("workflows","S5_9")["batches_subdir"] / tag)
     cfg["dry_run"] = settings.dry_run
     cfg["resume"] = settings.resume
     cfg["clear_existing_run_dirs_when_no_resume"] = settings.clear_existing_runs

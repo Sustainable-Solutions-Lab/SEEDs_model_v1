@@ -12,6 +12,7 @@ Merge later with:
   python S5_7_2_strategy_endpoint_rerun_merge_batches.py --total-batches YY --shapley
 """
 from __future__ import annotations
+from run_settings import workflow_config
 
 import argparse
 import copy
@@ -208,7 +209,7 @@ def _apply_overrides(base_cfg: Dict[str, object], args: Optional[argparse.Namesp
         raise ValueError(f"batch_index must be within 1..{total_batches}, got {batch_index}")
 
     tag = _batch_tag(batch_index, total_batches)
-    cfg["output_dir"] = str(root_output / "batches" / tag)
+    cfg["output_dir"] = str(root_output / workflow_config("S5_7_2_strategy_endpoint_rerun_merge_batches")["batches_subdir"] / tag)
     cfg["batch"] = {
         "enabled": True,
         "batch_index": int(batch_index),

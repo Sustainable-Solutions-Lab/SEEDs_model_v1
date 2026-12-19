@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Dict, Tuple, Optional, List
 
 import pandas as pd
+from config_paths import get_src_base
 
 MIN_POS = 1e-6
 
@@ -185,7 +186,7 @@ def _load_region_mapping(dict_v3_path: Path) -> Tuple[Dict[str, str], str, str]:
 def main() -> None:
     here = Path(__file__).resolve().parent
     code_root = here.parent.parent
-    src_base = (code_root / "src").resolve()
+    src_base = Path(get_src_base())
     input_base = (code_root / "input").resolve()
     dict_v3_path = src_base / "dict_v3.xlsx"
     gce_path = src_base / "GCE_parameters.xlsx"

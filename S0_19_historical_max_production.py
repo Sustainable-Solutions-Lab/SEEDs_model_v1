@@ -15,6 +15,7 @@ The output lands in `input/Production_Trade/S0_19_historical_max_production.csv`
 """
 
 from __future__ import annotations
+from config_paths import get_data_path
 
 from collections import defaultdict
 from dataclasses import dataclass
@@ -29,8 +30,8 @@ from config_paths import get_input_base, get_src_base
 YEAR_START = 2010
 YEAR_END = 2020
 YEAR_COLS = [f"Y{year}" for year in range(YEAR_START, YEAR_END + 1)]
-DICT_PATH = Path(get_src_base()) / "dict_v3.xlsx"
-OUTPUT_PATH = Path(get_input_base()) / "Production_Trade" / "S0_19_historical_max_production.csv"
+DICT_PATH = Path(get_data_path('dict_v3_path'))
+OUTPUT_PATH = Path(get_data_path('s0_19_historical_max_production_csv'))
 
 
 def _normalize_m49_value(raw: str) -> str | None:
@@ -156,7 +157,7 @@ def main() -> None:
     # Start of new logging section
     all_items_with_data = set()
     for file_name, item_subset in file_to_items.items():
-        file_path = Path(get_input_base()) / "Production_Trade" / file_name
+        file_path = Path(get_data_path('production_trade')) / file_name
         if not file_path.exists():
             print(f"Warning: production file {file_path} not found; skipping these items: {', '.join(item_subset)}")
             continue

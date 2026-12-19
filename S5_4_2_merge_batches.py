@@ -13,6 +13,8 @@ Notes:
   <output_dir>/merged/
 """
 from __future__ import annotations
+from config_paths import workflow_output
+from response_identity import validate_batch_response_directories
 
 import argparse
 import copy
@@ -26,62 +28,12 @@ from config_paths import get_results_base
 from S5_cost_summary_outputs import write_sensitivity_cost_summaries
 
 
-CONFIG = {
-    "output_dir": "",  # empty -> <NZF_OUTPUT_DIR>/MC_Full_Variables
-    "status_csv": "mc_sample_status.csv",
-    "draws_csv": "mc_draws_long.csv",
-    "success_summary_csv": "mc_success_fast_summary.csv",
-    "success_process_csv": "mc_success_global_process_co2eq.csv",
-    "success_weighted_elements_csv": "mc_success_weighted_elements.csv",
-    "require_ef_co2eq_intensity": True,
-    "success_realized_ruminant_csv": "mc_success_realized_ruminant_share.csv",
-    "success_land_balance_csv": "mc_success_crop_pasture_land_balance.csv",
-    "batch": {
-        "total_batches": 0,  # 0/None -> auto-detect existing batch dirs under batches/
-        "batch_tags": [],  # optional explicit tags, e.g. ["batch_01_of_10", ...]
-        "batches_subdir": "batches",
-        "merged_subdir": "merged",
-        "strict": True,  # True -> expected missing batch dirs raise error
-    },
-}
+from run_settings import workflow_config
+from mc_batch_config import check_batches
+
+CONFIG = workflow_config("S5_4_2_merge_batches")
 
 INVALID_TOTAL_CO2EQ_GT_VALUES = (1.264874,)
-
-# Example configuration for merging 5 batches:
-# Method 1: standard batch naming (recommended).
-# CONFIG["output_dir"] = str(Path(get_results_base()) / "MC_Full_Variables")
-# CONFIG["batch"] = {
-# "total_batches": 10,
-# "batch_tags": [],
-# "batches_subdir": "batches",
-# "merged_subdir": "merged",
-# "strict": True,
-# }
-
-# The configuration above automatically searches for:
-# batches/batch_01_of_10/
-# batches/batch_02_of_10/
-# ...
-# batches/batch_10_of_10/
-
-# Method 2: explicitly specify batch directory names.
-# CONFIG["batch"] = {
-# "total_batches": 0,
-# "batch_tags": [
-# "batch_01_of_10",
-# "batch_02_of_10",
-# "...",
-# "batch_10_of_10",
-# ],
-# "batches_subdir": "batches",
-# "merged_subdir": "merged",
-# "strict": True,
-# }
-
-# With strict=True, any missing batch directory or result file raises an error.
-# To merge the available results as far as possible, use:
-# CONFIG["batch"]["strict"] = False
-
 
 def _ensure_dir(path: Path) -> None:
     path.mkdir(parents=True, exist_ok=True)
@@ -104,12 +56,12 @@ def _resolve_batch_tags(root_output_dir: Path, cfg: Dict[str, object]) -> Tuple[
         total_batches = batch_cfg.get("total_batches", None)
         if total_batches in (None, "", 0):
             if not batches_root.exists():
-                raise FileNotFoundError(f"批次目录不存在：{batches_root}")
+                raise FileNotFoundError(f"Batches directory does not exist: {batches_root}")
             tags = sorted([p.name for p in batches_root.iterdir() if p.is_dir()])
         else:
             batch_count = int(total_batches)
             if batch_count <= 0:
-                raise ValueError("batch.total_batches 必须为正整数、0/None 或显式 batch_tags。")
+                raise ValueError("batch.total_batches must be a positive integer, 0/None, or explicit batch_tags.")
             tags = [_batch_tag(i, batch_count) for i in range(1, batch_count + 1)]
     if not tags:
         raise FileNotFoundError(f"No batch directories found under {batches_root}")
@@ -248,6 +200,7 @@ def _merge_one_csv(
     strict: bool,
     valid_success_keys: Optional[pd.DataFrame] = None,
     require_ef_intensity: bool = False,
+    validate_status: bool = False,
 ) -> int:
     frames: List[pd.DataFrame] = []
     missing_tags: List[str] = []
@@ -271,6 +224,9 @@ def _merge_one_csv(
         return 0
 
     merged = pd.concat(frames, ignore_index=True)
+    if validate_status:
+        fingerprint = _validate_merged_experiment_identity(merged)
+        print(f"[S5_4_2][CHECK] experiment_fingerprint={fingerprint[:16]}...")
     merged = _filter_invalid_emission_sentinel(merged, file_name=file_name)
     if valid_success_keys is not None:
         base_filter_cols = [
@@ -387,26 +343,20 @@ def _load_valid_success_keys(status_path: Path) -> pd.DataFrame:
     return keys
 
 
-def _validate_merged_experiment_identity(status_path: Path) -> str:
-    status = pd.read_csv(status_path)
-    required = {"experiment_fingerprint", "batch_count", "batch_tag"}
+def _validate_merged_experiment_identity(status: pd.DataFrame) -> str:
+    required = {"experiment_fingerprint", "batch_count", "batch_tag", "sample_id"}
     missing = sorted(required.difference(status.columns))
-    if missing:
-        raise RuntimeError(
-            f"merged status lacks experiment/batch provenance columns: {missing}"
-        )
-    fingerprints = set(
-        status["experiment_fingerprint"].dropna().astype(str).str.strip()
-    )
-    fingerprints.discard("")
-    if len(fingerprints) != 1:
-        raise RuntimeError(
-            "merged batches do not belong to exactly one experiment fingerprint"
-        )
-    batch_counts = set(pd.to_numeric(status["batch_count"], errors="coerce").dropna().astype(int))
-    if len(batch_counts) != 1:
-        raise RuntimeError("merged batches disagree on batch_count")
-    return next(iter(fingerprints))
+    if missing or status[sorted(required)].isna().any().any():
+        raise RuntimeError(f"Batch status has missing experiment or sample provenance: {missing}")
+    fingerprints = status["experiment_fingerprint"].astype(str).str.strip()
+    if not fingerprints.ne("").all() or fingerprints.nunique() != 1:
+        raise RuntimeError("Monte Carlo batches must have one experiment fingerprint")
+    batch_counts = pd.to_numeric(status["batch_count"], errors="raise")
+    if batch_counts.nunique() != 1:
+        raise RuntimeError("Monte Carlo batches disagree on batch_count")
+    if status.groupby("sample_id")["batch_tag"].nunique().gt(1).any():
+        raise RuntimeError("A Monte Carlo sample is assigned to more than one batch")
+    return fingerprints.iloc[0]
 
 
 def _build_arg_parser() -> argparse.ArgumentParser:
@@ -477,11 +427,20 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     args = _build_arg_parser().parse_args(argv)
     cfg = _config_from_args(args)
     root_output_dir = (
-        Path(str(cfg.get("output_dir")).strip())
+        Path(str(cfg.get("output_dir")).strip()).expanduser()
         if str(cfg.get("output_dir", "")).strip()
-        else Path(get_results_base()) / "MC_Full_Variables"
+        else workflow_output('s54')
     )
+    if not root_output_dir.is_absolute():
+        from config_paths import get_code_root
+        project = Path(get_code_root()).resolve()
+        root_output_dir = (project / root_output_dir.expanduser()).resolve()
+        if not root_output_dir.is_relative_to(project):
+            raise ValueError("Relative S5.4 merge path escapes the project")
     batches_root, merged_dir, tags, strict = _resolve_batch_tags(root_output_dir, cfg)
+    if strict:
+        check_batches(batches_root, tags, cfg)
+    validate_batch_response_directories([batches_root / tag for tag in tags], output_dir=merged_dir)
     _ensure_dir(merged_dir)
 
     print(f"[S5_4_2] root_output_dir={root_output_dir}")
@@ -549,13 +508,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         merged_dir=merged_dir,
         tags=tags,
         strict=strict,
-    )
-    merged_experiment_fingerprint = _validate_merged_experiment_identity(
-        merged_dir / status_file_name
-    )
-    print(
-        "[S5_4_2][CHECK] experiment_fingerprint="
-        f"{merged_experiment_fingerprint[:16]}..."
+        validate_status=True,
     )
     valid_success_keys = _load_valid_success_keys(merged_dir / status_file_name)
 

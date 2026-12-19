@@ -1,11 +1,14 @@
+from config_paths import get_data_path
 import pandas as pd
 import numpy as np
+from pathlib import Path
+from config_paths import get_src_base
 
 # Define file paths
-dict_v3_path = '../../src/dict_v3.xlsx'
-emission_path = '../../input/Emission/Emission_LULUCF_Historical_updated.xlsx'
-land_cover_path = '../../input/Land/Land_cover_base_refill.xlsx'
-output_path = '../../src/Forest_EF_recal.csv'
+dict_v3_path = get_data_path('dict_v3_path')
+emission_path = 'input/Emission/Emission_LULUCF_Historical_updated.xlsx'
+land_cover_path = 'input/Land/Land_cover_base_refill.xlsx'
+output_path = get_data_path('forest_ef_recal_csv')
 
 def recal_forest_ef():
     """

@@ -114,15 +114,16 @@ def _read_or_build_run_summaries(
 ) -> Tuple[pd.DataFrame, pd.DataFrame]:
     country_path = scenario_dir / COUNTRY_MEASURE_COST_SUMMARY_FILENAME
     global_path = scenario_dir / GLOBAL_MEASURE_COST_SUMMARY_FILENAME
-    if not country_path.exists() or not global_path.exists():
-        detail_path = scenario_dir / "cost_summary.csv"
-        detail = pd.read_csv(detail_path) if detail_path.exists() else pd.DataFrame()
-        write_measure_cost_summaries(
-            detail,
-            output_dir=scenario_dir,
-            scenario_id=scenario_id,
-            dict_v3_path=dict_v3_path,
-        )
+    # The detailed ledger is authoritative. Existing aggregate files may belong
+    # to a previous run in this directory, even when their timestamps are newer.
+    # Rebuild both together; an unreadable ledger must not fall back to a cache.
+    detail = pd.read_csv(scenario_dir / "cost_summary.csv")
+    write_measure_cost_summaries(
+        detail,
+        output_dir=scenario_dir,
+        scenario_id=scenario_id,
+        dict_v3_path=dict_v3_path,
+    )
     return pd.read_csv(country_path), pd.read_csv(global_path)
 
 

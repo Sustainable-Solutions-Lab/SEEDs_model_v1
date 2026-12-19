@@ -17,6 +17,7 @@ Outputs are written under Code/input/Bioenergy for S3_3_bioenergy.py.
 """
 
 from __future__ import annotations
+from config_paths import get_data_path
 
 import argparse
 from dataclasses import dataclass
@@ -25,6 +26,7 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
 import numpy as np
 import pandas as pd
+from config_paths import get_src_base
 
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -34,7 +36,7 @@ DEFAULT_INPUT_DIR = CODE_ROOT / "input" / "Bioenergy"
 DEFAULT_PROFILE_CSV = DEFAULT_INPUT_DIR / "bioenergy_country_profiles.csv"
 DEFAULT_RESOURCE_CSV = DEFAULT_INPUT_DIR / "bioenergy_resource_constraints.csv"
 DEFAULT_YIELD_CSV = DEFAULT_INPUT_DIR / "bioenergy_energy_crop_country_yields.csv"
-DEFAULT_DICT_XLSX = CODE_ROOT / "src" / "dict_v3.xlsx"
+DEFAULT_DICT_XLSX = Path(get_data_path('dict_v3_path'))
 DEFAULT_LAND_XLSX = CODE_ROOT / "input" / "Land" / "Land_cover_base_refill.xlsx"
 DEFAULT_OUT_DIR = DEFAULT_INPUT_DIR
 
@@ -1554,7 +1556,7 @@ def write_outputs(outputs: Mapping[str, pd.DataFrame], out_dir: Path, input_dir:
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, epilog="Use the sci subcommand to rebuild the default SCI input package.")
     parser.add_argument("--profile-csv", default=str(DEFAULT_PROFILE_CSV))
     parser.add_argument("--resource-constraints-csv", default=str(DEFAULT_RESOURCE_CSV))
     parser.add_argument("--energy-crop-yield-csv", default=str(DEFAULT_YIELD_CSV))
@@ -1576,7 +1578,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[Iterable[str]] = None) -> None:
-    args = build_arg_parser().parse_args(list(argv) if argv is not None else None)
+    import sys
+    arguments = list(argv) if argv is not None else sys.argv[1:]
+    if arguments[:1] == ["sci"]:
+        from S0_53_prepare_sci_bioenergy import main as rebuild_sci
+        rebuild_sci(arguments[1:])
+        return
+    args = build_arg_parser().parse_args(arguments)
     outputs = prepare_scenarios(args)
     write_outputs(
         outputs,

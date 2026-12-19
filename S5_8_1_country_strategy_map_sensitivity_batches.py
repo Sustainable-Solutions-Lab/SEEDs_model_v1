@@ -6,6 +6,7 @@ reference scenario, followed by nine single-strategy scenarios for each
 assigned country.
 """
 from __future__ import annotations
+from run_settings import workflow_config
 
 import argparse
 import copy
@@ -105,9 +106,10 @@ def _apply_overrides(
 ) -> Dict[str, object]:
     cfg = copy.deepcopy(base_cfg)
     batch_index, source = _infer_batch_index(1)
-    total_batches = int(os.environ.get("S58_TOTAL_BATCHES", "") or 1)
+    defaults = workflow_config("S5_8_batch")
+    total_batches = int(os.environ.get("S58_TOTAL_BATCHES", "") or defaults["total_batches"])
     assignment = str(
-        os.environ.get("S58_BATCH_ASSIGNMENT", "") or "round_robin"
+        os.environ.get("S58_BATCH_ASSIGNMENT", "") or defaults["assignment"]
     )
 
     output_env = str(os.environ.get("S58_OUTPUT_DIR", "") or "").strip()
@@ -194,7 +196,7 @@ def _apply_overrides(
     )
     root = _root_output_dir(cfg)
     tag = _batch_tag(batch_index, total_batches)
-    cfg["output_dir"] = str(root / "batches" / tag)
+    cfg["output_dir"] = str(root / workflow_config("S5_8_2_country_strategy_map_merge_batches")["batches_subdir"] / tag)
     cfg["country_filter"] = assigned
     cfg["run_reference"] = True
     cfg["_s58_batch"] = {

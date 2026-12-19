@@ -33,7 +33,7 @@ def _load_intake_totals(intake_path, years):
     need_cols = ['M49_Country_Code', 'Indicator'] + [f"Y{y}" for y in years]
     for c in need_cols:
         if c not in df.columns:
-            raise ValueError(f"Intake_constraint 缺少列: {c}")
+            raise ValueError(f"Intake_constraint missing column: {c}")
     if 2020 in years and 'MDER_2006_08_kcal_cap_day' not in df.columns:
         raise ValueError("Intake_constraint ????????? MDER_2006_08_kcal_cap_day")
     df['m49_norm'] = df['M49_Country_Code'].apply(_norm_m49)
@@ -46,7 +46,7 @@ def _load_intake_totals(intake_path, years):
     for key, ind_name in ind_map.items():
         sub = df[df['Indicator'].astype(str).str.strip() == ind_name].copy()
         if sub.empty:
-            raise ValueError(f"Intake_constraint 中找不到 Indicator={ind_name}")
+            raise ValueError(f"Indicator={ind_name} not found in Intake_constraint")
         for y in years:
             col = f"Y{y}"
             if key == 'energy' and y == 2020:
@@ -85,7 +85,7 @@ def _load_nutrition_profile(nut_path):
         df = _read_csv_with_fallback(nut_path)
     df.columns = [str(c).strip() for c in df.columns]
     if 'M49_Country_Code' not in df.columns or 'Element' not in df.columns:
-        raise ValueError("Nutrition_profile 缺少 M49_Country_Code 或 Element 列")
+        raise ValueError("Nutrition_profile missing M49_Country_Code or Element column")
     df['m49_norm'] = df['M49_Country_Code'].apply(_norm_m49)
     df['M49_Country_Code'] = df['m49_norm']
     
@@ -102,27 +102,27 @@ def _load_nutrition_profile(nut_path):
 
 
 def run():
-    intake_path = Path(r"..\..\input\Constraint\Intake_constraint.xlsx")
-    nutrition_path = Path(r"..\..\input\Driver\retired_unused_raw\Nutrition_profile_updated2.csv")
+    intake_path = Path(r"input/Constraint/Intake_constraint.xlsx")
+    nutrition_path = Path(r"input/Driver/retired_unused_raw/Nutrition_profile_updated2.csv")
     output_path = nutrition_path.with_name("Nutrition_profile_rescaled2.xlsx")
 
     years = list(range(2010, 2021))
     scale_year_cols = [f"Y{y}" for y in years]
 
     if not intake_path.exists():
-        raise FileNotFoundError(f"找不到 Intake_constraint: {intake_path}")
+        raise FileNotFoundError(f"Intake_constraint file not found: {intake_path}")
     if not nutrition_path.exists():
-        raise FileNotFoundError(f"找不到 Nutrition_profile: {nutrition_path}")
+        raise FileNotFoundError(f"Nutrition_profile file not found: {nutrition_path}")
 
     intake_long = _load_intake_totals(str(intake_path), years)
     nut_df = _load_nutrition_profile(str(nutrition_path))
 
     year_cols = [c for c in nut_df.columns if isinstance(c, str) and c.startswith('Y') and c[1:].isdigit()]
     if not year_cols:
-        raise ValueError("Nutrition_profile 未找到年份列 (Yxxxx)")
+        raise ValueError("No year columns (Yxxxx) found in Nutrition_profile")
     for col in scale_year_cols:
         if col not in nut_df.columns:
-            raise ValueError(f"Nutrition_profile 缺少列: {col}")
+            raise ValueError(f"Nutrition_profile missing column: {col}")
 
     id_cols = [c for c in nut_df.columns if not (isinstance(c, str) and c.startswith('Y') and c[1:].isdigit())]
     nut_long = nut_df.melt(id_vars=id_cols, value_vars=year_cols, var_name='year', value_name='profile_val')
@@ -226,10 +226,10 @@ def run():
     out_df.to_excel(output_path, index=False)
 
     scaled_pairs = scale_df[scale_df['scale'] != 1.0]
-    print(f"[INFO] 输出: {output_path}")
-    print(f"[INFO] 缩放记录数: {len(scaled_pairs)} (country-nutrient-year)")
+    print(f"[INFO] Output: {output_path}")
+    print(f"[INFO] Scaled record count: {len(scaled_pairs)} (country-nutrient-year)")
     if len(scaled_pairs):
-        print(f"[INFO] 缩放系数示例: {scaled_pairs['scale'].dropna().head(5).tolist()}")
+        print(f"[INFO] Sample scale factors: {scaled_pairs['scale'].dropna().head(5).tolist()}")
 
 
 if __name__ == "__main__":

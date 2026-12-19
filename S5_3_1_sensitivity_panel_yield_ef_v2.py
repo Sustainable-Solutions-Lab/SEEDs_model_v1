@@ -200,20 +200,9 @@ def _parse_pct_range(raw: str) -> Optional[tuple]:
     return (float(vals[0]), float(vals[1]), float(vals[2]))
 
 
-def _make_default_config() -> Dict[str, object]:
-    cfg = copy.deepcopy(base_panel.CONFIG)
-    cfg.setdefault("override_cfg", {})
-    cfg["axis_mode"] = "EL_LA_v2"
-    cfg["el_change_pct_range"] = cfg.get("emission_factor_change_pct_range")
-    cfg["la_change_pct_range"] = cfg.get("yield_change_pct_range")
-    cfg["el_change_pct_values"] = cfg.get("emission_factor_change_pct_values")
-    cfg["la_change_pct_values"] = cfg.get("yield_change_pct_values")
-    if not str(cfg.get("output_dir", "") or "").strip():
-        cfg["output_dir"] = str(base_panel._default_output_base() / "Panel_Yield_EF_v2")
-    return cfg
+from run_settings import workflow_config
 
-
-CONFIG = _make_default_config()
+CONFIG = workflow_config("S5_3_1_sensitivity_panel_yield_ef_v2")
 
 _default_output_base = base_panel._default_output_base
 _resolve_panel_output_root = base_panel._resolve_panel_output_root

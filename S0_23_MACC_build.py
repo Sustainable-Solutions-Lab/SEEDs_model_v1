@@ -7,13 +7,13 @@ import os
 # 1. Paths and configuration
 
 # Input files
-INPUT_FILE = '../../input/Price_Cost/Cost/macc_results_raw_AGRICULTURE.csv'
+INPUT_FILE = 'input/Price_Cost/Cost/macc_results_raw_AGRICULTURE.csv'
 
 # Output file configuration
 # Combined CSV path
-OUTPUT_CSV = '../../input/Price_Cost/Cost/MACC_Final_Data.csv'
+OUTPUT_CSV = 'input/Price_Cost/Cost/MACC_Final_Data.csv'
 # Figure directory, extracted automatically from the file path
-OUTPUT_IMG_PATH_TEMPLATE = '../../input/Price_Cost/Cost/PNG/MACC_Agriculture_Final.png'
+OUTPUT_IMG_PATH_TEMPLATE = 'input/Price_Cost/Cost/PNG/MACC_Agriculture_Final.png'
 
 # Target year must be filtered to prevent duplicate accumulation.
 TARGET_YEAR = 2030 
@@ -74,10 +74,10 @@ ag_mapping_rules = {
     'organic soil': 'Drained organic soils',
     'water table': 'Drained organic soils',
     'burning': 'Burning crop residues',
-    'reforestation': 'De/Reforestation_crop', 
-    'afforestation': 'De/Reforestation_crop',
-    'forest': 'De/Reforestation_crop',
-    'silvopasture': 'De/Reforestation_pasture'
+    'reforestation': 'Reforestation_crop', 
+    'afforestation': 'Reforestation_crop',
+    'forest': 'Reforestation_crop',
+    'silvopasture': 'Reforestation_pasture'
 }
 
 def match_ag_tech(tech_name):
@@ -96,19 +96,19 @@ def match_ag_tech(tech_name):
 
 if __name__ == "__main__":
     # 0. Prepare paths.
-    # Extract PNG directory: '../../input/Price_Cost/Cost/PNG'.
+    # Extract PNG directory: 'input/Price_Cost/Cost/PNG'.
     img_dir = os.path.dirname(OUTPUT_IMG_PATH_TEMPLATE)
     # Extract filename prefix: 'MACC_Agriculture_Final'.
     img_name_prefix = os.path.splitext(os.path.basename(OUTPUT_IMG_PATH_TEMPLATE))[0]
     
     if not os.path.exists(img_dir):
-        print(f"创建图片文件夹: {img_dir}")
+        print(f"Created figure directory: {img_dir}")
         os.makedirs(img_dir)
         
     # 1. Read files.
-    print(f"正在读取文件: {INPUT_FILE}")
+    print(f"Reading file: {INPUT_FILE}")
     if not os.path.exists(INPUT_FILE):
-        raise FileNotFoundError(f"未找到输入文件: {INPUT_FILE}")
+        raise FileNotFoundError(f"Input file not found: {INPUT_FILE}")
         
     df_macc = pd.read_csv(INPUT_FILE)
     
@@ -123,10 +123,10 @@ if __name__ == "__main__":
     
     # 3. Filter years.
     if 'year' in df_macc.columns:
-        print(f"正在筛选年份: {TARGET_YEAR}")
+        print(f"Filtering year: {TARGET_YEAR}")
         df_filtered = df_macc[df_macc['year'] == TARGET_YEAR].copy()
     else:
-        print("警告：未找到 'year' 列，将使用所有数据！")
+        print("Warning: 'year' column not found; using all data.")
         df_filtered = df_macc.copy()
         
     # 4. Match Process.
@@ -134,7 +134,7 @@ if __name__ == "__main__":
     
     # Determine the country column.
     country_col = 'country' if 'country' in df_filtered.columns else 'country_code'
-    print(f"检测到国家列: {country_col}")
+    print(f"Detected country column: {country_col}")
 
     # 5. Generate the combined CSV.
     # Aggregate by country, Process, and Technology.
@@ -149,7 +149,7 @@ if __name__ == "__main__":
     # Calculate cumulative abatement within each country for the CSV.
     macc_all['Cumulative_Reduction'] = macc_all.groupby(country_col)['Reduction_potential'].cumsum()
     
-    print(f"正在保存分国家数据总表至: {OUTPUT_CSV}")
+    print(f"Saving country summary CSV to: {OUTPUT_CSV}")
     macc_all.to_csv(OUTPUT_CSV, index=False)
 
     
@@ -157,7 +157,7 @@ if __name__ == "__main__":
     
     # Get all countries.
     unique_countries = macc_all[country_col].unique()
-    print(f"共检测到 {len(unique_countries)} 个国家，开始批量绘图...")
+    print(f"Detected {len(unique_countries)} countries; starting batch plotting...")
     
     # Use consistent colors across countries.
     all_processes = macc_all['Process'].unique()
@@ -224,7 +224,7 @@ if __name__ == "__main__":
         
         count += 1
         if count % 10 == 0:
-            print(f"已生成 {count} 张图片...")
+            print(f"Generated {count} figures...")
             
-    print(f"\n>>> 全部完成！共生成 {count} 张国家 MACC 图片。")
-    print(f"图片保存路径: {img_dir}/")
+    print(f"\n>>> All done. Generated {count} country MACC figures.")
+    print(f"Figures saved to: {img_dir}/")

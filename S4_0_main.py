@@ -1,7 +1,14 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 from __future__ import annotations
+import sys
+sys.dont_write_bytecode = True
+from config_paths import get_data_path, get_input_base, get_results_base
+from run_settings import settings as get_setting
+from response_identity import write_response_manifest
+import json
 # argparse disabled
 import os
+import re
 import sys
 import traceback
 import logging
@@ -28,7 +35,9 @@ from emission_module_manifest import (
     write_emission_module_manifest,
 )
 from market_balance_diagnostics import build_market_balance_diagnostics
+from luc_response_config import load_response_config
 from model_run_status import (
+    EMISSION_ACTIVITY_VERSION,
     build_artifact_integrity_declaration,
     normalize_solver_status,
     read_run_status,
@@ -38,350 +47,17 @@ from model_run_status import (
 )
 from runtime_data_cache import read_excel_cached, read_csv_cached, read_tabular_cached
 from S1_0_schema import ScenarioConfig, ScenarioData, Node, Universe
+from runtime_run_config import RunConfiguration, emission_reporting_years, filter_emission_years, baseline_configuration_signature
 from feed_product_accounts import build_product_coefficients, stock_feed_multipliers
+from cotton_result_accounts import crop_fields, covered_fields, assert_fertilizer_coverage
 from livestock_reference import reconcile_livestock_reference
 from seed_demand import calibrate_seed_coefficients, assign_seed_coefficients, load_seed_reference_components
-# configuration (edit here instead of CLI)
-CFG = {
-    'run_mode': ' scenario-S30',  # options: 'single' | 'scenario' | 'scenario-<ID>' | 'scenario-[S1, S2, S10]' | 'mc'
-    'base_case': 'BASE_nutrition5',  # baseline scenario id for unit-cost comparison
-    'solve': True,
-    'use_fao_modules': True,
-    'premacc_e0': False,
-    'mc_samples': 10000,
-    'land_carbon_price': 0.0,
-    'intake_indicator': 'energy',  # options: 'energy' | 'protein' | 'fat'
-    'intake_constraint_value_col': 'MIN',  # 'MDER_2006_08_kcal_cap_day' | 'MIN' | 'MEAN'; None uses indicator default
-    'future_last_only': True,  # Set False to include historical and all future years.
-    'lightweight_diagnostic_outputs_enabled': True,  # Write lightweight supply-demand/feed/land checks for all simulations by default.
-    'fast_diagnostic_outputs_enabled': True,  # legacy alias; use lightweight_diagnostic_outputs_enabled first
-    'max_growth_rate': 0.08,  # Annual growth: 6%; approximately 33-fold over 60 years.
-    'max_decline_rate': 0.05,  # Annual decline: 5%.
-    'enable_growth_constraints': True,  # Enable growth rate constraints to prevent order-of-magnitude jumps
-    'enable_decline_constraint': False,  # Enable decline constraints; default off to avoid conflicts with historical anchors.
-    'iis_timeout': 240,  # IIS timeout in seconds; zero disables IIS to avoid stalling on infeasible models.
-    'post_solve_violation_tol': 0.1,  # Unscaled residual tolerance; None disables post-solve check
-    'post_solve_violation_top_n': 200,  # Max number of violations to record
-    # Optimization model options
-    'use_linear_model': True,  # True uses fast linear elasticities without PWL; False uses the full nonlinear/PWL model.
-    'use_regional_aggregation': False,  # Regional aggregation reduces 194 countries to 25 regions and fewer variables.
-    'demand_method': 'nutrition',  # 'elasticity': elastic demand; 'nutrition': nutrition-driven; 'nutrition_band': soft nutrition constraints; 'nutrition_anchor': nutrition baseline plus elastic demand.
-    'nutrition_band_epsilon': 0.05,  # nutrition_band: Qd bounds = (1±epsilon) * profile
-    'nutrition_profile': 'historical',  # 'historical'=Nutrition_profile_recalculated_fromD0_food_demand | 'FAO'=Nutrition_profile_rescaled
-    'nutrition_profile_sheet': 'low_land_new',  # historical workbook sheet used for Ruminate_Cap profile columns
-    'future_residual_demand_mode': 'base',  # 'base': retain baseline non-food/feed uses; 'population_scaled': scale with population; 'off': omit processing/seed/losses/other residual. losses_ratio adjusts the non-seed residual; seed follows domestic production.
-    'residual_base_ratio': 0.8,  # residual_base=(Qd_2020-food_2020-feed_2020)*ratio; 0.9 retains 90% of the baseline residual.
-    # Bioenergy demand is disabled by default to preserve all existing runs.
-    # When enabled, historical crop feedstock demand is removed from FBS
-    # residual demand and future crop feedstock demand enters market balance
-    # as a separate use rather than being counted as food Qd.
-    'bioenergy_enabled': False,
-    'bioenergy_scenario': 'current_policy',
-    # Used by ST_bioenergy_full_run_smoke.py when --layer is omitted:
-    # unit | module_integration | solver_micro | full_regression | all
-    'bioenergy_test_layer': 'full_regression',
-    'bioenergy_historical_feedstock_path': None,
-    'bioenergy_scenario_path': None,
-    'bioenergy_feedstock_parameters_path': None,
-    'bioenergy_resource_constraints_path': None,
-    'bioenergy_require_historical_feedstock_bridge': True,
-    'bioenergy_require_scenario_rows': True,
-    'bioenergy_coproduct_feed_credit_enabled': True,
-    'bioenergy_coproduct_feed_proxy_map': {
-        'ddgs': 'Maize (corn)',
-        'distillers_grains': 'Maize (corn)',
-        'oilseed_meal': 'Soya beans',
-        'soybean_meal': 'Soya beans',
-        'rapeseed_meal': 'Rapeseed',
-        'palm_kernel_meal': 'Oilpalm',
-    },
-    # Current coproduct handoff is in dry-matter tonnes. Until a feed-value
-    # equivalence table is added, the solver treats it as target feed-commodity
-    # tonne-equivalent and records this in the audit output.
-    'bioenergy_coproduct_credit_unit_mode': 'tdm_as_t_equivalent',
-    'bioenergy_coproduct_feed_credit_cap_mode': 'historical_feed_base',
-    'bioenergy_coproduct_feed_credit_cap_multiplier': 1.0,
-    'bioenergy_residue_feed_competition_solver_mode': 'diagnostic_only',
-    # Formal runs are invalid if a required emissions module fails. The
-    # per-run manifest and run_status.json remain available for diagnosis.
-    'emission_module_completeness_required': True,
-    'emission_module_fail_on_required_failure': True,
-    'ruminate_supplement': 'min',  # nutrition + ruminant_reduction: 'full' keeps Y2020 total; 'min' tops up to Intake_constraint; 'none' no supplement + disable Intake_constraint; 'fish' tops up Intake_constraint with Fish, Seafood; 'fish_full' uses Fish to restore Y2020 total
-    'ruminate_cap_profile_strict': False,  # True: raise if requested Ruminate_CapXX / Ruminate_Cap-XX column is missing
-    # Historical maximum production anchoring
-    'enable_hist_max_anchor': True,  # Enable historical maximum production anchor constraints.
-    'hist_max_small_prod_exempt_t': 20.0,  # Only when future_last_only=False: exempt negligible historical country production from anchoring.
-    'hist_max_small_prod_floor_t': 100.0,  # Only when future_last_only=False: raise small historical country production to this floor.
-    # Grassland handling method
-    'grassland_method': 'dynamic',  # 'dynamic' (A, default): optimization expression; 'static' (B): exogenous areas with iteration.
-    'grassland_max_iterations': 50,  # Maximum grassland iterations, only for static iterative mode
-    'grassland_convergence_tolerance': 0.01,  # Grassland convergence threshold, only for static iterative mode
-    'grassland_conversion_penalty': 0,  # true per-ha penalty for pasture/grassland -> cropland (0 disables)
-    'cropland_to_grassland_penalty': 1e-4,  # penalty per ha for crop->grass conversion; higher -> shrink prefers forest
-    # Controls how pasture/grassland -> cropland is ranked in the solver.
-    # 'per_ha_cost' (default): use real per-ha objective costs, i.e.
-    # grassland_conversion_penalty plus direct LUC carbon price/EF when active.
-    # Equal-cost choices are resolved after the primary solve, with Qs/Qd fixed.
-    # 'priority_ranking': legacy behavior; use land_priority_weight_* only as
-    # source-ordering weights, so changing 90 to 99.99 affects results only
-    # when it changes the source ordering against forest/nonforest options.
-    'pasture_to_cropland_cost_mode': 'per_ha_cost',  # 'per_ha_cost' | 'priority_ranking'
-    # Land conversion source allocation:
-    # 'unconstrained' keeps the previous LP behavior: all feasible land sources
-    # are treated symmetrically apart from existing gross-conversion tiebreaks.
-    # 'priority_nonforest_pasture_forest' resolves remaining equal-cost source
-    # choices by minimizing forest conversion, then pasture-to-crop, after
-    # fixing the primary optimum and Qs/Qd in per_ha_cost mode. The legacy
-    # priority_ranking mode retains its explicit weighted objective.
-    'land_conversion_allocation_mode': 'priority_nonforest_pasture_forest',
-    # Per-ha ordering penalty used only by the priority mode. This is a
-    # source-allocation ranking weight, not a carbon price or emission factor:
-    # keep it large enough to dominate ordinary cost tie-breaks, while hard
-    # feasibility constraints still dominate the solve. It also applies in
-    # optimize_luc; use 'unconstrained' or a smaller value for pure EF/carbon
-    # price allocation tests.
-    'land_conversion_priority_penalty_per_ha': 1e6,
-    'land_priority_weight_grassland_to_cropland': 95,
-    'land_priority_weight_forest_to_cropland': 100.0,
-    'land_priority_weight_forest_to_grassland': 100.0,
-    # LUC coupling / optimization mode
-    # Qs_demand: keep the historical post-solve LUC input built from Qs-derived demand deltas.
-    # solver_luc: use the linear solver's country-year actual cropland/pasture/forest state
-    # and land conversion flows as the LUC accounting input (default).
-    # optimize_luc: additionally put a linearized LUC emission term in the solver objective,
-    # then use the same solver land state for post-solve LUC accounting.
-    'luc_coupling_mode': 'optimize_luc',  # 'Qs_demand' | 'solver_luc' | 'optimize_luc'
-    'luc_opt_mode': 'none',  # used only when luc_coupling_mode='optimize_luc'; 'explicit' | 'iterative' | 'none'
-    'luc_iter_max': 50,  # max iterations for luc_opt_mode='iterative'
-    'luc_iter_tol': 0.01,  # convergence tolerance for luc_opt_mode='iterative'
-    'luc_solver_luc_strict_checks': True,  # fail if solver_luc land state cannot satisfy Qs land demand
-    # Historical background gross LUC is an exogenous activity flow inferred
-    # from recent historical LULUCF emissions. It is separate from solver
-    # endogenous land pressure, but it must use the same time path as future
-    # LUC accounting when only the terminal future year is solved.
-    'luc_background_deforestation_enabled': True,
-    'luc_background_deforestation_year': 2020,
-    'luc_background_deforestation_reference_years': [2016, 2017, 2018, 2019, 2020],
-    'luc_background_deforestation_scale': 1.0,
-    # Projection mode for residual historical-background annual LUC activity.
-    # This is a scenario assumption, not the bookkeeping legacy pool itself:
-    # use a decaying path by default so BASE can retain unresolved recent
-    # background pressure without forcing it to continue unchanged to 2080.
-    # 'off': disable this exogenous historical-background flow.
-    # 'constant': keep the recent historical mean annual flow unchanged.
-    # 'linear_decay': linearly decline from 1.0 at the reference anchor year
-    # to luc_background_flow_projection_end_share by end_year, then hold it.
-    # 'exponential_decay': half-life decline from 1.0, bounded below by
-    # luc_background_flow_projection_end_share.
-    'luc_background_flow_projection_mode': 'exponential_decay', # off | constant | linear_decay | exponential_decay
-    'luc_background_flow_projection_end_year': 2080,
-    'luc_background_flow_projection_end_share': 0.25,
-    'luc_background_flow_projection_half_life_years': 30.0,
-    # How projected annual background flows enter a terminal-year solver state:
-    # 'accounting_only': default. Do not pass historical-background flow into
-    # solver production-feasibility terminal land stock; use it only in LUC
-    # carbon accounting below.
-    # 'cumulative': sum annual projected flows from the base year to the
-    # solved target year in terminal land stock (diagnostic; can overconstrain
-    # single-endpoint runs because gross flows are not terminal stock deltas).
-    # 'annual_endpoint': legacy diagnostic behavior; use only the projected
-    # annual flow of the solved model year in the terminal land stock.
-    'luc_background_flow_terminal_state_mode': 'accounting_only', # accounting_only | cumulative | annual_endpoint
-    # How background flows are represented in the LUC carbon accounting input:
-    # 'annual_projection': use projected historical-background emissions
-    # directly for every internal accounting year. This avoids converting
-    # historical emissions to land area and accumulating them again through
-    # the future carbon-pool response.
-    # 'match_luc_path': keep background in the endpoint row and distribute it
-    # with luc_accounting_path_mode; useful for controlled sensitivity tests.
-    # 'endpoint': legacy-style single target-year background row; normally
-    # pair with luc_background_flow_terminal_state_mode='annual_endpoint'.
-    'luc_background_flow_accounting_mode': 'annual_projection', # annual_projection | match_luc_path | endpoint
-    # LUC shifting cultivation
-    # Shifting-cultivation area mode:
-    # 'abs': annual shifting area is total cropland/pasture area divided by
-    # tau_shift; requires absolute area columns and can be large.
-    # 'delta_pos': annual shifting area only follows positive expansion
-    # deltas; safer when only terminal-year future points are solved.
-    'luc_shift_area_mode': 'delta_pos',  # 'abs' | 'delta_pos'
-    # LUC accounting path
-    # The solver may only solve the terminal future year (future_last_only=True).
-    # LUC accounting can still roll carbon pools through an internal annual path
-    # from 2020 to that terminal land state, then keep only requested output years.
-    # Supported path modes:
-    # 'endpoint': legacy; book the whole terminal land transition in target year.
-    # 'linear_to_target': spread the terminal transition evenly by year.
-    # 'front_loaded': most transition happens early; controlled by shape_power.
-    # 'back_loaded': most transition happens late; controlled by shape_power.
-    # 'smoothstep'/'s_curve': slow start and slow finish, faster mid-period.
-    'luc_accounting_path_mode': 'linear_to_target', # endpoint | linear_to_target | front_loaded | back_loaded | smoothstep
-    # Shape power for 'front_loaded' and 'back_loaded'. 1.0 equals linear;
-    # larger values make the timing more concentrated near the selected end.
-    'luc_accounting_path_shape_power': 2.0, # only used for front_loaded/back_loaded
-    'luc_direct_carbon_price': True,  # apply land_carbon_price to LUC objective (area-based)
-    # Land-conversion safeguards for carbon-price runs.
-    # These keep reforestation/natural regeneration tied to real agricultural
-    # land release rather than allowing gross-flow carbon arbitrage.
-    'limit_reforestation_to_released_ag_land': True,
-    'prevent_land_conversion_cycles': True,
-    'reforestation_physical_cap_enabled': True,
-    # Proxy physical cap when no restoration-potential map is available:
-    # country-year forest gain from endogenous cropland/pasture -> forest is
-    # capped at this share of 2020 forest area.
-    'reforestation_max_forest_increase_ratio': 0.50,
-    # Forest process sink is applied only to continuing/existing forest area;
-    # new restored land carbon uptake stays in Ag land abandonment_* pools.
-    'forest_sink_existing_only': True,
-    'clean_solver_land_conversion_cycles_for_luc': True,
-    # Annual market stock limits
-    'max_slack_rate': 0.1,  # Annual shortage/surplus cap as a fraction of total energy demand; 0.1=10%, None=unlimited.
-    'max_shortage_slack_rate': 'inherit',  # 'inherit' uses max_slack_rate; None/'off' leaves shortage unlimited.
-    'max_excess_slack_rate': 'inherit',  # 'inherit' uses max_slack_rate; None/'off' leaves surplus unlimited.
-    'slack_penalty': 1e12,  # Penalty coefficient for shortage/excess (scaled by qty_scale in model)
-    # Optional soft land constraints
-    'land_soft_constraints_enabled': True,  # True allows small land-cap exceedances.
-    'land_soft_constraints_max_over_cap_rate':0.05,  # Allowed excess fraction, e.g. 0.02=2%.
-    'land_soft_constraints_penalty_per_ha': 1e10,  # Penalty per excess hectare
-    'land_delta_anchor_to_available_stock': False,  # True caps the land-delta baseline at calibrated base stocks, avoiding forced production with zero demand.
-    # Calibrate Q/yield or grassland_coef land demand to actual LUH2 2020 stocks.
-    # The solver and LUC share actual land states, preventing base reconciliation from absorbing future transitions.
-    'land_demand_calibration_mode': 'base_stock_capacity',
-    # Global forest target constraint
-    # BASE disables global forest targets by default; enable explicitly through CFG/scenario_params for sensitivity runs.
-    'forest_global_target_enabled': False,
-    # Applies only when forest_global_target_enabled=True and the target enters the solver:
-    # True allows target shortfall/excess slack; False imposes hard equality.
-    'forest_global_target_slack_enabled': False,
-    'forest_global_target_slack_penalty': 1e10,
-    'forest_global_target_slack_max_rate': None,
-    # Domestic supply simulation mode
-    'domestic_supply_simulation_mode': 'hard_equation',  # land_adjustable is disabled; domestic supply is no longer reduced through curtailment.
-    'supply_curtailment_enabled': False,  # Supply curtailment defaults off throughout the model.
-    'supply_curtailment_penalty': 1e10,  # Larger values discourage reducing/shutting domestic supply implied by the supply curve.
-    'zero_price_shutdown_enabled': True,  # True rewrites future supply curves so Pc=0 implies Qs=0 when zero price is allowed, without arbitrary curtailment.
-    'zero_demand_production_shutdown': False,  # Zero local nutrition demand no longer forces Qs=0; Qd=0 still permits exports through net_import.
-    # Production cost switch, disabled by default
-    'disable_production_cost_term': True,  # True removes production costs from the objective; False enables them.
-    'production_cost_weight': 1.0,  # Optional weight when production costs are enabled
-    # Feed-crop feedback loop
-    'feed_crop_link_mode': 'dynamic_constraints',  # None/'off' | 'dynamic_constraints' | 'iterative'
-    'feed_crop_link_max_iter': 50,  # Maximum feed-loop iterations, iterative mode only
-    'feed_crop_link_tol': 0.01,  # Feed-loop convergence threshold, iterative mode only
-    # Feed-demand methodology
-    'feed_requirement_scheme': 'GLEAM',  # 'IPCC' | 'GLEAM'
-    'feed_crop_category': 'GLEAM',  # 'GLEAM': kgDM_per_head_crop_shares allowlist and shares; 'FBS': FBS Feed shares.
-    # Baseline land-cover source
-    'base_land_cover_source': 'FAO',  # 'LUH2' or 'FAO' (sheet name in Land_cover_base_refill.xlsx)
-    'forest_nonneg_ratio': 1.35,  # Baseline forest-area relaxation: 1.0=none; 1.2=20% increase.
-    'cropland_nonforest_expand_ratio': 1.0,  # Other land outside baseline crop/pasture/forest can become cropland; 1.2 adds 20% of baseline cropland without LUC accounting.
-    'pasture_nonforest_expand_ratio': 1.0,  # Other land outside baseline crop/pasture/forest can become pasture; 1.2 adds 20% of baseline pasture without LUC accounting.
-    'forest_area_allocation_mode': 'global_priority',  # Forest allocation: 'uniform' scales all countries proportionally; 'global_priority' sets a global total and favors high forest availability/low supply pressure.
-    # Cross-elasticity term clipping
-    'cross_terms_top_n': 10,  # Maximum cross-price terms; zero disables them. Many terms can make the linear BASE numerically ill-conditioned.
-    'cross_terms_scale': 0.1,  # Cross-price coefficient scaling; inactive when cross_terms_top_n=0.
-    # Price scaling correction
-    'use_relative_price': False,  # True: Pc_rel = Pc / P0_ref
-    'relative_price_bounds': (0.1, 10.0),
-    'price_bounds_mode': 'p0_mult',  # 'absolute' disables price-bound scaling; 'p0_mult' uses P0 times multipliers.
-    'price_bounds_p0_mult': (0.0, 10.0),
-    # Quantity scaling correction
-    'qty_scale': None,  # Scale Qs/Qd by qty_scale: 1e6=million tonnes, 1.0=tonnes, None=no scaling.
-    'land_scale': None,  # Scale land/LUC variables by land_scale: 1e6=million ha, 1.0=ha, None=no scaling.
-    # Regional price wedge
-    # Note: wedge is in the same scale as Pc (absolute or relative depending on use_relative_price)
-    'price_wedge_by_region_comm_year': None,  # None=0 | True=load from Price_wedge.xlsx | dict={(region, commodity, year): wedge}
-    'price_wedge_by_region_comm': None,       # None=0 | True=load from Price_wedge.xlsx | dict={(region, commodity): wedge}
-    'price_wedge_by_region': None,            # None=0 | True=load from Price_wedge.xlsx | dict={region: wedge}
-    # Market clearing / trade mode
-    'market_clearing_mode': 'regional_armington',  # 'country_trade' | 'regional_armington'
-    'armington_trade_base_year': 2020,  # base year for trade volumes
-    'armington_trade_scale': 1.0,  # scale factor for Armington trade slope, >1.0 = more trade, <1.0 = less trade, default=1.0
-    'armington_trade_slack_penalty': 1e10,  # None => use slack_penalty (default 1e6); number => Armington slack penalty (0=free deviation, larger=tighter)
-    'armington_trade_base_scale': 1.0,  # scale factor for Armington base net trade/volume, default=1.0
-    # Trade cap policy
-    # Cap absolute future net imports/exports to prevent shutdown of major baseline producers followed by unlimited imports.
-    # Basic form: abs(net_import[c,item,t]) <= trade_cap_ratio * base_trade_volume[c,item].
-    # For region/global/mix cover, aggregate by cap_key-item and constrain the group's net import sum.
-    'trade_cap_ratio': 10.0,  # Trade cap multiplier: None=disabled, 0=no future net trade, 1=baseline trade volume.
-    'trade_cap_cover': 'mix',  # Cover: country, market region, global, or mix dynamically selected by country-item.
-    # Dynamic ratio formula:
-    # ratio = base + small_weight*small_score + import_weight*ID0 + open_weight*OPEN0 - large_weight*large_score
-    # Clip to [trade_cap_dynamic_ratio_min, trade_cap_dynamic_ratio_max], then apply the cover-level multiplier.
-    # ID0=baseline import dependence (import/Qd); OPEN0=baseline openness ((import+export)/(Qs+Qd)).
-    
-    # Tuning guidance:
-    # If IIS includes trade_cap_region_pos[GLOBAL/region,item,year] for small-producer/importer shortages,
-    # first increase trade_cap_cover_ratio_multiplier_global/region and dynamic_ratio_max,
-    # small_weight/import_weight/open_weight。
-    # If IIS includes trade_cap_region_pos[country,item,year] and domestic land/production cannot meet population growth,
-    # slightly increase country multiplier or dynamic_ratio_min/base; demand growth also receives extra headroom.
-    # If major producers shut down abnormally or import substitution is excessive,
-    # lower country multiplier/dynamic_ratio_max, or raise large_weight/lower large_score_threshold.
-    # If only within-region trade reallocation is too tight, adjust region multiplier before disabling caps.
-    'trade_cap_dynamic_ratio_enabled': True,  # True uses dynamic ratios per cap_key-item; False uses trade_cap_ratio for every cap.
-    'trade_cap_dynamic_ratio_min': 1.8,  # Higher dynamic ratio minimum relaxes all caps, including major baseline producers.
-    'trade_cap_dynamic_ratio_max': 12.0,  # Higher dynamic ratio maximum lets small/import-dependent producers cover shortages more easily.
-    'trade_cap_dynamic_ratio_base': 1.8,  # Dynamic ratio base: starting value for every country-item.
-    'trade_cap_dynamic_ratio_small_weight': 8.0,  # Larger small_score weight raises import caps for small producers.
-    'trade_cap_dynamic_ratio_import_weight': 3.5,  # Larger import-dependence weight allows historical importers more future imports.
-    'trade_cap_dynamic_ratio_open_weight': 2.5,  # Larger openness weight relaxes caps for historically active trading countries/commodities.
-    'trade_cap_dynamic_ratio_large_weight': 3.,  # Larger large_score penalty tightens import caps for major baseline producers.
-    'trade_cap_cover_ratio_multiplier_country': 1.25,  # Higher country multiplier can ease import limits where domestic land is insufficient.
-    'trade_cap_cover_ratio_multiplier_region': 1.45,  # Higher region multiplier permits more within/between-region reallocation.
-    'trade_cap_cover_ratio_multiplier_global': 1.60,  # Higher global multiplier permits more gap-filling imports by small, import-dependent producers.
-    # large_score measures baseline local production importance for mix cover and dynamic-ratio penalties.
-    # large_score = absolute_production_score * (0.75*global_share_score + 0.25*self_sufficiency_score)
-    'trade_cap_mix_large_size_low': 0.004,  # global_share_score starts increasing at 0.4% of global baseline production.
-    'trade_cap_mix_large_size_high': 0.01,  # global_share_score reaches 1 at 1% of global baseline production.
-    'trade_cap_mix_large_prod_low_t': 1e4,  # absolute_production_score starts increasing at 10,000 tonnes of baseline production.
-    'trade_cap_mix_large_prod_high_t': 5e5,  # absolute_production_score reaches 1 at 500,000 tonnes.
-    'trade_cap_mix_large_ssr_low': 0.4,  # self_sufficiency_score starts increasing when baseline Qs/Qd reaches 40%.
-    'trade_cap_mix_large_ssr_high': 0.8,  # self_sufficiency_score reaches 1 at 80%.
-    'trade_cap_mix_large_score_threshold': 0.6,  # In mix mode, large_score at or above this threshold selects country-level caps.
-    # Higher small_score indicates weaker baseline local production and permits more imports for new demand.
-    'trade_cap_mix_small_ssr_low': 0.05,  # Baseline self-sufficiency <=5% generally indicates a small producer.
-    'trade_cap_mix_small_ssr_high': 0.35,  # small_score falls to zero at self-sufficiency >=35%.
-    'trade_cap_mix_small_score_threshold': 0.65,  # In mix mode, small_score above this threshold plus high import dependence makes a global-cap candidate.
-    'trade_cap_mix_small_import_dependency_threshold': 0.2,  # Small producer with baseline import/Qd >=20% selects the global cap.
-    'trade_cap_exempt_all_pairs': False,  # True allowlists all country/region-items, bypassing trade_cap_ratio limits entirely.
-    'trade_min_volume': 0.1,  # t; used when base-year trade is 0 and supply-demand gap is 0
-    'drop_zero_base_nodes': True,  # True drops country-item pairs with baseline Q0=0 and D0=0.
-    'zero_base_min_baseline': 1e-3,  # With drop_zero_base_nodes=False, zero-baseline nodes need a minimum >=1e-3 to avoid filtering.
-    'add_profile_demand_nodes': True,  # Add Qd nodes and relax import caps when nutrition profiles include intake without domestic nodes/production.
-    # A new invocation owns the whole scenario directory. Clearing by default
-    # prevents a failed rerun from exposing CSV files created by an older run.
-    # Batch resume checks run_status/run_id before deciding not to invoke S4.
-    'clean_output_dir': True,
-    # Commodity exclusion/separate projection
-    'exclude_commodities': ['Roundwood', 'Cotton'],
-    # Cost calculation method
-    'cost_calculation_method': 'unit_cost',  # 'MACC': MACC curves; 'unit_cost': specified unit costs; 'off': abatement potential only, without costs.
-    'base_cost_calculation_method': 'off',  # BASE/BASE_* objectives omit abatement costs relative to the baseline.
-    'attach_base_emission_intensities_from_base_case': True,  # Attach e0 intensities from base_case emissions/production.
-    # SSP/driver settings
-    'sspdb_scenario': 'SSP2_v9_130219',
-    'temperature_scenario': 'SSP2-Baseline',
-    # Preserve the prior workbook's effective MODEL, now explicitly and order-independently.
-    'temperature_model': 'WITCH-GLOBIOM',
-    'temperature_model_aggregation': None,
-    'temperature_strict': True,
-    'temperature_region': 'World',
-    'temperature_variable': 'Diagnostics|MAGICC6|Temperature|Global Mean',
-    'debug_level': 0,  # 0=quiet (default), 1=sample debug file, 2=full debug stdout/log.
-    'grassland_coef_verbose_logging': False,  # True prints detailed GRASSLAND_COEF matching diagnostics.
-    # Batch / performance mode
-    'batch_mode': False,  # True enables batch scans, disabling IIS, heavy checks, and frequent logs by default; retain status and core results.
-    'linear_enable_infeasible_iis': True,  # Whether infeasibility writes LP and runs computeIIS
-    'linear_enable_violation_iis': True,  # Whether excessive post-solve violations trigger violation IIS output
-    'linear_enable_output_diagnostics': False,  # Whether to write forest/nutrition/equation diagnostic CSVs
-    'linear_enable_verbose_logging': True,  # Whether to print frequent region/commodity lists and detailed commodity checks
-    'linear_solver_method': None,  # None=Gurobi default; 1=dual simplex; 2=barrier.
-    'linear_solver_threads': None,  # None=Gurobi default; limiting threads can reduce peak memory.
-    # True clears process caches and reloads dict_v3 mappings when main() starts;
-    # useful after editing dict_v3 or Scenario_variable_historical_range without restarting Python.
-    # Default False preserves cache benefits across runs.
-    'refresh_runtime_caches_on_start': False,
-}
+# Run options are resolved once, before loading model inputs.
+from model_response import ModelResponseOptions, resolve_model_options, FOOD_DEMAND_REFERENCE_VERSION
+from response_identity import validate_response_output_identity, select_response_base_reference
+from base_reference_contract import declare_reference_artifacts, reference_content_identity
+
+CFG = get_setting("model")
 
 
 def _resolve_domestic_supply_simulation_mode(cfg_like: Dict[str, Any]) -> Tuple[str, bool, Optional[float]]:
@@ -399,7 +75,7 @@ def _resolve_domestic_supply_simulation_mode(cfg_like: Dict[str, Any]) -> Tuple[
     }
     mode = alias_map.get(raw_mode)
     if mode is None:
-        print(f"[WARN] 未识别 domestic_supply_simulation_mode={raw_mode!r}，回退为 'hard_equation'")
+        print(f"[WARN] Unrecognized domestic_supply_simulation_mode={raw_mode!r}; falling back to 'hard_equation'")
         mode = 'hard_equation'
 
     raw_curtail_enabled = cfg_like.get('supply_curtailment_enabled', False)
@@ -416,13 +92,13 @@ def _resolve_domestic_supply_simulation_mode(cfg_like: Dict[str, Any]) -> Tuple[
         try:
             penalty = float(penalty_raw)
         except Exception:
-            print(f"[WARN] supply_curtailment_penalty={penalty_raw!r} 无法转为 float，回退为 1e10")
+            print(f"[WARN] supply_curtailment_penalty={penalty_raw!r} cannot be converted to float; falling back to 1e10")
             penalty = 1e10
 
     if raw_mode in {'land_adjustable', 'land_adjusted', 'curtailment', 'curtailed', 'import_substitution'}:
-        print(f"[WARN] domestic_supply_simulation_mode={raw_mode!r} 已禁用，强制使用 'hard_equation'")
+        print(f"[WARN] domestic_supply_simulation_mode={raw_mode!r} is disabled; enforcing 'hard_equation'")
     if explicit_curtail_enabled:
-        print("[WARN] supply_curtailment_enabled 已全局禁用，忽略该开关")
+        print("[WARN] supply_curtailment_enabled is globally disabled; ignoring this switch")
     return mode, False, penalty
 from S2_0_load_data import (
     DataPaths,
@@ -446,6 +122,7 @@ from S2_0_load_data import (
     load_prices,
     load_price_wedge,
     load_armington_elasticity,
+    load_armington_source_elasticity,
     FBS_TO_UNIVERSE,
     load_intake_constraint,
     build_nutrition_rhs_for_future,
@@ -570,6 +247,14 @@ def _emission_factor_multiplier_for_gas(
     return _scenario_multiplier_value(multiplier_map, candidates, default=default)
 
 
+_HERD_PROCESS_GASES = {
+    'Enteric fermentation': ('CH4',),
+    'Manure management': ('CH4', 'N2O'),
+    'Manure applied to soils': ('N2O',),
+    'Manure left on pasture': ('N2O',),
+}
+
+
 def _solver_process_emission_multiplier(
     *,
     country: str,
@@ -604,6 +289,8 @@ def _solver_process_emission_multiplier(
         if ghg_name and np.isfinite(value) and value > 0.0:
             gas_components[ghg_name] = gas_components.get(ghg_name, 0.0) + value
 
+    if not gas_components and process == 'Synthetic fertilizers':
+        gas_components['N2O'] = 1.0  # The crop module defines this process as N2O.
     if gas_components:
         component_total = sum(gas_components.values())
         ef_numerator = 0.0
@@ -833,7 +520,7 @@ class MCPrecheckFailed(RuntimeError):
 try:
     from S3_0_ds_emis_mc_full import build_model as build_model  # prefer full model if available
 except Exception as exc:
-    print("无法导入 S3_0_ds_emis_mc_full.build_model，原因如下：", file=sys.stderr)
+    print("Failed to import S3_0_ds_emis_mc_full.build_model; details:", file=sys.stderr)
     print(f"{exc}", file=sys.stderr)
     traceback.print_exc()
     sys.exit(1)
@@ -861,6 +548,7 @@ from S3_2_feed_demand import FeedDemandOutputs, build_feed_demand_from_stock
 from S3_3_bioenergy import (
     BioenergyBundle,
     build_baseline_reconciliation,
+    reconcile_historical_market,
     build_bioenergy_bundle,
     build_bioenergy_postsolve_assessment,
     write_bioenergy_bundle,
@@ -872,17 +560,15 @@ from S4_1_results import summarize_emissions, summarize_emissions_from_detail, s
 from S3_6_scenarios import (
     load_scenarios,
     apply_scenario_to_data,
-    load_mc_specs,
-    draw_mc_to_params,
+    uses_historical_best,
 )
 from gle_emissions_complete import run_livestock_emissions, calculate_stock_from_optimized_production
 from gce_emissions_complete import run_crop_emissions
 from gfire_emission_fixed_module import load_fixed_gfire_emissions, validate_fixed_gfire_coverage
 from gsoil_emission_complete import run_drained_organic_soils_emissions
 from gfish_emission_module_complete import run_fish_emissions
-from config_paths import get_input_base, get_results_base, get_src_base
-paths = DataPaths()
-paths.sspdb_scenario = CFG.get('sspdb_scenario', paths.sspdb_scenario)
+paths = DataPaths(**{key: CFG[key] for key in ("elasticity_xlsx","income_sspdb_xlsx","sspdb_scenario")
+                     if key in CFG})
 item_maps = load_emis_item_mappings(paths.dict_v3_path)
 _ORIGINAL_STDOUT = sys.stdout
 _ORIGINAL_STDERR = sys.stderr
@@ -1019,7 +705,9 @@ def _get_region_label_map(dict_v3_path: Optional[str]) -> Dict[str, str]:
     return region_label_map
 
 
-def _get_static_driver_bundle(paths: DataPaths, universe: Universe) -> Dict[str, Any]:
+def _get_static_driver_bundle(paths: DataPaths, universe: Universe, *,
+                              runtime_cfg: Optional[dict] = None) -> Dict[str, Any]:
+    runtime_cfg = RunConfiguration.capture(CFG).as_dict() if runtime_cfg is None else runtime_cfg
     from S2_0_load_data import (
         load_population_wpp,
         load_nutrient_factors_from_dict_v3,
@@ -1028,13 +716,13 @@ def _get_static_driver_bundle(paths: DataPaths, universe: Universe) -> Dict[str,
     )
 
     cache_key = (
-        str(Path(paths.population_wpp_csv).resolve()) if paths.population_wpp_csv else '',
-        str(Path(paths.intake_constraint_xlsx).resolve()) if paths.intake_constraint_xlsx else '',
-        str(Path(paths.dict_v3_path).resolve()) if paths.dict_v3_path else '',
-        str(Path(paths.income_sspdb_xlsx).resolve()) if paths.income_sspdb_xlsx else '',
-        str(Path(paths.inputs_landuse_csv).resolve()) if paths.inputs_landuse_csv else '',
-        str(CFG.get('intake_indicator', 'energy') or 'energy'),
-        str(CFG.get('intake_constraint_value_col') or ''),
+        _file_cache_signature(paths.population_wpp_csv),
+        _file_cache_signature(paths.intake_constraint_xlsx),
+        _file_cache_signature(paths.dict_v3_path),
+        _file_cache_signature(paths.income_sspdb_xlsx),
+        _file_cache_signature(paths.inputs_landuse_csv),
+        str(runtime_cfg.get('intake_indicator', 'energy') or 'energy'),
+        str(runtime_cfg.get('intake_constraint_value_col') or ''),
         str(paths.sspdb_scenario or ''),
         tuple(int(y) for y in universe.years),
         tuple(str(c) for c in universe.countries),
@@ -1046,12 +734,12 @@ def _get_static_driver_bundle(paths: DataPaths, universe: Universe) -> Dict[str,
     pop_map = load_population_wpp(paths.population_wpp_csv, universe)
     intake_targets = load_intake_targets(
         paths.intake_constraint_xlsx,
-        CFG['intake_indicator'],
-        CFG.get('intake_constraint_value_col'),
+        runtime_cfg['intake_indicator'],
+        runtime_cfg.get('intake_constraint_value_col'),
     )
     nutrient_energy_map = load_nutrient_factors_from_dict_v3(paths.dict_v3_path, 'energy')
     nutrient_protein_map = load_nutrient_factors_from_dict_v3(paths.dict_v3_path, 'protein')
-    nutrient_map = load_nutrient_factors_from_dict_v3(paths.dict_v3_path, CFG['intake_indicator'])
+    nutrient_map = load_nutrient_factors_from_dict_v3(paths.dict_v3_path, runtime_cfg['intake_indicator'])
     inc_mult = load_income_multipliers_from_sspdb(paths.income_sspdb_xlsx, paths.sspdb_scenario, universe)
     land_limits = load_land_area_limits(paths.inputs_landuse_csv)
     land_src_cols: List[str] = []
@@ -1099,8 +787,9 @@ def refresh_runtime_caches(*, reload_dict_relations: bool = True) -> None:
         pass
 
     try:
-        from S3_6_scenarios import _read_scenario_range_sheet
+        from S3_6_scenarios import _read_scenario_range_sheet, _load_historical_best
         _read_scenario_range_sheet.cache_clear()
+        _load_historical_best.cache_clear()
     except Exception:
         pass
 
@@ -1134,7 +823,7 @@ def _is_explicit_land_emission_process(name: Any) -> bool:
         'organic soils',
     ))
 import pickle
-def _load_macc_df(path: str = os.path.join(get_input_base(), 'MACC-Global-US.pkl')) -> pd.DataFrame:
+def _load_macc_df(path: str = get_data_path('macc_global_us_pkl')) -> pd.DataFrame:
     try:
         return pickle.load(open(path, 'rb'))
     except Exception:
@@ -1212,218 +901,9 @@ def _build_coarse_transitions_from_deltas(deltas: Optional[pd.DataFrame],
     return out.groupby(['country', 'iso3', 'year'], as_index=False).sum()
 
 
-def _build_land_transition_frames_from_linear_result(
-    linear_result: Optional[Dict[str, Any]],
-    universe: Any,
-) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    """Build LUC gross transitions and land deltas from solved land conversion vars."""
-    coarse_cols = [
-        'M49_Country_Code', 'country', 'iso3', 'year',
-        'forest_to_cropland', 'forest_to_pasture',
-        'cropland_to_forest', 'pasture_to_forest',
-        'grassland_to_cropland', 'cropland_to_grassland',
-        'cropland_to_othernat', 'pasture_to_othernat',
-    ]
-    delta_cols = [
-        'M49_Country_Code', 'country', 'iso3', 'year',
-        'd_cropland_ha', 'd_grassland_ha', 'd_forest_ha',
-        'nonforest_to_cropland_ha', 'nonforest_to_grassland_ha',
-    ]
-    full_cols = coarse_cols + [
-        'nonforest_to_cropland', 'nonforest_to_grassland',
-        'solver_forest_to_cropland', 'solver_forest_to_pasture',
-        'background_forest_to_cropland', 'background_forest_to_pasture',
-        'background_cropland_to_forest', 'background_pasture_to_forest',
-    ]
-    if not isinstance(linear_result, dict):
-        return pd.DataFrame(columns=coarse_cols), pd.DataFrame(columns=delta_cols), pd.DataFrame(columns=full_cols)
-
-    country_by_m49 = getattr(universe, 'country_by_m49', {}) or {}
-    iso3_by_country = getattr(universe, 'iso3_by_country', {}) or {}
-    m49_by_country = getattr(universe, 'm49_by_country', {}) or {}
-
-    def _meta_for_region(region: Any) -> Tuple[Optional[str], str, str]:
-        region_text = str(region).strip()
-        m49 = _infer_m49_code(region)
-        country = ''
-        if m49:
-            country = str(country_by_m49.get(m49, '') or '').strip()
-        if not country and region_text in m49_by_country:
-            country = region_text
-            m49 = _infer_m49_code(m49_by_country.get(region_text))
-        if not country:
-            country = region_text
-        iso3 = str(iso3_by_country.get(country, '') or '').strip()
-        return m49, country, iso3
-
-    source_map = {
-        'forest_to_cropland': ('forest_to_cropland', 'solver_forest_to_cropland'),
-        'forest_to_grassland': ('forest_to_pasture', 'solver_forest_to_pasture'),
-        'background_forest_to_cropland': ('forest_to_cropland', 'background_forest_to_cropland'),
-        'background_forest_to_grassland': ('forest_to_pasture', 'background_forest_to_pasture'),
-        'background_cropland_to_forest': ('cropland_to_forest', 'background_cropland_to_forest'),
-        'background_grassland_to_forest': ('pasture_to_forest', 'background_pasture_to_forest'),
-        'cropland_to_forest': ('cropland_to_forest', None),
-        'grassland_to_forest': ('pasture_to_forest', None),
-        'grassland_to_cropland': ('grassland_to_cropland', None),
-        'cropland_to_grassland': ('cropland_to_grassland', None),
-        'cropland_to_othernat': ('cropland_to_othernat', None),
-        'grassland_to_othernat': ('pasture_to_othernat', None),
-        'nonforest_to_cropland': ('nonforest_to_cropland', None),
-        'nonforest_to_grassland': ('nonforest_to_grassland', None),
-    }
-    rows_by_key: Dict[Tuple[str, str, str, int], Dict[str, Any]] = {}
-    for result_key, out_spec in source_map.items():
-        out_col, diag_col = out_spec
-        raw_map = linear_result.get(result_key)
-        if not isinstance(raw_map, dict):
-            continue
-        for key, val in raw_map.items():
-            if not isinstance(key, tuple) or len(key) < 2:
-                continue
-            try:
-                area_val = float(val or 0.0)
-                year_val = int(key[1])
-            except Exception:
-                continue
-            if not np.isfinite(area_val) or abs(area_val) <= 0.0:
-                continue
-            m49, country, iso3 = _meta_for_region(key[0])
-            if not m49:
-                continue
-            row_key = (m49, country, iso3, year_val)
-            row = rows_by_key.get(row_key)
-            if row is None:
-                row = {
-                    'M49_Country_Code': m49,
-                    'country': country,
-                    'iso3': iso3,
-                    'year': year_val,
-                }
-                rows_by_key[row_key] = row
-            area_pos = max(area_val, 0.0)
-            row[out_col] = float(row.get(out_col, 0.0) or 0.0) + area_pos
-            if diag_col:
-                row[diag_col] = float(row.get(diag_col, 0.0) or 0.0) + area_pos
-
-    if not rows_by_key:
-        return pd.DataFrame(columns=coarse_cols), pd.DataFrame(columns=delta_cols), pd.DataFrame(columns=full_cols)
-
-    full = pd.DataFrame.from_records(list(rows_by_key.values()))
-    for col in full_cols:
-        if col not in full.columns:
-            full[col] = 0.0 if col not in {'M49_Country_Code', 'country', 'iso3', 'year'} else full.get(col, '')
-    num_cols = [c for c in full_cols if c not in {'M49_Country_Code', 'country', 'iso3', 'year'}]
-    for col in num_cols:
-        full[col] = pd.to_numeric(full[col], errors='coerce').fillna(0.0).clip(lower=0.0)
-    if bool(CFG.get('clean_solver_land_conversion_cycles_for_luc', True)):
-        cycle_removed_ha = 0.0
-        cycle_remapped_ha = 0.0
-
-        def _take_pair(row_idx: Any, from_col: str, to_col: str) -> float:
-            nonlocal cycle_removed_ha
-            amt = min(float(full.at[row_idx, from_col] or 0.0), float(full.at[row_idx, to_col] or 0.0))
-            if amt > 0.0:
-                full.at[row_idx, from_col] = max(0.0, float(full.at[row_idx, from_col] or 0.0) - amt)
-                full.at[row_idx, to_col] = max(0.0, float(full.at[row_idx, to_col] or 0.0) - amt)
-                cycle_removed_ha += 2.0 * amt
-            return amt
-
-        def _remap_forest_bridge(row_idx: Any, ag_to_forest: str, forest_to_ag: str, direct_col: str) -> float:
-            nonlocal cycle_remapped_ha
-            amt = min(float(full.at[row_idx, ag_to_forest] or 0.0), float(full.at[row_idx, forest_to_ag] or 0.0))
-            if amt > 0.0:
-                full.at[row_idx, ag_to_forest] = max(0.0, float(full.at[row_idx, ag_to_forest] or 0.0) - amt)
-                full.at[row_idx, forest_to_ag] = max(0.0, float(full.at[row_idx, forest_to_ag] or 0.0) - amt)
-                full.at[row_idx, direct_col] = float(full.at[row_idx, direct_col] or 0.0) + amt
-                cycle_remapped_ha += amt
-            return amt
-
-        def _net_land_class(row_idx: Any, in_cols: List[str], out_cols: List[str]) -> None:
-            nonlocal cycle_removed_ha
-            in_total = sum(float(full.at[row_idx, c] or 0.0) for c in in_cols)
-            out_total = sum(float(full.at[row_idx, c] or 0.0) for c in out_cols)
-            cancel = min(in_total, out_total)
-            if cancel <= 0.0:
-                return
-            if in_total > 0.0:
-                in_scale = max(0.0, (in_total - cancel) / in_total)
-                for c in in_cols:
-                    full.at[row_idx, c] = float(full.at[row_idx, c] or 0.0) * in_scale
-            if out_total > 0.0:
-                out_scale = max(0.0, (out_total - cancel) / out_total)
-                for c in out_cols:
-                    full.at[row_idx, c] = float(full.at[row_idx, c] or 0.0) * out_scale
-            cycle_removed_ha += 2.0 * cancel
-
-        for row_idx in full.index:
-            # Same-pair forest loops cancel directly.
-            _take_pair(row_idx, 'cropland_to_forest', 'forest_to_cropland')
-            _take_pair(row_idx, 'pasture_to_forest', 'forest_to_pasture')
-            # Forest-mediated crop<->pasture swaps are represented as direct
-            # crop<->grass conversion so LUC accounting does not count a
-            # spurious reforestation+deforestation pair in the same region-year.
-            _remap_forest_bridge(row_idx, 'cropland_to_forest', 'forest_to_pasture', 'cropland_to_grassland')
-            _remap_forest_bridge(row_idx, 'pasture_to_forest', 'forest_to_cropland', 'grassland_to_cropland')
-            # Finally keep only the net in/out direction per agricultural land
-            # class; this is the LP-safe counterpart to pairwise no-cycle
-            # complementarity.
-            _net_land_class(
-                row_idx,
-                ['forest_to_cropland', 'grassland_to_cropland', 'nonforest_to_cropland'],
-                ['cropland_to_forest', 'cropland_to_grassland', 'cropland_to_othernat'],
-            )
-            _net_land_class(
-                row_idx,
-                ['forest_to_pasture', 'cropland_to_grassland', 'nonforest_to_grassland'],
-                ['pasture_to_forest', 'grassland_to_cropland', 'pasture_to_othernat'],
-            )
-        if cycle_removed_ha > 0.0 or cycle_remapped_ha > 0.0:
-            logging.getLogger(__name__).info(
-                "[LUC SOLVER-FLOWS] cleaned same region-year gross conversion cycles: "
-                "removed=%.6g ha remapped_forest_bridge=%.6g ha",
-                cycle_removed_ha,
-                cycle_remapped_ha,
-            )
-    full = full[full_cols].sort_values(['M49_Country_Code', 'year']).reset_index(drop=True)
-
-    coarse = full[coarse_cols].copy()
-    coarse = coarse[
-        (coarse[[
-            'forest_to_cropland', 'forest_to_pasture',
-            'cropland_to_forest', 'pasture_to_forest',
-            'grassland_to_cropland', 'cropland_to_grassland',
-            'cropland_to_othernat', 'pasture_to_othernat',
-        ]].sum(axis=1) > 0)
-    ].reset_index(drop=True)
-
-    deltas = full[['M49_Country_Code', 'country', 'iso3', 'year']].copy()
-    deltas['d_cropland_ha'] = (
-        full['forest_to_cropland']
-        + full['grassland_to_cropland']
-        + full['nonforest_to_cropland']
-        - full['cropland_to_forest']
-        - full['cropland_to_grassland']
-        - full['cropland_to_othernat']
-    )
-    deltas['d_grassland_ha'] = (
-        full['forest_to_pasture']
-        + full['cropland_to_grassland']
-        + full['nonforest_to_grassland']
-        - full['pasture_to_forest']
-        - full['grassland_to_cropland']
-        - full['pasture_to_othernat']
-    )
-    deltas['d_forest_ha'] = (
-        full['cropland_to_forest']
-        + full['pasture_to_forest']
-        - full['forest_to_cropland']
-        - full['forest_to_pasture']
-    )
-    deltas['nonforest_to_cropland_ha'] = full['nonforest_to_cropland']
-    deltas['nonforest_to_grassland_ha'] = full['nonforest_to_grassland']
-    deltas = deltas[delta_cols].sort_values(['M49_Country_Code', 'year']).reset_index(drop=True)
-    return coarse, deltas, full
+def _build_land_transition_frames_from_linear_result(linear_result, universe):
+    from pasture_luc_accounts import build_transition_frames
+    return build_transition_frames(linear_result, universe)
 
 
 def _resolve_luc_coupling_mode(cfg: Dict[str, Any]) -> str:
@@ -1447,33 +927,9 @@ def _resolve_luc_coupling_mode(cfg: Dict[str, Any]) -> str:
 
 
 def _resolve_luc_accounting_path_mode(cfg: Dict[str, Any]) -> str:
-    """Normalize the internal LUC accounting path mode."""
-    raw = str(cfg.get('luc_accounting_path_mode', 'endpoint') or 'endpoint').strip().lower()
-    aliases = {
-        'none': 'endpoint',
-        'off': 'endpoint',
-        'legacy': 'endpoint',
-        'target': 'endpoint',
-        'target_year': 'endpoint',
-        'endpoint': 'endpoint',
-        'single_year': 'endpoint',
-        'linear': 'linear_to_target',
-        'linear_to_target': 'linear_to_target',
-        'annual_linear': 'linear_to_target',
-        'front': 'front_loaded',
-        'early': 'front_loaded',
-        'front_loaded': 'front_loaded',
-        'early_transition': 'front_loaded',
-        'back': 'back_loaded',
-        'late': 'back_loaded',
-        'back_loaded': 'back_loaded',
-        'late_transition': 'back_loaded',
-        'smooth': 'smoothstep',
-        'smoothstep': 'smoothstep',
-        's_curve': 'smoothstep',
-        'scurve': 'smoothstep',
-    }
-    return aliases.get(raw, 'endpoint')
+    """Normalize the prescribed path; misspellings must not select a different scenario."""
+    from luc_conversion_schedule import normalize_path_mode
+    return normalize_path_mode(cfg.get('luc_accounting_path_mode', 'endpoint'))
 
 
 def _resolve_luc_background_terminal_state_mode(cfg: Dict[str, Any]) -> str:
@@ -1523,44 +979,16 @@ def _resolve_luc_background_flow_accounting_mode(cfg: Dict[str, Any]) -> str:
 
 
 def _luc_accounting_progress(x: float, mode: str, power: float) -> float:
-    x = max(0.0, min(1.0, float(x)))
-    p = max(1.0, float(power or 2.0))
-    if mode == 'front_loaded':
-        return 1.0 - (1.0 - x) ** p
-    if mode == 'back_loaded':
-        return x ** p
-    if mode == 'smoothstep':
-        return x * x * (3.0 - 2.0 * x)
-    return x
+    from luc_conversion_schedule import cumulative_progress
+    return cumulative_progress(x, mode, power)
 
 
 def _luc_accounting_year_shares(
-    *,
-    base_year: int,
-    target_year: int,
-    mode: str,
-    power: float,
+    *, base_year: int, target_year: int, mode: str, power: float,
 ) -> List[Tuple[int, float, float]]:
-    """Return [(year, annual_share, cumulative_progress)] for a terminal target."""
-    base_year = int(base_year)
-    target_year = int(target_year)
-    if mode == 'endpoint' or target_year <= base_year + 1:
-        return [(target_year, 1.0, 1.0)]
-    span = max(1, target_year - base_year)
-    rows: List[Tuple[int, float, float]] = []
-    prev = 0.0
-    for year in range(base_year + 1, target_year + 1):
-        x = (year - base_year) / float(span)
-        progress = _luc_accounting_progress(x, mode, power)
-        if year == target_year:
-            progress = 1.0
-        share = max(0.0, progress - prev)
-        rows.append((year, share, progress))
-        prev = progress
-    total = sum(share for _, share, _ in rows)
-    if total > 0.0 and abs(total - 1.0) > 1e-9:
-        rows = [(year, share / total, progress) for year, share, progress in rows]
-    return rows
+    """Use the same area schedule as the optimization carbon coefficients."""
+    from luc_conversion_schedule import year_shares
+    return year_shares(base_year=base_year, target_year=target_year, mode=mode, power=power)
 
 
 def _luc_internal_future_years_for_active_years(
@@ -1569,17 +997,16 @@ def _luc_internal_future_years_for_active_years(
     base_year: int,
 ) -> List[int]:
     """Return annual internal LUC years implied by active model years and path mode."""
-    base_year = int(base_year)
-    future_years = sorted({int(y) for y in active_years if int(y) > base_year})
+    from luc_conversion_schedule import integer_year
+    base_year = integer_year(base_year, 'base_year')
+    future_years = sorted({integer_year(y) for y in active_years if integer_year(y) > base_year})
     if not future_years:
         return []
     mode = _resolve_luc_accounting_path_mode(cfg)
     if mode == 'endpoint' or len(future_years) != 1:
         return future_years
-    try:
-        power = float(cfg.get('luc_accounting_path_shape_power', 2.0) or 2.0)
-    except Exception:
-        power = 2.0
+    from luc_conversion_schedule import shape_power
+    power = shape_power(cfg.get('luc_accounting_path_shape_power', 2.0))
     return [
         int(year)
         for year, _, _ in _luc_accounting_year_shares(
@@ -1603,8 +1030,10 @@ def _expand_luc_endpoint_inputs_for_accounting_path(
     log_fn: Optional[Any] = None,
 ) -> Tuple[pd.DataFrame, pd.DataFrame, List[int], List[int], bool]:
     """Expand a single terminal LUC input year into an internal annual path."""
+    from luc_conversion_schedule import integer_year
+    base_year = integer_year(base_year, 'base_year')
     mode = _resolve_luc_accounting_path_mode(cfg)
-    report_years = sorted({int(y) for y in active_years if int(y) > 0})
+    report_years = sorted({integer_year(y) for y in active_years if integer_year(y) > 0})
     if mode == 'endpoint':
         return (
             luc_area_df.copy() if isinstance(luc_area_df, pd.DataFrame) else pd.DataFrame(),
@@ -1618,10 +1047,13 @@ def _expand_luc_endpoint_inputs_for_accounting_path(
         if callable(log_fn):
             log_fn(msg)
 
+    def _validated_years(values: pd.Series) -> pd.Series:
+        return values.map(lambda value: integer_year(value, 'land-accounting year'))
+
     def _future_years(df: Optional[pd.DataFrame]) -> set:
         if not isinstance(df, pd.DataFrame) or df.empty or 'year' not in df.columns:
             return set()
-        years = pd.to_numeric(df['year'], errors='coerce').dropna().astype(int)
+        years = _validated_years(df['year'])
         return {int(y) for y in years if int(y) > int(base_year)}
 
     endpoint_years = _future_years(luc_area_df) | _future_years(forest_area_df)
@@ -1640,10 +1072,8 @@ def _expand_luc_endpoint_inputs_for_accounting_path(
         )
 
     target_year = int(next(iter(endpoint_years)))
-    try:
-        power = float(cfg.get('luc_accounting_path_shape_power', 2.0) or 2.0)
-    except Exception:
-        power = 2.0
+    from luc_conversion_schedule import shape_power
+    power = shape_power(cfg.get('luc_accounting_path_shape_power', 2.0))
     shares = _luc_accounting_year_shares(
         base_year=int(base_year),
         target_year=target_year,
@@ -1675,6 +1105,8 @@ def _expand_luc_endpoint_inputs_for_accounting_path(
         'pasture_to_othernat_ha', 'grassland_to_othernat_ha',
         'nonforest_to_cropland_ha', 'nonforest_to_grassland_ha',
     }
+    from luc_response_adapter import ALIASES
+    flow_cols.update(alias for names in ALIASES.values() for alias in names)
     abs_cols_by_land = {
         'cropland_abs_ha': 'cropland_ha',
         'cropland_area_ha': 'cropland_ha',
@@ -1714,8 +1146,7 @@ def _expand_luc_endpoint_inputs_for_accounting_path(
         if not isinstance(df, pd.DataFrame) or df.empty or 'year' not in df.columns:
             return pd.DataFrame() if df is None else df.copy()
         work = df.copy()
-        work['year'] = pd.to_numeric(work['year'], errors='coerce')
-        work = work.dropna(subset=['year'])
+        work['year'] = _validated_years(work['year'])
         if work.empty:
             return work
         work['year'] = work['year'].astype(int)
@@ -1732,7 +1163,9 @@ def _expand_luc_endpoint_inputs_for_accounting_path(
                 for col in flow_cols:
                     if col in out.index:
                         val = _num(row.get(col))
-                        out[col] = 0.0 if not np.isfinite(val) else val * share
+                        if not np.isfinite(val):
+                            raise ValueError(f'Nonfinite LUC flow {col} for {m49}/{target_year}')
+                        out[col] = val * share
                 if m49:
                     for abs_col, land_col in abs_cols_by_land.items():
                         base_abs = _base_val(m49, land_col)
@@ -1755,8 +1188,7 @@ def _expand_luc_endpoint_inputs_for_accounting_path(
         if not isinstance(df, pd.DataFrame) or df.empty or 'year' not in df.columns:
             return pd.DataFrame() if df is None else df.copy()
         work = df.copy()
-        work['year'] = pd.to_numeric(work['year'], errors='coerce')
-        work = work.dropna(subset=['year'])
+        work['year'] = _validated_years(work['year'])
         if work.empty:
             return work
         work['year'] = work['year'].astype(int)
@@ -1771,7 +1203,7 @@ def _expand_luc_endpoint_inputs_for_accounting_path(
             target_forest_total = _num(row.get('forest_total_ha')) if 'forest_total_ha' in row.index else target_forest
             base_forest = _base_val(m49, 'forest_ha') if m49 else np.nan
             if not np.isfinite(base_forest):
-                base_forest = target_forest
+                raise ValueError(f'Missing baseline forest for annual carbon path: {m49}')
             for year, _, progress in shares:
                 out = row.copy()
                 out['year'] = int(year)
@@ -1896,7 +1328,7 @@ def _build_background_deforestation_flows_for_solver(
 
     projection_mode_norm = str(projection_mode or 'constant').strip().lower()
     if projection_mode_norm not in {'constant', 'linear_decay', 'exponential_decay', 'off'}:
-        _log(f"[LUC-BG] 未识别 projection_mode={projection_mode!r}，回退为 constant")
+        _log(f"[LUC-BG] Unrecognized projection_mode={projection_mode!r}; falling back to constant")
         projection_mode_norm = 'constant'
     try:
         projection_end_year = int(projection_end_year)
@@ -1922,7 +1354,7 @@ def _build_background_deforestation_flows_for_solver(
     }:
         terminal_state_mode_norm = 'accounting_only'
     if terminal_state_mode_norm not in {'accounting_only', 'cumulative', 'annual_endpoint'}:
-        _log(f"[LUC-BG] 未识别 terminal_state_mode={terminal_state_mode!r}，回退为 accounting_only")
+        _log(f"[LUC-BG] Unrecognized terminal_state_mode={terminal_state_mode!r}; falling back to accounting_only")
         terminal_state_mode_norm = 'accounting_only'
 
     def _projection_factor(future_year: int) -> float:
@@ -1948,14 +1380,17 @@ def _build_background_deforestation_flows_for_solver(
             hist_file=hist_file,
             dict_v3_path=dict_v3_path,
             years=reference_years_valid,
+            normalize_process_labels=False,
         )
     except Exception as exc:
-        _log(f"[LUC-BG] 读取历史背景毁林排放失败: {exc}")
+        _log(f"[LUC-BG] Failed to read historical background deforestation emissions: {exc}")
         return crop_map, grass_map, crop_to_forest_map, grass_to_forest_map, pd.DataFrame(columns=empty_cols)
     if hist_df.empty:
         return crop_map, grass_map, crop_to_forest_map, grass_to_forest_map, pd.DataFrame(columns=empty_cols)
 
-    work = hist_df[hist_df['Process'].isin(['De/Reforestation_crop', 'De/Reforestation_pasture'])].copy()
+    from luc_process_labels import FOREST_CONVERSION_PROCESSES, LEGACY_FOREST_PROCESSES, DIRECTION_LABELS
+    from pasture_luc_accounts import OUT_NAMES
+    work = hist_df[hist_df['Process'].isin(FOREST_CONVERSION_PROCESSES | LEGACY_FOREST_PROCESSES)].copy()
     if work.empty:
         return crop_map, grass_map, crop_to_forest_map, grass_to_forest_map, pd.DataFrame(columns=empty_cols)
     if 'GHG' in work.columns:
@@ -2039,20 +1474,22 @@ def _build_background_deforestation_flows_for_solver(
         m49 = str(getattr(row, 'M49_Country_Code')).strip()
         hist_emis_kt = float(getattr(row, 'hist_emission_kt', 0.0) or 0.0)
         reference_year_count = int(getattr(row, 'reference_year_count', 0) or 0)
-        ef = crop_ef.get(region_key, 0.0) if process == 'De/Reforestation_crop' else pasture_ef.get(region_key, 0.0)
+        ef = crop_ef.get(region_key, 0.0) if process.endswith('_crop') else pasture_ef.get(region_key, 0.0)
         ef = float(ef or 0.0)
         raw_area = abs(hist_emis_kt) * 1000.0 / ef if ef > 0.0 else 0.0
         area = max(0.0, raw_area * scale)
-        if process == 'De/Reforestation_crop':
-            if hist_emis_kt >= 0:
+        is_clearing = (hist_emis_kt >= 0 if process in LEGACY_FOREST_PROCESSES else process.startswith('Deforestation_'))
+        if process.endswith('_crop'):
+            if is_clearing:
                 flow_type, from_land, to_land = 'forest_to_cropland', 'forest', 'cropland'
             else:
                 flow_type, from_land, to_land = 'cropland_to_forest', 'cropland', 'forest'
         else:
-            if hist_emis_kt >= 0:
+            if is_clearing:
                 flow_type, from_land, to_land = 'forest_to_grassland', 'forest', 'pasture'
             else:
                 flow_type, from_land, to_land = 'grassland_to_forest', 'pasture', 'forest'
+        process = DIRECTION_LABELS[OUT_NAMES[flow_type]][0]
         area_by_region_flow[(region_key, flow_type)] = area_by_region_flow.get((region_key, flow_type), 0.0) + area
         rows.append({
             'M49_Country_Code': m49,
@@ -2162,7 +1599,7 @@ def _build_background_deforestation_flows_for_solver(
             out_dir.mkdir(parents=True, exist_ok=True)
             diag.to_csv(out_dir / "luc_background_deforestation_flows.csv", index=False, encoding='utf-8-sig')
         except Exception as exc:
-            _log(f"[LUC-BG] 保存背景毁林诊断失败: {exc}")
+            _log(f"[LUC-BG] Failed to save background deforestation diagnostics: {exc}")
 
     _log(
         "[LUC-BG] background gross flows from historical emissions: "
@@ -2271,7 +1708,8 @@ def _build_luc_background_direct_emissions(background_diag_df: Optional[pd.DataF
         if not m49:
             continue
         process = str(row.get('Process', '') or '').strip()
-        if process not in {'De/Reforestation_crop', 'De/Reforestation_pasture'}:
+        from luc_process_labels import FOREST_CONVERSION_PROCESSES, LEGACY_FOREST_PROCESSES, ITEM_BY_PROCESS
+        if process not in FOREST_CONVERSION_PROCESSES | LEGACY_FOREST_PROCESSES:
             continue
         try:
             year = int(row.get('year'))
@@ -2311,7 +1749,7 @@ def _build_luc_background_direct_emissions(background_diag_df: Optional[pd.DataF
             'M49_Country_Code': m49,
             'year': year,
             'Process': process,
-            'Item': f"{process} historical background",
+            'Item': ITEM_BY_PROCESS.get(process, f"{process} historical background"),
             'GHG': 'CO2',
             'value': value_kt,
             'luc_source': 'historical_background_direct',
@@ -2403,8 +1841,9 @@ def _log_luc_deforestation_path_check(
         return
     first_year = int(future_years[0])
     last_year = int(future_years[-1])
-    processes = ['De/Reforestation_crop', 'De/Reforestation_pasture']
-    log_fn("[LUC PATH CHECK] 基期-首个未来记账年-最后记账年排放诊断（国家层面，商品分配前）")
+    from luc_process_labels import FOREST_CONVERSION_PROCESSES
+    processes = sorted(FOREST_CONVERSION_PROCESSES)
+    log_fn("[LUC PATH CHECK] Base - first future - last future accounting year emissions diagnostics (country level, pre-commodity allocation)")
     log_fn(
         f"[LUC PATH CHECK] base_year={int(base_year)}, "
         f"first_internal_future_year={first_year}, last_internal_future_year={last_year}"
@@ -2418,9 +1857,9 @@ def _log_luc_deforestation_path_check(
         first_comp_txt = ', '.join(f"{k}={v:,.0f}" for k, v in sorted(first_comp.items())) or 'none'
         last_comp_txt = ', '.join(f"{k}={v:,.0f}" for k, v in sorted(last_comp.items())) or 'none'
         log_fn(f"[LUC PATH CHECK] {process}")
-        log_fn(f"  基期历史排放({int(base_year)}): {base_val:,.0f} kt CO2")
-        log_fn(f"  首个未来记账年({first_year}): {first_val:,.0f} kt CO2 | components: {first_comp_txt}")
-        log_fn(f"  最后未来记账年({last_year}): {last_val:,.0f} kt CO2 | components: {last_comp_txt}")
+        log_fn(f"  Base-year historical emissions ({int(base_year)}): {base_val:,.0f} kt CO2")
+        log_fn(f"  First future accounting year ({first_year}): {first_val:,.0f} kt CO2 | components: {first_comp_txt}")
+        log_fn(f"  Last future accounting year ({last_year}): {last_val:,.0f} kt CO2 | components: {last_comp_txt}")
         log_fn(
             "  ratios: "
             f"first/base={_format_luc_ratio(first_val, base_val)}, "
@@ -2457,7 +1896,7 @@ def _strip_background_from_luc_endpoint_rows(luc_area_df: Optional[pd.DataFrame]
         out[col] = pd.to_numeric(out[col], errors='coerce').fillna(0.0).clip(lower=0.0)
     out['d_cropland_net_ha'] = out['forest_to_cropland'] - out['cropland_to_forest']
     out['d_grassland_net_ha'] = out['forest_to_pasture'] - out['pasture_to_forest']
-    out['d_forest_net_ha'] = -(out['d_cropland_net_ha'] + out['d_grassland_net_ha'])
+    out['d_forest_net_ha'] = out.get('nonforest_to_forest', 0.) - out['d_cropland_net_ha'] - out['d_grassland_net_ha']
     out['cropland_ha'] = out['d_cropland_net_ha']
     out['grassland_ha'] = out['d_grassland_net_ha']
     out['forest_ha'] = out['d_forest_net_ha']
@@ -2677,10 +2116,35 @@ def _build_solver_luc_consistency_checks(
         except Exception:
             grass_extra_ratio = 0.0
 
+        conserved_buffer = bool(linear_result.get('other_natural_land_buffer_enabled', False))
+        national_land = _result_map_by_m49('national_land_area_ha') if conserved_buffer else {}
+        other_land = {}
+        if conserved_buffer:
+            for (region, year), area in linear_result.get('other_land_actual_by_region_year', {}).items():
+                m49, _, _ = _solver_region_meta(region, universe)
+                other_land[m49, int(year)] = float(area)
         total_rows = []
+        conservation_rows = []
+        nonnegative_rows = []
+        missing_stock_rows = 0
         for row in state.itertuples(index=False):
             m49 = _infer_m49_code(getattr(row, 'M49_Country_Code', None))
             if not m49:
+                continue
+            stocks = [float(getattr(row, col)) for col in ('cropland_ha', 'grassland_ha', 'forest_ha')]
+            if conserved_buffer:
+                national = national_land.get(m49)
+                other = other_land.get((m49, int(row.year)))
+                if national is None or other is None or not np.isfinite([national, other, *stocks]).all() or national < 0:
+                    missing_stock_rows += 1
+                    continue
+                # The solver's four-stock system includes other natural land.
+                # Its conversions change C+G+F without changing national area.
+                # Never use the retired three-stock expansion allowance here.
+                tol = max(1.0, abs(national) * 1e-7)
+                total_rows.append(max(0.0, sum(stocks) - national - tol))
+                conservation_rows.append(max(0.0, abs(sum(stocks) + other - national) - tol))
+                nonnegative_rows.append(max(0.0, -min(*stocks, other) - tol))
                 continue
             allowed = (
                 base_crop.get(m49, 0.0)
@@ -2696,12 +2160,33 @@ def _build_solver_luc_consistency_checks(
         rows.append({
             'check': 'solver_land_total_within_available_stock',
             'year': '',
-            'ok': bool(max_total_violation <= 0.0),
+            'ok': bool(max_total_violation <= 0.0 and missing_stock_rows == 0),
             'rows_checked': int(len(total_rows)),
             'violating_rows': int(sum(1 for v in total_rows if v > 0.0)),
             'max_violation_ha': float(max_total_violation),
-            'detail': 'cropland+pasture+forest <= base crop+pasture+forest plus configured nonforest expansion allowance',
+            'detail': ('cropland+pasture+forest <= national land area; other natural land is explicitly conserved'
+                       if conserved_buffer else 'cropland+pasture+forest <= base crop+pasture+forest plus configured nonforest expansion allowance'),
         })
+        if conserved_buffer:
+            rows.append({
+                'check': 'solver_other_land_state_complete', 'year': '',
+                'ok': missing_stock_rows == 0, 'rows_checked': len(state),
+                'violating_rows': missing_stock_rows, 'max_violation_ha': 0.0,
+                'detail': 'each country-period requires finite national area and actual other natural land',
+            })
+            for name, violations, detail in [
+                ('solver_land_total_conservation', conservation_rows,
+                 'cropland+pasture+forest+other natural land equals national land area in every period'),
+                ('solver_land_stocks_nonnegative', nonnegative_rows,
+                 'all four actual land stocks are nonnegative'),
+            ]:
+                rows.append({
+                    'check': name, 'year': '',
+                    'ok': missing_stock_rows == 0 and not any(v > 0 for v in violations),
+                    'rows_checked': len(violations),
+                    'violating_rows': missing_stock_rows + sum(v > 0 for v in violations),
+                    'max_violation_ha': max(violations, default=0.0), 'detail': detail,
+                })
 
     if isinstance(demand_land_df, pd.DataFrame) and not demand_land_df.empty:
         demand_cols = {'M49_Country_Code', 'year', 'crop_area_need_ha', 'grass_area_need_ha'}
@@ -3143,106 +2628,22 @@ def _quick_emissions_total_2080(emission_detail_df: Optional[pd.DataFrame],
                                 target_year: int = 2080,
                                 dict_v3_path: Optional[str] = None) -> Tuple[float, float]:
     """Return (total_kt, total_gt) CO2eq for target_year from detail + FAO outputs."""
-    try:
-        detail_df = _quick_global_emissions_detail_2080(
-            emission_detail_df,
-            fao_results,
-            target_year=int(target_year),
-            baseline_year=None,
-            dict_v3_path=dict_v3_path,
-        )
-        if isinstance(detail_df, pd.DataFrame) and not detail_df.empty and 'co2eq_kt' in detail_df.columns:
-            if 'row_type' in detail_df.columns:
-                detail_df = detail_df[detail_df['row_type'].astype(str).ne('co2eq_summary')].copy()
-            total_kt = float(pd.to_numeric(detail_df['co2eq_kt'], errors='coerce').fillna(0.0).sum())
-            return total_kt, total_kt * 1e-6
-    except Exception:
-        pass
-
-    rows: List[pd.DataFrame] = []
-    gwp = {'CO2': 1.0, 'CO2EQ': 1.0, 'CO2E': 1.0, 'CH4': 27.2, 'N2O': 273.0}
-
-    def _coerce_year(df: pd.DataFrame) -> Optional[str]:
-        for c in df.columns:
-            if str(c).strip().lower() in ('year', 'yr'):
-                return c
-        return None
-
-    def _append_long(df: pd.DataFrame) -> None:
-        if df is None or df.empty:
-            return
-        year_col = _coerce_year(df)
-        if not year_col:
-            return
-        tmp = df.copy()
-        tmp[year_col] = pd.to_numeric(tmp[year_col], errors='coerce')
-        tmp = tmp[tmp[year_col] == target_year]
-        if tmp.empty:
-            return
-        if 'GHG' in tmp.columns and 'value' in tmp.columns:
-            out = tmp[[year_col, 'GHG', 'value']].copy()
-            out = out.rename(columns={year_col: 'year'})
-            rows.append(out)
-
-    def _append_wide(df: pd.DataFrame) -> None:
-        if df is None or df.empty:
-            return
-        year_col = _coerce_year(df)
-        if not year_col:
-            return
-        tmp = df.copy()
-        tmp[year_col] = pd.to_numeric(tmp[year_col], errors='coerce')
-        tmp = tmp[tmp[year_col] == target_year]
-        if tmp.empty:
-            return
-        cols = {str(c).lower(): c for c in tmp.columns}
-        for gas in ('ch4', 'n2o', 'co2'):
-            col = cols.get(f'{gas}_kt') or cols.get(gas)
-            if col is None:
-                continue
-            out = tmp[[year_col, col]].copy()
-            out = out.rename(columns={year_col: 'year', col: 'value'})
-            out['GHG'] = gas.upper()
-            rows.append(out)
-
-    def _append_any(df: pd.DataFrame) -> None:
-        if df is None or df.empty:
-            return
-        if 'GHG' in df.columns and 'value' in df.columns:
-            _append_long(df)
-        else:
-            _append_wide(df)
-
-    _append_any(emission_detail_df)
-
-    if isinstance(fao_results, dict):
-        for mod in fao_results.values():
-            if isinstance(mod, pd.DataFrame):
-                _append_any(mod)
-            elif isinstance(mod, list):
-                for item in mod:
-                    if isinstance(item, pd.DataFrame):
-                        _append_any(item)
-                    elif isinstance(item, dict):
-                        for df in item.values():
-                            if isinstance(df, pd.DataFrame):
-                                _append_any(df)
-            elif isinstance(mod, dict):
-                for df in mod.values():
-                    if isinstance(df, pd.DataFrame):
-                        _append_any(df)
-
-    if not rows:
+    # The detailed ledger is the single source for this total. Never mask a
+    # malformed/missing emission value by falling back to an unvalidated sum.
+    detail_df = _quick_global_emissions_detail_2080(
+        emission_detail_df, fao_results, target_year=int(target_year),
+        baseline_year=None, dict_v3_path=dict_v3_path)
+    if not isinstance(detail_df, pd.DataFrame) or detail_df.empty:
         return float('nan'), float('nan')
-    combined = pd.concat(rows, ignore_index=True)
-    combined['GHG'] = combined['GHG'].astype(str).str.upper()
-    combined['GHG'] = combined['GHG'].replace({'CO2EQ': 'CO2', 'CO2E': 'CO2'})
-    combined['value'] = pd.to_numeric(combined['value'], errors='coerce')
-    combined = combined[np.isfinite(combined['value'])]
-    combined['gwp'] = combined['GHG'].map(gwp).fillna(1.0)
-    total_kt = float((combined['value'] * combined['gwp']).sum())
-    total_gt = total_kt * 1e-6
-    return total_kt, total_gt
+    if 'row_type' in detail_df.columns:
+        detail_df = detail_df[detail_df['row_type'].astype(str).ne('co2eq_summary')]
+    values = pd.to_numeric(detail_df['co2eq_kt'], errors='coerce')
+    if not np.isfinite(values).all():
+        raise ValueError('Emission summary contains nonfinite CO2eq values')
+    total_kt = float(values.sum())
+    if not np.isfinite(total_kt):
+        raise ValueError('Emission summary overflows its finite CO2eq domain')
+    return total_kt, total_kt * 1e-6
 
 
 def _quick_global_emissions_detail_2080(emission_detail_df: Optional[pd.DataFrame],
@@ -3295,6 +2696,8 @@ def _quick_global_emissions_detail_2080(emission_detail_df: Optional[pd.DataFram
             tmp = df.copy()
             tmp[year_col] = pd.to_numeric(tmp[year_col], errors='coerce')
             tmp = tmp[tmp[year_col] == int(year_value)]
+            if 'row_type' in tmp.columns:
+                tmp = tmp[tmp['row_type'].astype(str).ne('co2eq_summary')]
             if tmp.empty:
                 return
             process_col = _pick_col(tmp, ['Process', 'process'])
@@ -3319,6 +2722,8 @@ def _quick_global_emissions_detail_2080(emission_detail_df: Optional[pd.DataFram
             tmp = df.copy()
             tmp[year_col] = pd.to_numeric(tmp[year_col], errors='coerce')
             tmp = tmp[tmp[year_col] == int(year_value)]
+            if 'row_type' in tmp.columns:
+                tmp = tmp[tmp['row_type'].astype(str).ne('co2eq_summary')]
             if tmp.empty:
                 return
             process_col = _pick_col(tmp, ['Process', 'process'])
@@ -3375,18 +2780,22 @@ def _quick_global_emissions_detail_2080(emission_detail_df: Optional[pd.DataFram
         combined['Process'] = combined['Process'].astype(str).str.strip().replace({'': 'Unknown'})
         combined['Item'] = combined['Item'].astype(str).str.strip().replace({'': 'All Items'})
         combined['emissions_kt'] = pd.to_numeric(combined['emissions_kt'], errors='coerce')
-        combined = combined[np.isfinite(combined['emissions_kt'])].copy()
-        if combined.empty:
-            return pd.DataFrame()
-        dedupe_cols = ['year', '_identity', 'source_module', 'Process', 'Item', 'GHG', 'emissions_kt']
-        combined = combined.drop_duplicates(subset=[c for c in dedupe_cols if c in combined.columns]).copy()
         if valid_m49_codes and '_identity' in combined.columns:
             identity_norm = combined['_identity'].map(lambda x: _infer_m49_code(x) or '')
             is_m49_like = identity_norm.astype(str).str.startswith("'")
             combined = combined.loc[(~is_m49_like) | identity_norm.isin(valid_m49_codes)].copy()
             if combined.empty:
                 return pd.DataFrame()
-        combined['co2eq_kt'] = combined['emissions_kt'] * combined['GHG'].map(gwp).fillna(1.0)
+        invalid = ~np.isfinite(combined['emissions_kt']) | ~combined['GHG'].isin(gwp)
+        if invalid.any():
+            sample = combined.loc[invalid, ['year','_identity','source_module','Process','Item','GHG','emissions_kt']].head(5)
+            raise ValueError('Invalid emissions in selected reporting scope: '
+                             + sample.to_json(orient='records',force_ascii=False))
+        dedupe_cols = ['year', '_identity', 'source_module', 'Process', 'Item', 'GHG', 'emissions_kt']
+        combined = combined.drop_duplicates(subset=dedupe_cols).copy()
+        combined['co2eq_kt'] = combined['emissions_kt'] * combined['GHG'].map(gwp)
+        if not np.isfinite(combined['co2eq_kt']).all():
+            raise ValueError('Emission GWP conversion overflows its finite CO2eq domain')
         combined = combined.groupby(
             ['year', 'source_module', 'Process', 'Item', 'GHG'],
             as_index=False,
@@ -3580,7 +2989,7 @@ def _drop_model_rows_covered_by_fao_modules(
     *,
     log_fn=None,
 ) -> Optional[pd.DataFrame]:
-    """Remove MODEL CO2e fallback rows only where an explicit row exists."""
+    """Give an explicit FAO process account priority over a MODEL fallback."""
     if not isinstance(emission_detail_df, pd.DataFrame) or emission_detail_df.empty:
         return emission_detail_df
     if not isinstance(fao_results, dict) or not fao_results:
@@ -3619,17 +3028,19 @@ def _drop_model_rows_covered_by_fao_modules(
         index=emission_detail_df.index,
         dtype=bool,
     )
-    overlap_mask = covered & ghg_norm.isin({'CO2E', 'CO2EQ'})
+    fallback = ghg_norm.isin({'CO2E', 'CO2EQ'})
+    if 'emission_basis' in emission_detail_df:
+        fallback |= emission_detail_df['emission_basis'].eq('model_fallback')
+    overlap_mask = covered & fallback
     if not overlap_mask.any():
         return emission_detail_df
 
     dropped = emission_detail_df.loc[overlap_mask].copy()
-    dropped_total = pd.to_numeric(dropped.get('value'), errors='coerce').fillna(0.0).sum()
     sample_proc = sorted(dropped['Process'].astype(str).str.strip().dropna().unique().tolist())[:12]
     if callable(log_fn):
         log_fn(
-            "[MODEL-EMIS] drop MODEL CO2e rows with exact FAO/GLE/GCE/GFISH coverage: "
-            f"rows={int(overlap_mask.sum())}, total={dropped_total:.6g}, "
+            "[MODEL-EMIS] drop model fallback rows with exact FAO module coverage: "
+            f"rows={int(overlap_mask.sum())}, "
             f"coverage_keys={len(fao_coverage)}, processes={sample_proc}"
         )
     return emission_detail_df.loc[~overlap_mask].copy()
@@ -3643,7 +3054,8 @@ def _write_fast_emission_outputs(outdir: Path,
                                  dict_v3_path: Optional[str] = None,
                                  run_id: Optional[str] = None,
                                  scenario_id: Optional[str] = None,
-                                 log_fn=None) -> Tuple[Path, Optional[Path]]:
+                                 log_fn=None,
+                                 summary_sink: Optional[dict] = None) -> Tuple[Path, Optional[Path]]:
     """Write lightweight fast-emission outputs and return their paths."""
     emis_dir = outdir / "Emis"
     emis_dir.mkdir(parents=True, exist_ok=True)
@@ -3687,6 +3099,11 @@ def _write_fast_emission_outputs(outdir: Path,
         global_detail_df.to_csv(global_detail_path, index=False, encoding="utf-8-sig")
         if callable(log_fn):
             log_fn(f"[FAST-EMIS] wrote {global_detail_path}")
+    if summary_sink is not None:
+        summary_sink.update(run_id=str(run_id or ""), scenario_id=str(scenario_id or ""),
+                            target_year=int(target_year),
+                            emissions_fast_summary=fast_df.copy(deep=True),
+                            emissions_fast_global_detail=global_detail_df.copy(deep=True))
     return fast_path, global_detail_path
 
 
@@ -3754,8 +3171,11 @@ def _write_required_fast_emission_outputs(
     run_id: str,
     scenario_id: str,
     log_fn=None,
+    summary_sink: Optional[dict] = None,
 ) -> Tuple[Path, Optional[Path]]:
     """Write one complete, current-run fast-output generation or fail closed."""
+    if summary_sink is not None:
+        summary_sink.clear()
     _remove_fast_emission_outputs(outdir, log_fn=log_fn)
     try:
         paths = _write_fast_emission_outputs(
@@ -3767,6 +3187,7 @@ def _write_required_fast_emission_outputs(
             run_id=run_id,
             scenario_id=scenario_id,
             log_fn=log_fn,
+            **({"summary_sink": summary_sink} if summary_sink is not None else {}),
         )
         _validate_fast_emission_outputs(
             outdir,
@@ -3775,6 +3196,8 @@ def _write_required_fast_emission_outputs(
         )
         return paths
     except Exception:
+        if summary_sink is not None:
+            summary_sink.clear()
         try:
             _remove_fast_emission_outputs(outdir, log_fn=log_fn)
         except Exception as cleanup_exc:
@@ -3800,6 +3223,48 @@ _EMISSION_SUMMARY_NATURAL_KEYS = {
         "GHG",
     ),
 }
+
+
+def _reconcile_emission_summary(
+    summaries: Dict[str, pd.DataFrame],
+    fast_detail: pd.DataFrame,
+    *,
+    target_year: int,
+) -> pd.DataFrame:
+    """Compare every exported aggregation level against its raw source ledger."""
+    raw = fast_detail.loc[
+        fast_detail['row_type'].eq('source_gas')
+        & fast_detail['year'].eq(int(target_year))
+    ].copy()
+    if raw.empty:
+        raise ValueError('Emission reconciliation requires nonempty source emissions')
+    raw['_all'] = 'All'
+    rows = []
+    year_col = f'Y{int(target_year)}'
+    for table, keys in (
+        ('by_ctry_proc_comm', ['Process', 'Item']),
+        ('by_ctry_proc', ['Process']),
+        ('by_ctry', ['_all']),
+    ):
+        source = raw.groupby(keys, dropna=False)['co2eq_kt'].sum().rename('source_co2eq_kt')
+        frame = summaries[table]
+        frame = frame.loc[frame['GHG'].eq('CO2eq')].copy()
+        frame['_all'] = 'All'
+        global_mask = frame['M49_Country_Code'].map(_normalize_emission_coverage_m49).eq('000')
+        for scope, selected in [('country_sum', ~global_mask), ('global_rows', global_mask)]:
+            actual = frame.loc[selected].groupby(keys, dropna=False)[year_col].sum().rename('summary_co2eq_kt')
+            check = pd.concat([source, actual], axis=1).fillna(0.)
+            check['residual_kt'] = check['summary_co2eq_kt'] - check['source_co2eq_kt']
+            check['tolerance_kt'] = 1e-6 + 1e-10 * check['source_co2eq_kt'].abs()
+            check['passed'] = (
+                np.isfinite(check['source_co2eq_kt'])
+                & np.isfinite(check['summary_co2eq_kt'])
+                & check['residual_kt'].abs().le(check['tolerance_kt'])
+            )
+            check['table'] = table
+            check['scope'] = scope
+            rows.append(check.reset_index())
+    return pd.concat(rows, ignore_index=True, sort=False).drop(columns=['_all'], errors='ignore')
 
 
 def _assert_emission_summary_natural_keys_unique(
@@ -3940,7 +3405,7 @@ def _write_realized_ruminant_intake_share(
     energy_map: Optional[Dict[str, float]] = None,
     log_fn=None,
 ) -> Optional[Path]:
-    """Write solved ruminant-source food intake share from Qd diagnostics."""
+    """Write solved ruminant food shares from explicit human-food accounts."""
     if not isinstance(var, dict):
         return None
     qd_block = var.get("Qd") or {}
@@ -4031,9 +3496,13 @@ def _write_realized_ruminant_intake_share(
         cat2_val = str(cat2.get(commodity, "") or "").strip().lower()
         if "non" in cat2_val:
             continue
-        qd_t = _var_value_to_float(raw_val)
-        if qd_t is None or not np.isfinite(qd_t) or qd_t <= 0:
+        total_use_t = _var_value_to_float(raw_val)
+        if total_use_t is None or not np.isfinite(total_use_t) or total_use_t <= 0:
             continue
+        if not (float(intake_factors.get(commodity, 0.) or 0.) > 0 or float(energy.get(commodity, 0.) or 0.) > 0):
+            continue
+        from human_food_reporting import human_food_quantity
+        qd_t, food_basis = human_food_quantity(var, key)
         intake_per_ton = float(intake_factors.get(commodity, 0.0) or 0.0)
         intake_amount = qd_t * intake_per_ton if np.isfinite(intake_per_ton) and intake_per_ton > 0 else 0.0
         kcal_per_ton = float(energy.get(commodity, 0.0) or 0.0)
@@ -4053,6 +3522,9 @@ def _write_realized_ruminant_intake_share(
                 "commodity": commodity,
                 "year": year_val,
                 "demand_t": qd_t,
+                "total_use_Qd_t": total_use_t,
+                "human_food_account_basis": food_basis,
+                "food_allocation_basis": (var.get('food_account_metadata') or {}).get('allocation_basis', 'direct'),
                 "intake_indicator": intake_indicator_norm,
                 "intake_unit": intake_unit,
                 "intake_factor_per_ton": intake_per_ton,
@@ -4266,6 +3738,7 @@ def _write_lightweight_diagnostic_outputs(
                     qd=linear_result.get("Qd", {}),
                     net_import=linear_result.get("net_import", {}),
                     bioenergy=linear_result.get("bioenergy_crop_demand", {}),
+                    primary_surplus=linear_result.get("primary_product_surplus", {}),
                     shortage=linear_result.get("shortage", {}),
                     excess=linear_result.get("excess", {}),
                     hist_end_year=hist_end_year,
@@ -4664,78 +4137,58 @@ def _patch_summary_outputs_with_land_market_context(
             log_fn(f"[DEMAND-DIAG] wrote {diag_path}")
 
 
-def _build_fast_model_emission_detail(data: ScenarioData,
-                                      var: Dict[str, Dict]) -> pd.DataFrame:
-    """Build only the MODEL-side emissions detail needed by fast_emis_only."""
-    qs_block = var.get('Qs') or {}
-    emis_block = var.get('E') or {}
-    if not isinstance(qs_block, dict):
-        qs_block = {}
-    if not isinstance(emis_block, dict):
-        emis_block = {}
-
-    def _var_value(raw: Any, default: float = np.nan) -> float:
-        try:
-            if raw is None:
-                return default
-            if hasattr(raw, 'X'):
-                out = float(raw.X)
-            else:
-                out = float(raw)
-            return out if np.isfinite(out) else default
-        except Exception:
-            return default
-
-    rows: List[Dict[str, Any]] = []
-    for node in getattr(data, 'nodes', []) or []:
-        e0_map = getattr(node, 'e0_by_proc', {}) or {}
-        if not e0_map:
+def _build_model_emission_detail(data: ScenarioData, var: Dict[str, Dict],
+                                 years: Optional[List[int]] = None, *, base_year: Optional[int] = None,
+                                 zero_supply_pairs: frozenset | set = frozenset()) -> pd.DataFrame:
+    """Allocate non-land MODEL emissions to processes using the physical production account."""
+    if base_year is None:
+        base_year = getattr(getattr(data, 'config', None), 'years_hist_end', 2020)
+    quantities = var.get('Qs', {})
+    emissions = var.get('E', {})
+    keep_years = None if years is None else set(years)
+    rows = []
+    for node in data.nodes:
+        if keep_years is not None and node.year not in keep_years:
+            continue
+        if (getattr(node, 'meta', None) or {}).get('no_independent_resident_herd'):
+            code = getattr(node, 'm49', '') or _infer_m49_code(node.country)
+            for process, gases in _HERD_PROCESS_GASES.items():
+                rows.extend((code, code, node.country, node.year, node.commodity, process, gas, 0.)
+                            for gas in gases)
+        intensities = {str(process).strip(): float(value)
+                       for process, value in (getattr(node, 'e0_by_proc', None) or {}).items()
+                       if not _is_explicit_land_emission_process(process) and pd.notna(value) and value != 0}
+        if not intensities:
+            continue
+        supply = _emission_production_quantity(node, quantities, base_year=base_year,
+                                               zero_supply_pairs=zero_supply_pairs)
+        if pd.isna(supply) or supply == 0:
             continue
         key = (node.country, node.commodity, node.year)
-        supply = _var_value(qs_block.get(key), default=_var_value(getattr(node, 'Q0', 0.0), default=0.0))
-        if not np.isfinite(supply) or supply < 0:
-            supply = max(_var_value(getattr(node, 'Q0', 0.0), default=0.0), 0.0)
-        emis_total = _var_value(emis_block.get(key), default=np.nan)
+        total = emissions.get(key)
+        raw = {process: intensity * supply for process, intensity in intensities.items()}
+        positive_total = sum(value for value in raw.values() if value > 0.)
+        scale = 1.
+        if total is not None and positive_total > 0.:
+            total = float(getattr(total, 'X', total))
+            if not np.isfinite(total):
+                raise ValueError(f"Nonfinite solved emissions for {key}: {total}")
+            scale = total / positive_total
+        m49 = getattr(node, 'm49', '') or _infer_m49_code(node.country)
+        for process, value in raw.items():
+            adjusted = value * scale
+            if not np.isfinite(adjusted):
+                raise ValueError(f"Nonfinite {process} emissions for {key}: {adjusted}")
+            if adjusted != 0.:
+                gas, mass = ('N2O', adjusted / 273.) if process == 'Synthetic fertilizers' else ('CO2e', adjusted)
+                rows.append((m49, m49, node.country, node.year, node.commodity, process, gas, mass))
+    # Keep the legacy M49 column as well as the common key used by the FAO and fire accounts.
+    return pd.DataFrame(rows, columns=['M49', 'M49_Country_Code', 'Country', 'year', 'Item',
+                                       'Process', 'GHG', 'value']).assign(emission_basis='model_fallback')
 
-        proc_emis: Dict[str, float] = {}
-        base_total = 0.0
-        for proc, intensity in e0_map.items():
-            proc_name = str(proc).strip()
-            if _is_explicit_land_emission_process(proc_name):
-                continue
-            try:
-                val = float(intensity) * float(supply)
-            except Exception:
-                continue
-            if not np.isfinite(val) or val == 0.0:
-                continue
-            proc_emis[proc_name] = val
-            if val > 0.0:
-                base_total += val
-        if not proc_emis:
-            continue
 
-        scale = 1.0
-        if np.isfinite(emis_total) and base_total > 0.0:
-            scale = float(emis_total) / base_total
-
-        for proc_name, raw_val in proc_emis.items():
-            adj_val = raw_val * scale if base_total > 0.0 else raw_val
-            if not np.isfinite(adj_val) or adj_val == 0.0:
-                continue
-            rows.append({
-                'M49': getattr(node, 'm49', ''),
-                'Country': str(getattr(node, 'country', '') or ''),
-                'year': int(getattr(node, 'year', 0) or 0),
-                'Item': str(getattr(node, 'commodity', '') or ''),
-                'Process': proc_name,
-                'GHG': 'CO2e',
-                'value': float(adj_val),
-            })
-
-    if not rows:
-        return pd.DataFrame(columns=['M49', 'Country', 'year', 'Item', 'Process', 'GHG', 'value'])
-    return pd.DataFrame(rows)
+# Existing analysis callers use the fast reporter name for year-filtered model details.
+_build_fast_model_emission_detail = _build_model_emission_detail
 
 
 def _aggregate_country_comm_year_dict(data_map: Optional[Dict[Tuple[str, str, int], float]],
@@ -5009,7 +4462,8 @@ def _build_feed_override_from_qs(qs_by_country: Dict[Tuple[str, str, int], float
                                  ] = None,
                                  scenario_params: Optional[Dict] = None,
                                  dict_v3_path: str,
-                                 log_fn: Optional[Any] = None) -> Dict[Tuple[str, str, int], float]:
+                                 log_fn: Optional[Any] = None,
+                                 runtime_cfg: Optional[dict] = None) -> Dict[Tuple[str, str, int], float]:
     def _log(msg: str) -> None:
         if log_fn:
             try:
@@ -5031,7 +4485,7 @@ def _build_feed_override_from_qs(qs_by_country: Dict[Tuple[str, str, int], float
             qty = float(val or 0.0)
         except Exception:
             continue
-        if qty <= 0:
+        if qty < 0:
             continue
         rows.append({
             'M49_Country_Code': country,
@@ -5048,6 +4502,15 @@ def _build_feed_override_from_qs(qs_by_country: Dict[Tuple[str, str, int], float
     prod_df = prod_df.dropna(subset=['year', 'production_t'])
     if prod_df.empty:
         return {}
+
+    if (getattr(paths,'pasture_feed_input_mode','verified')=='verified'
+            and getattr(paths,'dmi_reference_mode',None)=='prepared_2020'):
+        out=build_feed_demand_from_stock(stock_df=pd.DataFrame(), production_df=prod_df,
+            universe=universe,maps=item_maps,paths=paths,years=years,
+            scenario_params=scenario_params or {'dm_conversion_multiplier':conversion_multiplier or {}},
+            feed_efficiency=feed_efficiency)
+        return {(str(r.country),str(r.commodity),int(r.year)):float(r.feed_t)
+                for r in out.crop_feed_demand.itertuples(index=False)}
 
     try:
         emis_to_faostat: Dict[str, str] = {}
@@ -5066,9 +4529,9 @@ def _build_feed_override_from_qs(qs_by_country: Dict[Tuple[str, str, int], float
         stock_df = calculate_stock_from_optimized_production(
             production_df=prod_df,
             years=years,
-            gle_params_path=os.path.join(get_src_base(), 'GLE_parameters.xlsx'),
+            gle_params_path=get_data_path('gle_parameters_xlsx'),
             hist_production_path=paths.production_faostat_csv,
-            hist_emissions_path=os.path.join(get_input_base(), 'Emission', 'Emissions_livestock_dairy_split.csv'),
+            hist_emissions_path=get_data_path('emissions_livestock_dairy_split_csv'),
             hist_manure_stock_path=paths.livestock_patterns_csv,
             dict_v3_path=dict_v3_path,
             universe=universe,
@@ -5092,7 +4555,7 @@ def _build_feed_override_from_qs(qs_by_country: Dict[Tuple[str, str, int], float
             paths=paths,
             years=years,
             conversion_multiplier=conversion_multiplier,
-            feed_requirement_scheme=CFG.get('feed_requirement_scheme'),
+            feed_requirement_scheme=(CFG if runtime_cfg is None else runtime_cfg).get('feed_requirement_scheme'),
         )
     except Exception as exc:
         _log(f"[FEED-LINK] build_feed_demand_from_stock failed: {exc}")
@@ -5224,7 +4687,7 @@ def _build_component_share_lookup_from_demand_composition(
     dict_v3_path: str,
     elements: set,
 ) -> Dict[Tuple[str, str], float]:
-    comp_path = Path(get_input_base()) / "Production_Trade" / "Demand_composition.xlsx"
+    comp_path = Path(get_data_path('demand_composition'))
     if not comp_path.exists():
         return {}
     try:
@@ -5301,6 +4764,7 @@ def _build_future_residual_demand_map(
     residual_base_ratio: float = 1.0,
     bioenergy_base_by_country_comm: Optional[Dict[Tuple[str, str], float]] = None,
     reference_audit: Optional[List[Dict[str, Any]]] = None,
+    scenario_audit: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[Tuple[str, str, int], float]:
     mode = _normalize_future_residual_demand_mode(mode)
     if mode == "off":
@@ -5316,33 +4780,16 @@ def _build_future_residual_demand_map(
         residual_ratio = 1.0
     residual_ratio = max(0.0, residual_ratio)
 
-    comp_map: Dict[Tuple[str, str], Tuple[float, float]] = {}
-    if isinstance(fbs_components_hist, pd.DataFrame) and not fbs_components_hist.empty:
-        comp = fbs_components_hist.copy()
-        required = {"country", "year", "commodity"}
-        if required.issubset(comp.columns):
-            for col in ["food_t", "feed_t"]:
-                if col not in comp.columns:
-                    comp[col] = 0.0
-                comp[col] = pd.to_numeric(comp[col], errors="coerce").fillna(0.0)
-            comp["year"] = pd.to_numeric(comp["year"], errors="coerce")
-            comp = comp.dropna(subset=["country", "year", "commodity"])
-            comp["year"] = comp["year"].astype(int)
-            comp = comp[comp["year"] == int(hist_end_year)]
-            comp = comp.groupby(["country", "commodity"], as_index=False)[["food_t", "feed_t"]].sum()
-            for r in comp.itertuples(index=False):
-                comp_map[(str(r.country), str(r.commodity))] = (float(r.food_t), float(r.feed_t))
-
-    seed_share_lookup = _build_component_share_lookup_from_demand_composition(
-        universe=universe,
-        maps=maps,
-        dict_v3_path=dict_v3_path,
-        elements={"seed"},
-    )
-    seed_raw = {}
-    if isinstance(fbs_components_hist, pd.DataFrame) and 'seed_t' in fbs_components_hist:
-        seed_raw = fbs_components_hist.loc[fbs_components_hist['year'].eq(hist_end_year)].groupby(
-            ['country', 'commodity'])['seed_t'].sum().to_dict()
+    from commodity_reference import reference_nonfood
+    from item_dictionary import load_item_dictionary
+    dictionary=load_item_dictionary(dict_v3_path)
+    mapped_food=set(dictionary.unique_aliases('demand').values())
+    comp_map={}
+    if fbs_components_hist is not None and not fbs_components_hist.empty:
+        base=fbs_components_hist.loc[fbs_components_hist.year.eq(hist_end_year)]
+        if base.duplicated(['country','commodity']).any():
+            raise ValueError('Duplicate shared FBS reference account')
+        comp_map=base.set_index(['country','commodity']).to_dict('index')
     out: Dict[Tuple[str, str, int], float] = {}
     base_nodes = [n for n in nodes if int(getattr(n, "year", -1) or -1) == int(hist_end_year)]
     for n in base_nodes:
@@ -5356,35 +4803,32 @@ def _build_future_residual_demand_map(
             d0 = 0.0
         if d0 <= 0.0:
             continue
-        food_base, feed_base = comp_map.get((country, commodity), (0.0, 0.0))
-        bioenergy_base = max(
-            0.0,
-            float((bioenergy_base_by_country_comm or {}).get((country, commodity), 0.0) or 0.0),
-        )
-        residual_base_raw = max(
-            0.0,
-            d0 - max(0.0, food_base) - max(0.0, feed_base) - bioenergy_base,
-        )
-        residual_base = residual_base_raw * residual_ratio
-        m49 = _infer_m49_code(country) or _infer_m49_code(getattr(n, "m49", None)) or country
-        country_name = universe.country_by_m49.get(m49) or None
-        base_seed_share = float(seed_share_lookup.get((m49, commodity), 0.0) or 0.0)
-        base_seed_share = max(0.0, min(1.0 - 1e-9, base_seed_share))
-        # B03: remove unscaled historical seed from the residual exactly once.
-        # The seed coefficient is calibrated separately, before any 0.8 factor.
-        seed_qty = max(0.0, float((getattr(n, 'meta', {}) or {}).get('seed_reference_t',
-            seed_raw.get((country, commodity), d0 * base_seed_share))))
-        # losses_ratio / waste_reduction now acts on the whole non-seed residual block:
-        # processing + industrial + losses + other uses = residual_t - seed_t.
-        # Dynamic seed is added by the solver as alpha_seed * domestic production.
-        adjustable_residual_qty = max(0.0, residual_base - seed_qty)
+        if commodity not in mapped_food:
+            continue
+        source_row=comp_map.get((country,commodity))
+        if source_row is None:
+            # A feed-only entry has no FBS food/residual account; a positive
+            # observed D0 must never silently become 100% residual.
+            if (getattr(n,'meta',{}) or {}).get('feed_only_entry'):
+                continue
+            raise ValueError(f'Missing shared FBS reference for positive D0: {country}/{commodity}')
+        bioenergy_base=max(0.,float((bioenergy_base_by_country_comm or {}).get((country,commodity),0.) or 0.))
+        raw_nonfood,unclassified=reference_nonfood(source_row,bioenergy_t=bioenergy_base)
+        seed_qty=float(source_row['seed_t'])
+        adjustable_residual_qty=raw_nonfood*residual_ratio
+        recorded_losses=float(source_row['losses_t'])
+        m49=_infer_m49_code(country) or country
+        country_name=universe.country_by_m49.get(m49) or None
         if reference_audit is not None:
             reference_audit.append(dict(country=country,commodity=commodity,year=hist_end_year,
-                raw_residual_t=residual_base_raw,scaled_residual_t=residual_base,
-                unscaled_seed_t=seed_qty,nonseed_residual_t=adjustable_residual_qty,
-                seed_exceeds_scaled_residual=seed_qty>residual_base+1e-6,
-                seed_excess_t=max(0.,seed_qty-residual_base)))
-        adjustable_residual_share = max(0.0, min(1.0 - 1e-9, adjustable_residual_qty / d0)) if d0 > 0 else 0.0
+                food_t=source_row['food_t'],feed_t=source_row['feed_t'],unscaled_seed_t=seed_qty,
+                raw_nonseed_nonfood_t=raw_nonfood,nonseed_residual_t=adjustable_residual_qty,
+                recorded_losses_t=recorded_losses,
+                unclassified_use_t=unclassified,bioenergy_t=bioenergy_base,
+                source_dsq_t=source_row.get('domestic_supply_t'),model_D0_t=d0,
+                use_minus_dsq_t=source_row.get('use_minus_dsq_t'),account_version=source_row.get('account_version')))
+        reference_use=float(source_row['use_total_t'])
+        adjustable_residual_share=adjustable_residual_qty/reference_use if reference_use>0 else 0.
         pop_base = None
         if population_by_country_year:
             pop_base = population_by_country_year.get((country, int(hist_end_year)))
@@ -5420,13 +4864,34 @@ def _build_future_residual_demand_map(
                     losses_ratio_by=losses_ratio_by,
                     waste_reduction_by=waste_reduction_by,
                 )
-            if delta is not None:
-                final_adjustable_share = max(0.0, min(1.0 - 1e-9, adjustable_residual_share + float(delta)))
-                if adjustable_residual_share > 0.0:
-                    adjustable_qty = adjustable_residual_qty * final_adjustable_share / adjustable_residual_share
-                else:
-                    adjustable_qty = d0 * final_adjustable_share
+            if delta is not None and delta != 0.0:
+                if not np.isfinite(recorded_losses) or recorded_losses < 0.0:
+                    raise ValueError(f'Loss scenario requires identified FBS losses: {country}/{commodity}')
+                if recorded_losses > raw_nonfood + 1e-6:
+                    raise ValueError(f'Bioenergy allocation overlaps recorded FBS losses: {country}/{commodity}')
+                # Processing and other uses remain productive uses. A loss
+                # scenario changes only the loss share of the same reference
+                # total; it cannot remove crushing inputs or unknown uses.
+                scaled_losses = recorded_losses * residual_ratio
+                nonloss_residual = max(0.0, raw_nonfood - recorded_losses) * residual_ratio
+                loss_share = scaled_losses / reference_use if reference_use > 0.0 else 0.0
+                final_loss_share = max(0.0, min(1.0 - 1e-9, loss_share + delta))
+                adjustable_qty = nonloss_residual + reference_use * final_loss_share
             residual_future = max(0.0, adjustable_qty) * scale
+            if scenario_audit is not None:
+                legacy_qty = adjustable_residual_qty
+                if delta is not None:
+                    legacy_share = max(0.0, min(1.0 - 1e-9, adjustable_residual_share + delta))
+                    legacy_qty = reference_use * legacy_share
+                scenario_audit.append(dict(country=country, commodity=commodity, year=year,
+                    reference_use_t=reference_use, raw_nonseed_nonfood_t=raw_nonfood,
+                    recorded_losses_t=recorded_losses, residual_base_ratio=residual_ratio,
+                    population_scale=scale, loss_share_delta=delta,
+                    nonloss_residual_t=(raw_nonfood-recorded_losses)*residual_ratio*scale,
+                    scenario_losses_t=(adjustable_qty-(raw_nonfood-recorded_losses)*residual_ratio)*scale,
+                    residual_t=residual_future, legacy_all_residual_loss_t=legacy_qty*scale,
+                    difference_t=residual_future-legacy_qty*scale,
+                    policy='loss_delta_applies_only_to_recorded_FBS_losses'))
             if residual_future > 1e-9:
                 out[(country, commodity, year)] = out.get((country, commodity, year), 0.0) + float(residual_future)
     return out
@@ -5468,10 +4933,12 @@ def _add_bioenergy_demand_nodes(
     trade_cap_exempt_pairs: Optional[set],
     use_regional: bool,
     dict_v3_path: str,
+    processing_markets: Optional[set] = None,
 ) -> Dict[str, int]:
     """Add import-capable nodes for biomass demand removed by zero-base filtering."""
     stats = {"added_nodes": 0, "trade_exempt_added": 0, "skipped_invalid": 0}
-    if not demand_map:
+    processing_markets = processing_markets or set()
+    if not demand_map and not processing_markets:
         return stats
     existing = {
         (str(n.country), str(n.commodity), int(n.year))
@@ -5479,7 +4946,9 @@ def _add_bioenergy_demand_nodes(
     }
     valid_countries = set(universe.countries)
     valid_commodities = set(universe.commodities)
-    for (country, commodity, year), value in demand_map.items():
+    entries = dict.fromkeys(sorted(processing_markets), 0.)
+    entries.update(demand_map or {})
+    for (country, commodity, year), value in entries.items():
         try:
             quantity = float(value or 0.0)
             year_int = int(year)
@@ -5487,7 +4956,7 @@ def _add_bioenergy_demand_nodes(
             stats["skipped_invalid"] += 1
             continue
         key = (str(country), str(commodity), year_int)
-        if quantity <= 0.0 or key in existing:
+        if key in existing or (quantity <= 0.0 and key not in processing_markets):
             continue
         if key[0] not in valid_countries or key[1] not in valid_commodities:
             stats["skipped_invalid"] += 1
@@ -5557,6 +5026,8 @@ def _build_bioenergy_feed_credit_solver_maps(
         "target_feed_commodity",
         "target_scope",
         "coproduct_feed_credit_tdm",
+        "uncapped_solver_credit_t",
+        "historical_ceiling_t",
         "solver_credit_t",
         "solver_status",
         "unit_mode",
@@ -5590,14 +5061,28 @@ def _build_bioenergy_feed_credit_solver_maps(
         coproduct = str(row.get("coproduct_feed_commodity", "")).strip()
         model_commodity = str(row.get("model_commodity", "")).strip()
         candidates: List[str] = []
-        mapped = proxy.get(coproduct.lower())
-        if mapped:
-            candidates.append(mapped)
-        if model_commodity:
-            candidates.append(model_commodity)
+        source_contract_raw = row.get('source_contract', '')
+        source_contract = str(source_contract_raw or '') if pd.notna(source_contract_raw) else ''
+        if source_contract and source_contract != 'bioenergy_joint_coproduct_v1':
+            raise ValueError('Unknown coproduct source contract; refusing a legacy unit fallback')
+        joint_process = source_contract == 'bioenergy_joint_coproduct_v1'
+        if joint_process:
+            target_exact = str(row.get('target_feed_commodity', '')).strip()
+            if target_exact not in valid_commodities:
+                raise ValueError('Source-pinned coproduct target is outside model commodity universe')
+            candidates.append(target_exact)
+        else:
+            mapped = proxy.get(coproduct.lower())
+            if mapped:
+                candidates.append(mapped)
+            if model_commodity:
+                candidates.append(model_commodity)
         target = next((cand for cand in candidates if cand in valid_commodities), "")
         status = "applied_to_feed_solver"
-        solver_credit_t = credit_tdm
+        coefficient = float(row.get('solver_credit_t_per_tdm', np.nan)) if joint_process else 1.
+        if not np.isfinite(coefficient) or coefficient < 0:
+            raise ValueError('Source-pinned coproduct replacement coefficient is invalid')
+        solver_credit_t = credit_tdm * coefficient
         if not can_apply:
             status = "feed_link_off_or_credit_disabled"
             solver_credit_t = 0.0
@@ -5615,12 +5100,14 @@ def _build_bioenergy_feed_credit_solver_maps(
             "target_feed_commodity": target,
             "target_scope": "regional" if use_regional else "country",
             "coproduct_feed_credit_tdm": credit_tdm,
+            "uncapped_solver_credit_t": solver_credit_t,
+            "historical_ceiling_t": np.nan,
             "solver_credit_t": solver_credit_t,
             "solver_status": status,
-            "unit_mode": unit_mode,
+            "unit_mode": 'source_pinned_t_target_as_fed_per_t_coproduct_DM' if joint_process else unit_mode,
             "notes": (
-                "Co-product dry-matter credit is applied as target feed commodity "
-                "tonne-equivalent; replace with feed-value-equivalence factors when available."
+                "Joint-process output above fixed inventory; source-pinned substitution checked for DM, energy and protein."
+                if joint_process else "Co-product dry-matter credit is applied as target feed commodity tonne-equivalent; replace with feed-value-equivalence factors when available."
             ),
         })
 
@@ -5638,6 +5125,7 @@ def _build_bioenergy_feed_credit_solver_maps(
                 cap = np.inf
                 if cap_mode in {"historical_feed_base", "historical", "feed_base"}:
                     cap = max(0.0, float(cap_lookup.get((country, target), 0.0) or 0.0)) * cap_multiplier
+                    audit_tmp.loc[idx, "historical_ceiling_t"] = cap
                 applied_total = min(raw_total, cap) if np.isfinite(cap) else raw_total
                 scale = applied_total / raw_total if raw_total > 0.0 else 0.0
                 audit_tmp.loc[idx, "solver_credit_t"] = pd.to_numeric(
@@ -5785,6 +5273,12 @@ def _build_bioenergy_land_balance_audit(
     rows: List[Dict[str, Any]] = []
     if isinstance(land_handoff, pd.DataFrame) and not land_handoff.empty:
         work = land_handoff.copy()
+        # Source capacities repeat on carrier rows; only allocated row shares
+        # can be summed in a regional/country physical land audit.
+        for target,allocated in [('eligible_land_area_ha','allocated_eligible_land_ha'),
+                                 ('energy_crop_area_target_ha','allocated_cropland_target_ha')]:
+            if allocated in work:
+                work[target] = work[allocated]
         work["year"] = pd.to_numeric(work.get("year"), errors="coerce")
         for col in numeric_cols:
             work[col] = pd.to_numeric(work.get(col), errors="coerce").fillna(0.0)
@@ -5881,6 +5375,19 @@ def _build_bioenergy_land_balance_audit(
                 continue
             if np.isfinite(val_f) and val_f > 0.0:
                 _ensure_row(region, year)["solver_energy_crop_land_requirement_ha"] = val_f
+
+    # Reference stocks are keyed by country/region, while future areas use
+    # (region, year). Repeat the unchanged reference for each reported year.
+    for out_col in ("solver_base_cropland_area_ha", "solver_base_grassland_area_ha",
+                    "solver_base_forest_area_ha"):
+        reference_by_country = {
+            (_solver_region_meta(str(region), universe)[0] or str(region)): float(value)
+            for region, value in map_specs[out_col].items()
+            if not isinstance(region, tuple)
+        }
+        for (country, _year), row in by_key.items():
+            if country in reference_by_country:
+                row[out_col] = reference_by_country[country]
 
     out = pd.DataFrame(list(by_key.values()))
     if out.empty:
@@ -6034,6 +5541,11 @@ def _build_var_wrappers_from_country_result(country_result: Dict[str, Any],
         var['Qs'] = {(i, j, t): VarWrapper(val) for (i, j, t), val in country_result['Qs'].items() if val is not None}
     if 'Qd' in country_result:
         var['Qd'] = {(i, j, t): VarWrapper(val) for (i, j, t), val in country_result['Qd'].items() if val is not None}
+    for account in ('human_food_demand', 'feed_demand', 'seed_demand', 'other_nonfood_demand', 'feed_credit', 'primary_product_surplus'):
+        if isinstance(country_result.get(account), dict):
+            var[account] = {key: VarWrapper(value) for key, value in country_result[account].items() if value is not None}
+    if isinstance(country_result.get('food_account_metadata'), dict):
+        var['food_account_metadata'] = dict(country_result['food_account_metadata'])
     if 'Eij' in country_result:
         var['E'] = {(i, j, t): VarWrapper(val) for (i, j, t), val in country_result['Eij'].items() if val is not None}
     if 'Cij' in country_result:
@@ -6311,7 +5823,9 @@ def _ruminate_cap_profile_pct(reduction_rate: Any, *, profile_sheet: Any = None)
     if rate is None:
         return None
     if _is_low_land_new_profile_sheet(profile_sheet):
-        return int(round(max(0.0, min(1.0, float(rate))) * 100.0))
+        # Negative workbook rates reduce selected reference foods. Positive
+        # low_land_new values and explicit Cap columns specify absolute shares.
+        return None if rate < 0 else int(round(rate * 100.0))
     if rate == 0:
         return None
     if rate < 0:
@@ -6335,7 +5849,7 @@ def _apply_ruminant_reduction_profile(df: pd.DataFrame,
     group_cols = [country_col, "Element"]
     item_series = df["Item"].astype(str).str.strip()
     element_series = df["Element"].astype(str).str.strip()
-    base_vals = pd.to_numeric(df[base_col], errors="coerce").fillna(0.0)
+    base_vals = pd.to_numeric(df[base_col], errors="raise")
     df["_is_rumi"] = item_series.isin(RUMINANT_NUTRITION_ITEMS)
     df["_base"] = base_vals
     total_by_group = df.groupby(group_cols, dropna=False)["_base"].sum()
@@ -6504,7 +6018,11 @@ def _resolve_historical_nutrition_profile_path(base_path: str, preferred_sheet: 
 def _build_scenario_nutrition_profile(base_path: str,
                                       *,
                                       profile_column: Optional[str],
+                                      eat_selected_countries: Optional[set[str]] = None,
                                       ruminant_rate: Optional[float],
+                                      relative_rates_by_food: Optional[Dict[Tuple[str,str],float]] = None,
+                                      historical_profiles_by_country: Optional[Dict[str, str]] = None,
+                                      ruminant_share_by_country: Optional[Dict[str, float]] = None,
                                       ruminant_supplement: str = "full",
                                       profile_sheet: Any = "low_land_new",
                                       intake_indicator: str = "energy",
@@ -6512,7 +6030,13 @@ def _build_scenario_nutrition_profile(base_path: str,
                                       out_dir: Path,
                                       scenario_id: str,
                                       base_year: int = 2020,
-                                      future_years: Optional[List[int]] = None) -> Optional[str]:
+                                      future_years: Optional[List[int]] = None,
+                                      regenerate_derived_cap: bool = False,
+                                      low_land_plant_supplement_cap: float = 0.01,
+                                      ruminant_share_target_mode: str = "absolute_target",
+                                      profile_dictionary_path: Optional[str] = None,
+                                      profile_production_path: Optional[str] = None,
+                                      profile_eat_path: Optional[str] = None) -> Optional[str]:
     if not base_path or not os.path.exists(base_path):
         _log_step(f"[NUT_PROFILE] missing base profile: {base_path}")
         return None
@@ -6523,14 +6047,97 @@ def _build_scenario_nutrition_profile(base_path: str,
     if not target_years:
         return None
     scenario_df = df.copy()
+    eat_reported = None
     applied = False
+    historical_diet = bool(historical_profiles_by_country or ruminant_share_by_country)
+    historical_rows = pd.Series(False, index=df.index) if historical_diet else None
     if profile_column:
         col = _resolve_profile_column(df, str(profile_column).strip())
         if not col:
             _log_step(f"[NUT_PROFILE] column not found: {profile_column}")
         else:
-            scenario_df[base_col] = pd.to_numeric(df[col], errors="coerce").fillna(0.0)
+            generated_cap = re.fullmatch(r"Ruminate_Cap(\d{1,3})", col)
+            if regenerate_derived_cap and _is_low_land_new_profile_sheet(profile_sheet) and generated_cap:
+                from S0_42_Nutrition_scenario_gen import refresh_low_land_cap_from_reference
+                if not profile_dictionary_path or not profile_production_path:
+                    raise ValueError('Derived diet regeneration requires the current dictionary and production sources')
+                regenerated, audit = refresh_low_land_cap_from_reference(df, int(generated_cap.group(1)),
+                    dictionary_path=Path(profile_dictionary_path),
+                    production_path=Path(profile_production_path), base_year=base_year,
+                    low_land_plant_supplement_cap=low_land_plant_supplement_cap,
+                    ruminant_share_target_mode=ruminant_share_target_mode)
+                source_column = col
+                col = f"Ruminate_Cap{int(generated_cap.group(1)):02d}"
+                df = regenerated
+                df[source_column] = regenerated[col]
+                scenario_df[base_col] = regenerated[col]
+                audit.to_csv(Path(out_dir)/f"nutrition_profile_{scenario_id}_regeneration.csv", index=False)
+            elif regenerate_derived_cap and col == 'EAT_LANCET_hisBase':
+                from S0_42_Nutrition_scenario_gen import refresh_eat_hisbase_from_reference
+                if not profile_eat_path:
+                    raise ValueError('Derived EAT diet requires the existing EAT group profile source')
+                df, audit = refresh_eat_hisbase_from_reference(df,
+                    eat_profile_path=Path(profile_eat_path), base_year=base_year)
+                scenario_df[base_col] = df[col]
+                audit.to_csv(Path(out_dir)/f"nutrition_profile_{scenario_id}_regeneration.csv", index=False)
+            else:
+                targets = pd.to_numeric(df[col], errors="raise")
+                # An absent policy target leaves the available food reference in place.
+                scenario_df[base_col] = targets.combine_first(scenario_df[base_col])
+            if col.casefold().startswith('eat_lancet'):
+                scope = df[_pick_nutrition_country_col(df)].map(_infer_m49_code).isin(eat_selected_countries) if eat_selected_countries is not None else pd.Series(True,index=df.index)
+                eat_reported = pd.to_numeric(df[col],errors='raise').notna().where(scope)
+                scenario_df.loc[~scope,base_col] = df.loc[~scope,base_col]
             applied = True
+    if historical_diet:
+        from S0_42_Nutrition_scenario_gen import (
+            HISTORICAL_RUMINANT_COLUMN, _pick_country_col, refresh_low_land_cap_from_reference,
+        )
+        codes = df[_pick_country_col(df)].map(_infer_m49_code)
+        profiles = codes.map(historical_profiles_by_country or {})
+        targets = {}
+        for column in profiles.dropna().unique():
+            if column not in df:
+                raise ValueError(f"Historical best diet {column!r} is missing from {base_path}")
+            mask = profiles.eq(column)
+            if regenerate_derived_cap:
+                match = re.fullmatch(r"Ruminate_Cap(\d+)", column)
+                if match is None:
+                    raise ValueError(f"Historical best diet must select an existing ruminant share plan: {column!r}")
+                targets.update(dict.fromkeys(codes.loc[mask], int(match.group(1)) / 100.0))
+            else:
+                values = pd.to_numeric(df.loc[mask, column].replace(r"^\s*$", np.nan, regex=True), errors="raise").dropna()
+                scenario_df.loc[values.index, base_col] = values
+                historical_rows.loc[values.index] = True
+        targets.update(ruminant_share_by_country or {})
+        if targets:
+            if not profile_dictionary_path or not profile_production_path:
+                raise ValueError("Historical ruminant shares require the model dictionary and production data")
+            generated, audit = refresh_low_land_cap_from_reference(scenario_df,
+                dictionary_path=Path(profile_dictionary_path), production_path=Path(profile_production_path),
+                base_year=base_year, low_land_plant_supplement_cap=low_land_plant_supplement_cap,
+                ruminant_share_target_mode=ruminant_share_target_mode, ruminant_share_by_country=targets)
+            mask = codes.isin(targets) & audit.reference_mix_known
+            scenario_df.loc[mask, base_col] = generated.loc[mask, HISTORICAL_RUMINANT_COLUMN]
+            historical_rows |= mask
+            audit["selected_profile"] = profiles
+            audit["target_ruminant_share"] = codes.map(targets)
+            audit.to_csv(Path(out_dir)/f"nutrition_profile_{scenario_id}_historical_best.csv", index=False)
+        applied = True
+    relative = None
+    if relative_rates_by_food is not None or (ruminant_rate is not None and ruminant_rate < 0
+            and _is_low_land_new_profile_sheet(profile_sheet) and profile_dictionary_path and profile_production_path):
+        from S0_42_Nutrition_scenario_gen import RUMINANT_ITEMS, RELATIVE_RUMINANT_COLUMN, refresh_low_land_cap_from_reference
+        countries = df[_pick_nutrition_country_col(df)].map(_infer_m49_code)
+        if relative_rates_by_food is None:
+            relative = pd.Series(np.where(df.Item.isin(RUMINANT_ITEMS),ruminant_rate,0.),index=df.index)
+        else:
+            relative = pd.Series([relative_rates_by_food.get((c,j),0.) for c,j in zip(countries,df.Item)],index=df.index)
+        indicator = {'energy':'Food supply (kcal/capita/day)','protein':'Protein supply quantity (g/capita/day)',
+                     'fat':'Fat supply quantity (g/capita/day)'}[str(intake_indicator).lower()]
+        intake_floor = countries.map(intake_targets or {}).where(df.Element.eq(indicator))
+        ruminant_rate = None
+        applied = True
     if ruminant_rate is not None and ruminant_rate != 0:
         scenario_df = _apply_ruminant_reduction_profile(
             scenario_df,
@@ -6543,10 +6150,32 @@ def _build_scenario_nutrition_profile(base_path: str,
         applied = True
     if not applied:
         return None
-    scenario_vals = pd.to_numeric(scenario_df[base_col], errors="coerce").fillna(0.0).to_numpy()
+    scenario_vals = pd.to_numeric(scenario_df[base_col], errors="raise")
     use_df = df.copy()
+    if eat_reported is not None:
+        use_df['eat_target_status'] = np.where(eat_reported.isna(),'outside_scope',
+            np.where(eat_reported.fillna(False),'reported',
+                     np.where(df[base_col].notna(),'historical_fallback','unspecified')))
+    diet_audits=[]
     for y in target_years:
-        use_df[f"Y{y}"] = scenario_vals
+        if relative is not None:
+            phase = max(0., (y-base_year)/(2080-base_year))
+            adjusted, audit = refresh_low_land_cap_from_reference(scenario_df,
+                dictionary_path=Path(profile_dictionary_path), production_path=Path(profile_production_path),
+                base_year=base_year, low_land_plant_supplement_cap=low_land_plant_supplement_cap,
+                relative_rates=(relative*phase).clip(lower=-1.),relative_supplement=ruminant_supplement,intake_floor=intake_floor)
+            use_df[f'Y{y}'] = adjusted[RELATIVE_RUMINANT_COLUMN]
+            diet_audits.append(audit.assign(year=y))
+        elif historical_diet and not profile_column and not ruminant_rate:
+            reference = df.get(f"Y{y}", df[base_col])
+            use_df[f"Y{y}"] = reference.where(~historical_rows, scenario_vals)
+        else:
+            use_df[f"Y{y}"] = scenario_vals
+        if eat_reported is not None:
+            outside = eat_reported.isna()
+            use_df.loc[outside,f"Y{y}"] = df.get(f"Y{y}",df[base_col]).loc[outside]
+    if diet_audits:
+        pd.concat(diet_audits,ignore_index=True).to_csv(Path(out_dir)/f'nutrition_profile_{scenario_id}_relative.csv',index=False)
     out_path = Path(out_dir) / f"nutrition_profile_{scenario_id}.csv"
     use_df.to_csv(out_path, index=False, encoding='utf-8-sig')
     return str(out_path)
@@ -6562,14 +6191,16 @@ def build_detailed_outputs(data: ScenarioData,
                            land_cp_by_year: Dict[int, float],
                            fbs_components_hist: Optional[pd.DataFrame] = None,
                            feed_sim_df: Optional[pd.DataFrame] = None,
-                           residual_sim_df: Optional[pd.DataFrame] = None) -> Dict[str, pd.DataFrame]:
+                           residual_sim_df: Optional[pd.DataFrame] = None,
+                           zero_reference_activity_pairs: Optional[set] = None,
+                           zero_supply_pairs: Optional[set] = None) -> Dict[str, pd.DataFrame]:
     allowed_status = {None, gp.GRB.OPTIMAL, gp.GRB.SUBOPTIMAL, gp.GRB.TIME_LIMIT,
                       gp.GRB.INTERRUPTED, gp.GRB.USER_OBJ_LIMIT, gp.GRB.INF_OR_UNBD, gp.GRB.INFEASIBLE}
     if model_status not in allowed_status:
-        _log_step(f"\u6a21\u578b\u72b6\u6001 {model_status} \u975e\u53ef\u7528\u72b6\u6001\uff0c\u8df3\u8fc7\u8be6\u7ec6\u8f93\u51fa")
+        _log_step(f"Model status {model_status} is not usable; skipping detailed outputs")
         return {}
     if model_status not in (None, gp.GRB.OPTIMAL):
-        _log_step(f"\u6a21\u578b\u72b6\u6001 {model_status} \u975e\u6700\u4f18\uff0c\u6309\u5f53\u524d\u89e3\u5199\u51fa\u7ed3\u679c")
+        _log_step(f"Model status {model_status} is non-optimal; writing outputs from incumbent solution")
     Qs = var.get('Qs'); Qd = var.get('Qd')
     Pc = var.get('Pc', {}); Pnet = var.get('Pnet', {})
     W = var.get('W', {}); Cij = var.get('C', {}); Eij = var.get('E', {})
@@ -6646,7 +6277,7 @@ def build_detailed_outputs(data: ScenarioData,
     prof_energy_pc: Dict[Tuple[str, int], float] = {}
     prof_protein_pc: Dict[Tuple[str, int], float] = {}
     try:
-        profile_path = os.path.join(get_input_base(), 'Driver', 'Nutrition', 'Nutrition_profile_rescaled.xlsx')
+        profile_path = get_data_path('nutrition_profile_rescaled_xlsx')
         if os.path.exists(profile_path):
             prof = read_tabular_cached(profile_path, sheet_name=0)
             prof.columns = [str(c).strip() for c in prof.columns]
@@ -6720,15 +6351,17 @@ def build_detailed_outputs(data: ScenarioData,
     energy_total = defaultdict(float)
     protein_total = defaultdict(float)
     population_by: Dict[Tuple[str,int], float] = {}
-    emis_detail_rows: List[Dict[str, Any]] = []
+    if zero_supply_pairs is None:
+        zero_supply_pairs = zero_reference_activity_pairs or set()
     # WARNING: derive the years to output (historical 2010-2020 plus configured future years)
     valid_years_for_output = set()
     if data and hasattr(data, 'nodes'):
         valid_years_for_output = {n.year for n in data.nodes}
     nodes_skipped = 0
     nodes_processed = 0
-    missing_feed_future = []
-    missing_feed_future_count = 0
+    missing_food_future = []
+    missing_food_future_count = 0
+    incomplete_food_country_years = set()
     for key, node in idx.items():
         i, j, t = key
         # WARNING: skip nodes whose year is not in the valid output list
@@ -6738,10 +6371,11 @@ def build_detailed_outputs(data: ScenarioData,
         nodes_processed += 1
         s_var = Qs.get(key)
         d_var = Qd.get(key)
+        quantity_basis = 'solved_activity' if s_var is not None or d_var is not None else 'reference_fallback'
         if s_var is not None or d_var is not None:
             supply = _val(s_var)
             demand = _val(d_var)
-            price = _val(Pc.get((j, t)))
+            price = _val(Pc.get(key, Pc.get((j, t))))
             price_net = _val(Pnet.get(key))
             unit_cost = _val(W.get(key))
             abat_cost = _val(Cij.get(key))
@@ -6754,6 +6388,11 @@ def build_detailed_outputs(data: ScenarioData,
             unit_cost = np.nan
             abat_cost = np.nan
             emis = np.nan
+            if int(t) > hist_end_year and (i, j) in (zero_reference_activity_pairs or set()):
+                supply = demand = 0.0
+                quantity_basis = 'verified_zero_reference_unmodeled'
+        if int(t) > hist_end_year and s_var is None and (i, j) in zero_supply_pairs:
+            supply = 0.0
         import_hist = None
         export_hist = None
         meta = getattr(node, 'meta', None)
@@ -6779,6 +6418,7 @@ def build_detailed_outputs(data: ScenarioData,
             export_by[(i, t)] += exp
         e_factor = energy_map.get(j)
         demand_for_nut = np.nan
+        food_account_basis = 'historical_fbs_or_profile'
         if t <= hist_end_year:
             demand_for_nut = food_hist_map.get((i, j, t), np.nan)
             if not np.isfinite(demand_for_nut):
@@ -6787,17 +6427,20 @@ def build_detailed_outputs(data: ScenarioData,
                     demand_for_nut = max(demand - feed_hist, 0.0)
                 elif np.isfinite(demand):
                     demand_for_nut = demand
+        elif quantity_basis == 'verified_zero_reference_unmodeled':
+            demand_for_nut = 0.0
+            food_account_basis = quantity_basis
         else:
-            if np.isfinite(demand):
-                feed_val = feed_sim_map.get((i, j, t), np.nan)
-                residual_val = residual_sim_map.get((i, j, t), 0.0)
-                if np.isfinite(feed_val):
-                    demand_for_nut = max(demand - feed_val - residual_val, 0.0)
-                else:
-                    missing_feed_future_count += 1
-                    if len(missing_feed_future) < 20:
-                        missing_feed_future.append((i, j, t))
-                    demand_for_nut = demand
+            from human_food_reporting import human_food_quantity, MissingHumanFoodAccount
+            try:
+                demand_for_nut, food_account_basis = human_food_quantity(var, key)
+            except MissingHumanFoodAccount as exc:
+                food_account_basis = 'missing_explicit_food_decomposition'
+                if float(energy_map.get(j, 0.) or 0.) > 0 or float(protein_map.get(j, 0.) or 0.) > 0:
+                    incomplete_food_country_years.add((i, t))
+                    missing_food_future_count += 1
+                    if len(missing_food_future) < 20:
+                        missing_food_future.append(str(exc))
         e_factor = energy_map.get(j)
         if np.isfinite(demand_for_nut) and e_factor is not None and np.isfinite(e_factor):
             energy_total[(i, t)] += demand_for_nut * float(e_factor)
@@ -6812,7 +6455,9 @@ def build_detailed_outputs(data: ScenarioData,
             'country': i,
             'year': t,
             'commodity': j,
-            'M49_Country_Code': _infer_m49_code(getattr(node, 'm49', None)) or _infer_m49_code(m49_by_country.get(i)),
+            'M49_Country_Code': (_infer_m49_code(getattr(node, 'm49', None))
+                                 or _infer_m49_code(m49_by_country.get(i))
+                                 or _infer_m49_code(i)),
             'supply_t': supply,
             'demand_t': demand,
             'imports_t': imp,
@@ -6825,43 +6470,21 @@ def build_detailed_outputs(data: ScenarioData,
             'yield0_t_per_ha': node.meta.get('yield0'),
             'land_carbon_price': float(land_price) if land_price is not None else np.nan,
             'population': pop_val,
+            'human_food_t': demand_for_nut,
+            'human_food_account_basis': food_account_basis,
+            'food_allocation_basis': (var.get('food_account_metadata') or {}).get('allocation_basis', 'direct'),
+            'quantity_basis': quantity_basis,
         }
         rows.append(row)
-        e0_map = getattr(node, 'e0_by_proc', {}) or {}
-        if e0_map:
-            safe_supply = supply if np.isfinite(supply) and supply >= 0.0 else max(_baseline_float(getattr(node, 'Q0', None), 0.0), 0.0)
-            proc_emis: Dict[str, float] = {}
-            for proc, intensity in e0_map.items():
-                proc_name = str(proc).strip()
-                if _is_explicit_land_emission_process(proc_name):
-                    continue
-                try:
-                    val = float(intensity) * safe_supply
-                except Exception:
-                    val = 0.0
-                if np.isfinite(val) and val != 0.0:
-                    proc_emis[proc_name] = val
-            base_total = sum(max(v, 0.0) for v in proc_emis.values())
-            scale = 1.0
-            if np.isfinite(emis) and base_total > 0:
-                scale = float(emis) / base_total if base_total else 1.0
-            for proc_name, raw_val in proc_emis.items():
-                adj_val = raw_val * scale if base_total > 0 else raw_val
-                # Standardize column names for summarize_emissions_from_detail.
-                emis_detail_rows.append({
-                    'M49': getattr(node, 'm49', ''),
-                    'Country': i,  # Standardize to uppercase.
-                    'year': t,
-                    'Item': j,  # Rename commodity to Item.
-                    'Process': proc_name,  # Rename process to Process.
-                    'GHG': 'CO2e',  # Add GHG type.
-                    'value': float(adj_val) if np.isfinite(adj_val) else 0.0,  # Rename emissions_tco2e to value.
-                })
     fert_eff_map: Dict[Tuple[str,int], float] = {}
     for key, total_supply in supply_by.items():
         fert_val = fert_map.get(key)
         if fert_val is not None and fert_val > 0:
             fert_eff_map[key] = total_supply / fert_val
+    # A partial food sum must never appear as a complete country's intake.
+    for key in incomplete_food_country_years:
+        energy_total[key] = np.nan
+        protein_total[key] = np.nan
     energy_pc = {}
     protein_pc = {}
     for key, total in energy_total.items():
@@ -6883,9 +6506,9 @@ def build_detailed_outputs(data: ScenarioData,
             if pop and pop > 0:
                 protein_total[key] = float(pc_val) * float(pop) * 365.0
             protein_pc[key] = float(pc_val)
-    if missing_feed_future_count:
-        sample = "; ".join([f"{r}|{j}|{t}" for r, j, t in missing_feed_future])
-        _log_step(f"[NUTRITION] future feed_t missing: count={missing_feed_future_count}, sample={sample}")
+    if missing_food_future_count:
+        sample = "; ".join(missing_food_future)
+        _log_step(f"[NUTRITION] future human-food accounts unavailable; intake left missing: count={missing_food_future_count}, sample={sample}")
     for row in rows:
         key = (row['country'], row['year'])
         row['fertilizer_input_n_t'] = fert_map.get(key, np.nan)
@@ -6924,6 +6547,7 @@ def build_detailed_outputs(data: ScenarioData,
             'land_carbon_price': float(land_price) if land_price is not None else np.nan,
             'population': population_by.get((country, year), _baseline_float(population_map.get((country, year)), np.nan)),
             'energy_total_kcal': energy_total.get((country, year), np.nan),
+            'human_food_account_complete': (country, year) not in incomplete_food_country_years,
             'per_capita_kcal': energy_pc.get((country, year), np.nan),
             'protein_total_g': protein_total.get((country, year), np.nan),
             'per_capita_protein_g': protein_pc.get((country, year), np.nan),
@@ -6936,6 +6560,7 @@ def build_detailed_outputs(data: ScenarioData,
             'country': country,
             'year': year,
             'energy_total_kcal': energy_total.get((country, year), np.nan),
+            'human_food_account_complete': (country, year) not in incomplete_food_country_years,
             'per_capita_kcal': energy_pc.get((country, year), np.nan),
             'protein_total_g': protein_total.get((country, year), np.nan),
             'per_capita_protein_g': protein_pc.get((country, year), np.nan),
@@ -6955,16 +6580,14 @@ def build_detailed_outputs(data: ScenarioData,
         })
     print(f"  - nodes_processed: {nodes_processed}")
     print(f"  - nodes_skipped: {nodes_skipped}")
-    print(f"  - emis_detail_rows: {len(emis_detail_rows)} 行")
-    if emis_detail_rows:
-        years_in_emis = sorted(set(r['year'] for r in emis_detail_rows if 'year' in r))
-        print(f"  - emis_detail_rows包含的年份: {years_in_emis}")
+    emission_detail = _build_model_emission_detail(
+        data, var, base_year=hist_end_year, zero_supply_pairs=zero_supply_pairs)
     return {
         'node_detail': node_df,
         'country_year_summary': pd.DataFrame(country_year_rows),
         'nutrition_per_capita': pd.DataFrame(nutrition_rows),
         'land_use_LUH2_summary': pd.DataFrame(land_rows),
-        'emissions_detail': pd.DataFrame(emis_detail_rows),
+        'emissions_detail': emission_detail,
     }
 
 @lru_cache(maxsize=8192)
@@ -7116,6 +6739,7 @@ def _add_profile_demand_nodes_for_missing_pairs(
     universe: Universe,
     *,
     nutrition_profile_xlsx: Optional[str],
+    elasticity_xlsx: str,
     nutrition_profile_sheet: Any,
     nutrition_indicator: str,
     years: List[int],
@@ -7127,6 +6751,7 @@ def _add_profile_demand_nodes_for_missing_pairs(
     use_regional_aggregation: bool,
     latest_hist_demand: Optional[Dict[Tuple[str, str], Tuple[int, float]]] = None,
     latest_hist_supply: Optional[Dict[Tuple[str, str], float]] = None,
+    base_price_by_commodity: Optional[Dict[str, float]] = None,
 ) -> Dict[str, Any]:
     """Create demand-only Qd handles for nutrition-profile country-item demand."""
     stats = {
@@ -7138,6 +6763,7 @@ def _add_profile_demand_nodes_for_missing_pairs(
         'skipped_country': 0,
         'skipped_commodity': 0,
         'sample': [],
+        'price_entries': [],
     }
     if not nutrition_profile_xlsx:
         return stats
@@ -7165,6 +6791,7 @@ def _add_profile_demand_nodes_for_missing_pairs(
             use_baseyear_for_future=bool(nutrition_use_baseyear_for_future),
             country_by_m49=universe.country_by_m49,
             nutrition_profile_sheet=nutrition_profile_sheet,
+            separate_nonfood_demand=True,
         )
     except Exception as exc:
         _log_step(f"[NUT_PROFILE-NODES] failed to build profile demand map: {exc}")
@@ -7178,7 +6805,8 @@ def _add_profile_demand_nodes_for_missing_pairs(
     existing_by_key: Dict[Tuple[str, str, int], Node] = {}
     pair_supply_max: Dict[Tuple[str, str], float] = defaultdict(float)
     pair_has_node = set()
-    p0_by_comm: Dict[str, float] = {}
+    p0_by_comm = dict(base_price_by_commodity) if base_price_by_commodity is not None else {}
+    base_node_prices = defaultdict(list)
     for n in nodes:
         country = _infer_m49_code(getattr(n, 'country', None)) or str(getattr(n, 'country', '')).strip()
         commodity = str(getattr(n, 'commodity', '')).strip()
@@ -7198,13 +6826,15 @@ def _add_profile_demand_nodes_for_missing_pairs(
             q0_val = 0.0
         if q0_val > pair_supply_max[pair]:
             pair_supply_max[pair] = q0_val
-        if commodity not in p0_by_comm:
-            try:
-                p0_val = float(getattr(n, 'P0', 1.0) or 1.0)
-            except Exception:
-                p0_val = 1.0
+        if base_price_by_commodity is None and year == int(hist_end_year):
+            p0_val = float(n.P0)
             if np.isfinite(p0_val) and p0_val > 0:
-                p0_by_comm[commodity] = p0_val
+                base_node_prices[commodity].append(p0_val)
+    if base_price_by_commodity is None:
+        p0_by_comm = {commodity: float(np.median(values))
+                      for commodity, values in base_node_prices.items()}
+    if any(not np.isfinite(float(value)) or float(value) <= 0 for value in p0_by_comm.values()):
+        raise ValueError('Nutrition market entry requires finite positive base-year reference prices')
 
     touched_pairs = set()
     added_pairs = set()
@@ -7212,6 +6842,7 @@ def _add_profile_demand_nodes_for_missing_pairs(
     demand_tol = 1e-9
     zero_d0_tol = 1e-3
     new_nodes: List[Node] = []
+    updated_demand_nodes: List[Node] = []
 
     for (raw_country, raw_comm, raw_year), qty in sorted(demand_map.items()):
         try:
@@ -7238,8 +6869,17 @@ def _add_profile_demand_nodes_for_missing_pairs(
         key = (country, commodity, year)
         existing = existing_by_key.get(key)
         if existing is None:
+            if commodity not in p0_by_comm:
+                raise ValueError(f'Nutrition market entry lacks a base-year reference price: {(country, commodity, year)}')
+            price = float(p0_by_comm[commodity])
+            source = ('resolved_base_price_map' if base_price_by_commodity is not None
+                      else 'base_year_nodes_median')
+            stats['price_entries'].append(dict(country=country, commodity=commodity,
+                year=year, reference_year=int(hist_end_year), reference_price=price, source=source))
             meta = {
                 'profile_demand_only_node': True,
+                'price_reference_source': source,
+                'price_reference_year': int(hist_end_year),
                 'profile_demand_t': qty_val,
                 'import_enabled_for_missing_profile': True,
             }
@@ -7252,7 +6892,7 @@ def _add_profile_demand_nodes_for_missing_pairs(
                 m49=country,
                 Q0=0.0,
                 D0=qty_val,
-                P0=p0_by_comm.get(commodity, 1.0),
+                P0=price,
                 eps_supply=0.0,
                 eps_demand=0.0,
                 eps_pop_demand=0.0,
@@ -7275,6 +6915,7 @@ def _add_profile_demand_nodes_for_missing_pairs(
                 d0_val = 0.0
             if d0_val <= zero_d0_tol:
                 existing.D0 = qty_val
+                updated_demand_nodes.append(existing)
                 if not isinstance(getattr(existing, 'meta', None), dict):
                     existing.meta = {}
                 existing.meta['profile_demand_t'] = qty_val
@@ -7285,6 +6926,11 @@ def _add_profile_demand_nodes_for_missing_pairs(
         if pair_supply_max.get(pair, 0.0) <= zero_d0_tol:
             touched_pairs.add(pair)
 
+    if new_nodes or updated_demand_nodes:
+        # Profile accounts appear after the ordinary parameter-loading stage.
+        # Give them the same own/cross/population/income response inputs, with
+        # explicit missing flags, before they enter a demand equation.
+        apply_demand_elasticities_to_nodes(new_nodes + updated_demand_nodes, universe, elasticity_xlsx)
     if new_nodes:
         nodes.extend(new_nodes)
     stats['added_pairs'] = len(added_pairs)
@@ -7322,6 +6968,26 @@ def _add_profile_demand_nodes_for_missing_pairs(
 
     return stats
 
+def _emission_production_quantity(node, quantities, *, base_year, zero_supply_pairs):
+    """Use solved future activity; a reference placeholder is not production."""
+    key = (node.country, node.commodity, node.year)
+    if key in quantities:
+        value = quantities[key]
+        if hasattr(value, 'X'):
+            value = value.X
+        elif hasattr(value, 'val'):
+            value = value.val
+        if pd.isna(value) or not np.isfinite(float(value)) or float(value) < 0.:
+            raise ValueError(f"Invalid solved production for emissions: {key} = {value}")
+        return float(value)
+    if int(node.year) <= int(base_year):
+        return float(node.Q0) if pd.notna(node.Q0) else np.nan
+    if (str(node.country), str(node.commodity)) in zero_supply_pairs:
+        return 0.0
+    raise ValueError(f"Missing solved future production for emissions: {key}; "
+                     "no verified zero-supply reference, so Q0 cannot be substituted")
+
+
 def _resolve_country_and_m49(country_key: Any, universe: Universe) -> Tuple[str, Optional[str]]:
     """Return (country_name, m49_code) while keeping M49 in 'xxx string format."""
     m49 = _infer_m49_code(country_key)
@@ -7331,6 +6997,22 @@ def _resolve_country_and_m49(country_key: Any, universe: Universe) -> Tuple[str,
     country_name = str(country_key).strip()
     m49 = _infer_m49_code(universe.m49_by_country.get(country_name)) if country_name else None
     return country_name, m49
+
+def _solved_production_for_land_and_feed(quantities: Dict, universe: Universe) -> pd.DataFrame:
+    """Read reported endpoint activities, including explicit zero output for feed accounts."""
+    records = []
+    for (country, commodity, year), variable in quantities.items():
+        year = int(year)
+        if year < 2020:
+            continue
+        value = getattr(variable, 'X', variable)
+        if pd.isna(value) or not np.isfinite(float(value)) or float(value) < 0:
+            raise ValueError(f"Invalid solved production for land and feed: {(country, commodity, year)} = {value}")
+        name, code = _resolve_country_and_m49(country, universe)
+        records.append((name, code, year, commodity, float(value)))
+    return pd.DataFrame.from_records(records, columns=['country', 'M49_Country_Code', 'year',
+                                                       'commodity', 'production_t'])
+
 
 def build_production_summary(
     node_df: pd.DataFrame,
@@ -7354,6 +7036,9 @@ def build_production_summary(
     m49_by_country: Optional[Dict[str, str]] = None,
     dict_v3_path: Optional[str] = None,
     hist_end_year: Optional[int] = None,
+    prepared_dmi_accounts: Optional[pd.DataFrame] = None,
+    cotton_fields: Optional[pd.DataFrame] = None,
+    realized_manure_ratio: Optional[pd.DataFrame] = None,
 ) -> pd.DataFrame:
     columns = [
         'M49_Country_Code','Region_label_new','iso3','year','commodity','production_t','production_unit',
@@ -7363,7 +7048,7 @@ def build_production_summary(
         'yield_t_per_head','yield_unit_livestock','stock_head','stock_unit',
         'feed_requirement_kg_per_head','feed_requirement_unit','feed_amount_t','feed_amount_unit',
         'grass_feed_share','feed_efficiency_multiplier',
-        'pasture_area_ha','pasture_area_unit',
+        'pasture_area_ha','pasture_area_unit','pasture_allocation_basis',
         'manure_management_ratio','manure_ratio_unit'
     ]
     if node_df is None or node_df.empty:
@@ -7448,6 +7133,11 @@ def build_production_summary(
                 summary.loc[missing_mask, 'country'].map(_infer_m49_from_country)
             )
     
+    if cotton_fields is not None and not cotton_fields.empty:
+        absent = cotton_fields.loc[~covered_fields(cotton_fields, summary)].rename(
+            columns={'market_supply_t': 'supply_t'})
+        summary = pd.concat([summary, absent[['M49_Country_Code', 'year', 'country', 'commodity', 'supply_t']]],
+                            ignore_index=True)
     # Reorder columns with M49 first.
     cols = list(summary.columns)
     if 'M49_Country_Code' in cols:
@@ -7471,7 +7161,7 @@ def build_production_summary(
     summary = summary.rename(columns={'supply_t': 'production_t'})
     # WARNING: fallback: pull parameter columns from node_df for future years
     # Node yield0 -> yield_t_per_ha.
-    # ：for livestock, don't fill yield_t_per_ha - use yield_t_per_head instead
+    # For livestock, don't fill yield_t_per_ha - use yield_t_per_head instead
     if 'yield0_t_per_ha' in node_df.columns and 'commodity' in summary.columns:
         # Define livestock commodities.
         # These are standard Item_Emis names; stock_df/slaughter_df commodities are already mapped.
@@ -7640,7 +7330,7 @@ def build_production_summary(
         
         join_keys = ['M49_Country_Code', 'year', 'commodity']
         if 'M49_Country_Code' not in df.columns:
-            print(f"  [WARN] _merge({value_col}): DataFrame无M49_Country_Code列，跳过！")
+            print(f"  [WARN] _merge({value_col}): DataFrame is missing M49_Country_Code column; skipping.")
             return
         target_col = alias or value_col
         work = _prepare_keyed_source(df, join_keys, value_col)
@@ -7662,9 +7352,9 @@ def build_production_summary(
         
         # Warn if merging filled no values.
         if new_filled == 0 and len(work) > 0:
-            print(f"  [WARN] _merge({value_col}): 虽然有{len(work)}行输入数据，但没有填充任何值!")
-            print(f"    输入M49样本: {df['M49_Country_Code'].unique()[:3].tolist()}")
-            print(f"    summary M49样本: {summary['M49_Country_Code'].unique()[:3].tolist()}")
+            print(f"  [WARN] _merge({value_col}): received {len(work)} input rows, but no values were populated.")
+            print(f"    Input M49 sample: {df['M49_Country_Code'].unique()[:3].tolist()}")
+            print(f"    Summary M49 sample: {summary['M49_Country_Code'].unique()[:3].tolist()}")
     # WARNING: for future years (>2020), extend historical DataFrames using 2020 baseline plus scenario adjustments
     # 1. Identify future years in summary.
     future_years = [y for y in summary['year'].unique() if y > 2020]
@@ -7684,7 +7374,7 @@ def build_production_summary(
         # Extract 2020 data.
         baseline_2020 = df[df['year'] == hist_year_2020].copy()
         if baseline_2020.empty:
-            print(f"[WARN] {value_col}: 没有2020年baseline数据，无法扩展")
+            print(f"[WARN] {value_col}: no 2020 baseline data available; cannot extend")
             return df
         # Copy 2020 data for each future year.
         extended_rows = []
@@ -7889,35 +7579,6 @@ def build_production_summary(
             if apply_mask.any():
                 fertilizer_eff_df.loc[apply_mask, 'fertilizer_efficiency_kgN_per_ha'] = fert_abs_series.loc[apply_mask]
 
-        mm_mult = scenario_ctx.get('manure_management_ratio_multiplier', {})
-        if mm_mult and manure_ratio_df is not None and not manure_ratio_df.empty and 'manure_management_ratio' in manure_ratio_df.columns:
-            manure_ratio_df = manure_ratio_df.copy()
-            mm_mult_series = _lookup_scenario_series(
-                manure_ratio_df,
-                mm_mult,
-                default_value=1.0,
-            )
-            future_mask = pd.to_numeric(manure_ratio_df.get('year'), errors='coerce') > 2020
-            apply_mask = future_mask & mm_mult_series.notna()
-            if apply_mask.any():
-                base_ratio = pd.to_numeric(
-                    manure_ratio_df.loc[apply_mask, 'manure_management_ratio'],
-                    errors='coerce',
-                )
-                manure_ratio_df.loc[apply_mask, 'manure_management_ratio'] = (
-                    base_ratio * mm_mult_series.loc[apply_mask]
-                ).clip(lower=0.0, upper=1.0)
-
-        mm_abs = scenario_ctx.get('manure_management_ratio_absolute_by', {})
-        if mm_abs and manure_ratio_df is not None and not manure_ratio_df.empty and 'manure_management_ratio' in manure_ratio_df.columns:
-            manure_ratio_df = manure_ratio_df.copy()
-            mm_abs_series = _lookup_scenario_series(manure_ratio_df, mm_abs)
-            apply_mask = mm_abs_series.notna()
-            if apply_mask.any():
-                manure_ratio_df.loc[apply_mask, 'manure_management_ratio'] = (
-                    pd.to_numeric(mm_abs_series.loc[apply_mask], errors='coerce')
-                    .clip(lower=0.0, upper=1.0)
-                )
     # Perform the merge now.
     # Do not fill livestock yields from yield_df; livestock uses yield_t_per_head.
     _merge(yield_df, 'yield_t_per_ha', skip_livestock=True)
@@ -7941,7 +7602,7 @@ def build_production_summary(
                 eff_mask = eff_mask & ~livestock_mask
             summary.loc[eff_mask, 'yield_t_per_ha'] = yield_eff.loc[eff_mask]
         except Exception as e:
-            print(f"  [WARN] 强制覆盖未来单产失败: {e}")
+            print(f"  [WARN] Failed to override future yields: {e}")
     if area_df is not None and not area_df.empty and 'area_ha' in area_df.columns:
         area_aligned = _align_series_from_source(
             area_df,
@@ -7982,7 +7643,7 @@ def build_production_summary(
         _merge(feed_req_df, 'feed_requirement_kg_per_head')
         _merge(manure_ratio_df, 'manure_management_ratio')
     except Exception as e:
-        print(f"[WARN] 无法加载commodity映射，livestock参数可能无法正确匹配: {e}")
+        print(f"[WARN] Failed to load commodity mapping; livestock parameters may not match properly: {e}")
         import traceback
         traceback.print_exc()
         # Fallback: merge directly; this may fail.
@@ -8033,42 +7694,27 @@ def build_production_summary(
         if col not in summary.columns:
             summary[col] = default_val
 
-    # Fill livestock manure_management_ratio consistently with GLE: base-Item fallback, then default 0.5.
-    if 'manure_management_ratio' in summary.columns:
-        livestock_mask = summary['commodity'].isin(livestock_items)
-        missing_mm = summary['manure_management_ratio'].isna() & livestock_mask
-        if missing_mm.any():
-            base_item_map = {
-                'Cattle, dairy': 'Cattle',
-                'Cattle, non-dairy': 'Cattle',
-                'Buffalo, dairy': 'Buffalo',
-                'Buffalo, non-dairy': 'Buffalo',
-                'Goats, dairy': 'Goats',
-                'Goats, non-dairy': 'Goats',
-                'Sheep, dairy': 'Sheep',
-                'Sheep, non-dairy': 'Sheep',
-                'Camel, dairy': 'Camel',
-                'Camel, non-dairy': 'Camel',
-            }
-            base_ratio = summary.loc[summary['manure_management_ratio'].notna() & livestock_mask,
-                                     ['M49_Country_Code', 'year', 'commodity', 'manure_management_ratio']].copy()
-            if not base_ratio.empty:
-                base_ratio['base_commodity'] = base_ratio['commodity'].map(base_item_map).fillna(base_ratio['commodity'])
-                base_ratio = base_ratio.groupby(['M49_Country_Code', 'year', 'base_commodity'], as_index=False)['manure_management_ratio'].mean()
-                summary['base_commodity'] = summary['commodity'].map(base_item_map).fillna(summary['commodity'])
-                mm_base_aligned = _align_series_from_source(
-                    base_ratio,
-                    ['M49_Country_Code', 'year', 'base_commodity'],
-                    'manure_management_ratio',
-                    agg='mean',
-                )
-                if mm_base_aligned is not None:
-                    summary.loc[missing_mm, 'manure_management_ratio'] = mm_base_aligned.loc[missing_mm]
-                summary = summary.drop(columns=['base_commodity'])
-            # Use the GLE default for remaining livestock gaps.
-            missing_mm = summary['manure_management_ratio'].isna() & livestock_mask
-            if missing_mm.any():
-                summary.loc[missing_mm, 'manure_management_ratio'] = 0.5
+    # Use the share underlying the future nitrogen and gas accounts.
+    future_livestock = livestock_mask & summary.year.gt(hist_end_year if hist_end_year is not None else 2020)
+    if realized_manure_ratio is not None and not realized_manure_ratio.empty:
+        aligned = _align_series_from_source(realized_manure_ratio,
+            ['M49_Country_Code', 'year', 'commodity'], 'manure_management_ratio')
+        realized = future_livestock & aligned.notna()
+        summary.loc[realized, 'manure_management_ratio'] = aligned.loc[realized]
+        future_livestock = future_livestock & ~realized
+    # Accounts without a calculated herd can still have an explicit future
+    # policy. An unobserved reference share cannot determine a relative change.
+    if scenario_ctx and future_livestock.any():
+        remaining = summary.loc[future_livestock]
+        ratio = remaining['manure_management_ratio'].copy()
+        relative = scenario_ctx.get('manure_management_ratio_multiplier')
+        if relative:
+            ratio *= _lookup_scenario_series(remaining, relative, default_value=1., future_only=False)
+        absolute = scenario_ctx.get('manure_management_ratio_absolute_by')
+        if absolute:
+            target = _lookup_scenario_series(remaining, absolute, future_only=False)
+            ratio = target.combine_first(ratio)
+        summary.loc[future_livestock, 'manure_management_ratio'] = ratio.clip(0., 1.)
 
     # Allocate livestock pasture_area_ha according to LUC demand accounting.
     if isinstance(grass_requirement_df, pd.DataFrame) and not grass_requirement_df.empty and \
@@ -8193,10 +7839,11 @@ def build_production_summary(
             pasture_mask = livestock_mask & pasture_series.notna()
             summary.loc[pasture_mask, 'pasture_area_ha'] = pasture_series.loc[pasture_mask].values
         except Exception as e:
-            print(f"[WARN] LUC-share pasture_area_ha 计算失败: {e}")
+            print(f"[WARN] Failed to calculate LUC-share pasture_area_ha: {e}")
     non_pasture_livestock_mask = (
         summary['commodity'].isin(livestock_items)
         & ~summary['commodity'].isin(pasture_livestock_items)
+        & summary['pasture_area_ha'].isna()
     ) if 'commodity' in summary.columns else pd.Series(False, index=summary.index)
     if non_pasture_livestock_mask.any():
         summary.loc[non_pasture_livestock_mask, 'pasture_area_ha'] = 0.0
@@ -8205,6 +7852,26 @@ def build_production_summary(
     ) if 'commodity' in summary.columns else pd.Series(False, index=summary.index)
     if non_livestock_mask.any():
         summary.loc[non_livestock_mask, 'pasture_area_ha'] = 0.0
+
+    summary['pasture_allocation_basis'] = 'product_feed_allocation'
+    if prepared_dmi_accounts is not None:
+        # These physical groups remain in the stock inventory, but their feed
+        # and land are already assigned to this species' product accounts in
+        # the reviewed DMI reference. Allocating again would count land twice.
+        covered = prepared_dmi_accounts.loc[
+            prepared_dmi_accounts.activity_type.eq('physical_group_only') &
+            prepared_dmi_accounts.readiness.eq('covered_by_species_product_feed_allocation') &
+            prepared_dmi_accounts.scope_resolution.eq(
+                'physical_population_retained_feed_already_allocated_to_species_products'),
+            ['M49_Country_Code', 'livestock_commodity']
+        ].rename(columns={'livestock_commodity': 'commodity'})
+        covered_keys = pd.MultiIndex.from_frame(covered)
+        summary_keys = pd.MultiIndex.from_frame(summary[['M49_Country_Code', 'commodity']])
+        covered_mask = summary_keys.isin(covered_keys) & summary.year.ge(int(hist_end_year or 2020))
+        if (covered_mask & summary.production_t.gt(0.)).any():
+            raise ValueError('Physical-group-only pasture scope conflicts with positive product output')
+        summary.loc[covered_mask, 'pasture_area_ha'] = 0.0
+        summary.loc[covered_mask, 'pasture_allocation_basis'] = 'included_in_species_product_accounts'
 
     # Zero LUC share means no grassland allocation; historical gaps may fall back, but base/future gaps raise errors.
     pasture_missing = summary['pasture_area_ha'].isna()
@@ -8318,9 +7985,9 @@ def build_production_summary(
                             )
                             missing_livestock = missing_livestock & ~fill_mask
                 else:
-                    print("[WARN] grass_requirement_df缺失，livestock pasture_area_ha无法回退")
+                    print("[WARN] grass_requirement_df is missing; cannot fall back for livestock pasture_area_ha")
             except Exception as fb_exc:
-                print(f"[WARN] pasture_area_ha 回退分配失败: {fb_exc}")
+                print(f"[WARN] Fallback allocation for pasture_area_ha failed: {fb_exc}")
 
         if missing_livestock.any():
             year_series = pd.to_numeric(summary['year'], errors='coerce') if 'year' in summary.columns else pd.Series(np.nan, index=summary.index)
@@ -8351,7 +8018,6 @@ def build_production_summary(
         if 'yield_t_per_ha' not in summary.columns:
             summary['yield_t_per_ha'] = np.nan
         summary['yield_t_per_ha'] = summary['yield_t_per_ha'].combine_first(summary['yield_t_per_ha_from_node'])
-        summary = summary.drop(columns=['yield_t_per_ha_from_node'])
     future_mask = summary['year'] > 2020
     if 'production_t' in summary.columns and 'yield_t_per_ha' in summary.columns:
         prod = summary['production_t']
@@ -8378,6 +8044,21 @@ def build_production_summary(
             summary.loc[non_crop_area_mask, 'crop_area_ha'] = 0.0
     
     
+    joint_rows = pd.Series(False, index=summary.index)
+    if cotton_fields is not None and not cotton_fields.empty:
+        joint_lookup = cotton_fields.set_index(['M49_Country_Code', 'year', 'commodity'])
+        joint_area = joint_lookup.crop_area_ha.reindex(pd.MultiIndex.from_frame(
+            summary[['M49_Country_Code', 'year', 'commodity']])).to_numpy()
+        joint_rows = pd.Series(pd.notna(joint_area), index=summary.index)
+        summary.loc[joint_rows, 'crop_area_ha'] = joint_area[joint_rows]
+        # Joint oilseed includes gin coproduct supply. Its field harvest and exclusive land have a separate yield.
+        if 'yield_t_per_ha_from_node' in summary:
+            summary.loc[joint_rows, 'yield_t_per_ha'] = summary.loc[joint_rows, 'yield_t_per_ha_from_node']
+        summary.loc[joint_rows, 'field_production_t'] = joint_lookup.field_production_t.reindex(pd.MultiIndex.from_frame(
+            summary.loc[joint_rows, ['M49_Country_Code', 'year', 'commodity']])).to_numpy()
+        hectares = summary.loc[joint_rows, 'crop_area_ha']
+        summary.loc[joint_rows, 'field_yield_t_per_ha'] = summary.loc[joint_rows, 'field_production_t'] / hectares.where(hectares > 0)
+        columns.extend(['field_production_t', 'field_yield_t_per_ha'])
     # Read slaughter_head and stock_head directly from GLE calculated exports.
     # GLE calculates slaughter = production / carcass_weight during emissions calculation,
     # saving livestock_parameters['slaughter'] and livestock_parameters['stock'].
@@ -8399,6 +8080,13 @@ def build_production_summary(
                                                                                 fert_calc)
         # Force future values to calculated results rather than historical constants.
         summary['fertilizer_n_input_t'] = summary['fertilizer_n_input_t'].where(~future_mask, fert_calc)
+        # Historical nitrogen is reported independently in the fertilizer workbook.
+        summary.loc[joint_rows & future_mask & area.eq(0), 'fertilizer_n_input_t'] = 0.
+        if cotton_fields is not None and 'fertilizer_n_input_t' in cotton_fields:
+            index = pd.MultiIndex.from_frame(summary[['M49_Country_Code', 'year', 'commodity']])
+            for column in ['fertilizer_n_input_t', 'fertilizer_efficiency_kgN_per_ha']:
+                actual = pd.Series(joint_lookup[column].reindex(index).to_numpy(), index=summary.index)
+                summary[column] = actual.combine_first(summary[column])
     summary['production_unit'] = 't'
     summary['yield_unit'] = 't/ha'
     summary['crop_area_unit'] = 'ha'
@@ -8422,13 +8110,12 @@ def build_production_summary(
             summary[col] = np.nan
     summary = summary[columns].copy()
     
-    # Remove duplicate data.
     # Deduplicate M49-year-commodity, retaining the last merged result, usually the most accurate.
     before_dedup = len(summary)
     summary = summary.drop_duplicates(subset=['M49_Country_Code', 'year', 'commodity'], keep='last')
     after_dedup = len(summary)
     if before_dedup != after_dedup:
-        print(f"[INFO] 去重：删除了 {before_dedup - after_dedup} 条重复记录")
+        print(f"[INFO] Deduplication: removed {before_dedup - after_dedup} duplicate records")
     
     summary = summary.sort_values(['M49_Country_Code','year','commodity']).reset_index(drop=True)
     return summary
@@ -8810,11 +8497,11 @@ def _expand_luc_country_to_commodity(luc_df: Optional[pd.DataFrame],
             expanded_rows.append(row)
             diag['unsplit'] += 1
             continue
-        if process == 'De/Reforestation_crop':
+        if process in {'De/Reforestation_crop', 'Deforestation_crop', 'Reforestation_crop'}:
             alloc = crop_lookup.get((str(m49), year_int))
             diag_hist_key = 'crop_split_hist'
             diag_future_key = 'crop_split_future'
-        elif process == 'De/Reforestation_pasture':
+        elif process in {'De/Reforestation_pasture', 'Deforestation_pasture', 'Reforestation_pasture'}:
             alloc = pasture_lookup.get((str(m49), year_int))
             diag_hist_key = 'pasture_split_hist'
             diag_future_key = 'pasture_split_future'
@@ -8904,12 +8591,16 @@ def apply_trade_baseline_to_nodes(nodes: List[Node],
                                   *,
                                   hist_end: int,
                                   trade_imports: Dict[Tuple[str, str, int], float],
-                                  trade_exports: Dict[Tuple[str, str, int], float]) -> Dict[Tuple[str, str], Tuple[int, float]]:
-    """Override historical D0 using trade flows: Qd = Qs + Import - Export."""
+                                  trade_exports: Dict[Tuple[str, str, int], float],
+                                  observed_absorption: Optional[Dict[Tuple[str, str, int], float]] = None) -> Dict[Tuple[str, str], Tuple[int, float]]:
+    """Apply historical market uses, preferring a matched commodity balance when provided."""
     latest_hist: Dict[Tuple[str, str], Tuple[int, float]] = {}
     if not trade_imports and not trade_exports:
         for n in nodes:
             if n.year <= hist_end:
+                observed_key = (n.country, n.commodity, n.year)
+                if observed_absorption and observed_key in observed_absorption:
+                    n.D0 = observed_absorption[observed_key]
                 d0 = float(getattr(n, 'D0', 0.0) or 0.0)
                 key = (n.country, n.commodity)
                 prev = latest_hist.get(key)
@@ -8928,7 +8619,8 @@ def apply_trade_baseline_to_nodes(nodes: List[Node],
             imp = float(trade_imports.get(key_full, 0.0) or 0.0)
             exp = float(trade_exports.get(key_full, 0.0) or 0.0)
             supply = float(getattr(n, 'Q0', 0.0) or 0.0)
-            demand = max(supply + imp - exp, 0.0)
+            demand = (observed_absorption[key_full] if observed_absorption and key_full in observed_absorption
+                      else max(supply + imp - exp, 0.0))
             n.D0 = demand
             try:
                 if isinstance(n.meta, dict):
@@ -9982,19 +9674,57 @@ def _apply_base_price_map_to_nodes(
     return updated
 
 
+def _baseline_scope_identity(universe, config, future_last_only):
+    return {
+        'future_last_only': bool(future_last_only),
+        'active_years': _active_years_for_run(universe, future_last_only),
+        'countries': sorted({str(value) for value in universe.countries}),
+        'commodities': sorted({str(value) for value in universe.commodities}),
+        'historical_end_year': int(config.years_hist_end or 2020),
+    }
+
+
+def _validate_prebuilt_baseline_cache(run_cache, *, verified_fingerprint,
+        response_options, effective_cfg, universe, config, future_last_only):
+    if not run_cache:
+        return
+    if run_cache.get('pasture_luc_fingerprint') != verified_fingerprint:
+        raise ValueError('Prebuilt baseline cache predates or differs from verified pasture/LUC inputs')
+    if (run_cache.get('response_data_version') != FOOD_DEMAND_REFERENCE_VERSION
+            or run_cache.get('model_response_signature') != response_options.signature):
+        raise ValueError('Prebuilt data cache has incompatible model-response or food-reference semantics; rebuild it with the effective run options')
+    if run_cache.get('baseline_configuration_signature') != baseline_configuration_signature(effective_cfg):
+        raise ValueError('Prebuilt data cache has incompatible baseline temperature/feed/land settings; rebuild with the run configuration')
+    if run_cache.get('baseline_scope') != _baseline_scope_identity(universe, config, future_last_only):
+        raise ValueError('Prebuilt baseline cache has incompatible year/country/commodity scope; rebuild it for this run')
+
+
 def build_run_baseline_cache(
     paths: DataPaths,
     cfg: ScenarioConfig,
     universe: Universe,
     *,
     future_last_only: bool = False,
+    runtime_config: Optional[RunConfiguration] = None,
 ) -> Dict[str, Any]:
+    runtime_config = runtime_config or RunConfiguration.capture(CFG)
+    from bioenergy_sci import physical_settings
+    baseline_cfg = physical_settings(runtime_config.as_dict())
+    from response_data_provenance import response_input_signature
+    baseline_response_options = resolve_model_options(baseline_cfg,
+        explicit={'response_input_signature': response_input_signature(paths)})
+    from pasture_feed_contract import configure_paths
+    from pasture_luc_accounts import input_fingerprint
+    configure_paths(paths,baseline_cfg)
     # Keep non-solver support commodities in the pipeline cache. Roundwood is
     # excluded from the market solve but remains required by LUC bookkeeping.
     exclude_comms = {'1', '2'}
     active_years = _active_years_for_run(universe, future_last_only)
     cache_key = (
         _file_cache_signature(paths.dict_v3_path),
+        baseline_response_options.signature,
+        FOOD_DEMAND_REFERENCE_VERSION,
+        str(input_fingerprint(getattr(paths,'pasture_feed_bundle',''))),
         _file_cache_signature(paths.elasticity_xlsx),
         _file_cache_signature(paths.temperature_xlsx),
         _file_cache_signature(getattr(paths, 'prices_csv', None)),
@@ -10008,23 +9738,23 @@ def build_run_baseline_cache(
         _file_cache_signature(getattr(paths, 'bioenergy_resource_constraints_csv', None)),
         _file_cache_signature(paths.manure_stock_with_ratio_csv),
         _file_cache_signature(paths.fertilizer_efficiency_xlsx),
-        _file_cache_signature(paths.feed_coeff_xlsx),
-        _file_cache_signature(paths.feed_need_xlsx),
-        _file_cache_signature(paths.grass_ratio_xlsx),
-        _file_cache_signature(paths.pasture_dm_yield_xlsx),
+        (_file_cache_signature(paths.feed_coeff_xlsx) if paths.pasture_feed_input_mode=='legacy_diagnostic' else 'verified_csv'),
+        (_file_cache_signature(paths.feed_need_xlsx) if paths.pasture_feed_input_mode=='legacy_diagnostic' else 'verified_csv'),
+        (_file_cache_signature(paths.grass_ratio_xlsx) if paths.pasture_feed_input_mode=='legacy_diagnostic' else 'verified_csv'),
+        (_file_cache_signature(paths.pasture_dm_yield_xlsx) if paths.pasture_feed_input_mode=='legacy_diagnostic' else 'verified_csv'),
         _file_cache_signature(paths.land_cover_base_xlsx),
         _file_cache_signature(paths.luh2_states_nc),
         _file_cache_signature(paths.luh2_mask_nc),
         _file_cache_signature(paths.luh2_transitions_nc),
         _file_cache_signature(paths.luc_param_xlsx),
-        str(CFG.get('feed_requirement_scheme') or ''),
-        str(CFG.get('base_land_cover_source', 'LUH2') or 'LUH2'),
-        str(CFG.get('temperature_scenario') or CFG.get('sspdb_scenario') or ''),
-        str(CFG.get('temperature_region') or ''),
-        str(CFG.get('temperature_variable') or ''),
-        str(CFG.get('temperature_model') or ''),
-        str(CFG.get('temperature_model_aggregation') or ''),
-        bool(CFG.get('temperature_strict', True)),
+        str(baseline_cfg.get('feed_requirement_scheme') or ''),
+        str(baseline_cfg.get('base_land_cover_source', 'LUH2') or 'LUH2'),
+        str(baseline_cfg.get('temperature_scenario') or baseline_cfg.get('sspdb_scenario') or ''),
+        str(baseline_cfg.get('temperature_region') or ''),
+        str(baseline_cfg.get('temperature_variable') or ''),
+        str(baseline_cfg.get('temperature_model') or ''),
+        str(baseline_cfg.get('temperature_model_aggregation') or ''),
+        bool(baseline_cfg.get('temperature_strict', True)),
         bool(paths.use_simplified_land_cover),
         bool(future_last_only),
         int(cfg.years_hist_end or 2020),
@@ -10048,21 +9778,25 @@ def build_run_baseline_cache(
         apply_temperature_multiplier_to_nodes(
             paths.temperature_xlsx,
             prepared_nodes,
-            scenario=CFG.get('temperature_scenario') or CFG.get('sspdb_scenario'),
-            region=CFG.get('temperature_region'),
-            variable=CFG.get('temperature_variable'),
-            model=CFG.get('temperature_model'),
-            model_aggregation=CFG.get('temperature_model_aggregation'),
-            strict=bool(CFG.get('temperature_strict', True)),
+            scenario=baseline_cfg.get('temperature_scenario') or baseline_cfg.get('sspdb_scenario'),
+            region=baseline_cfg.get('temperature_region'),
+            variable=baseline_cfg.get('temperature_variable'),
+            model=baseline_cfg.get('temperature_model'),
+            model_aggregation=baseline_cfg.get('temperature_model_aggregation'),
+            strict=bool(baseline_cfg.get('temperature_strict', True)),
         )
     except Exception:
-        if CFG.get('temperature_strict', True):
+        if baseline_cfg.get('temperature_strict', True):
             raise
         pass
 
     cache: Dict[str, Any] = {
         'future_last_only': bool(future_last_only),
+        'response_data_version': FOOD_DEMAND_REFERENCE_VERSION,
+        'model_response_signature': baseline_response_options.signature,
+        'baseline_configuration_signature': baseline_configuration_signature(baseline_cfg),
         'active_years': list(active_years),
+        'baseline_scope': _baseline_scope_identity(universe, cfg, future_last_only),
         'node_blueprint': node_blueprint,
         'prepared_node_blueprint': [
             _node_to_prepared_blueprint_row(node)
@@ -10070,7 +9804,7 @@ def build_run_baseline_cache(
         ],
     }
 
-    gfire_excel_path = os.path.join(get_input_base(), 'Emission', 'Emission_LULUCF_Historical_updated.xlsx')
+    gfire_excel_path = get_data_path('history_land_emissions')
     try:
         gfire_frames = load_fixed_gfire_emissions(
             excel_path=gfire_excel_path,
@@ -10088,7 +9822,7 @@ def build_run_baseline_cache(
     production_stats = load_production_statistics(
         paths,
         universe,
-        feed_requirement_scheme=CFG.get('feed_requirement_scheme'),
+        feed_requirement_scheme=baseline_cfg.get('feed_requirement_scheme'),
     )
     cache['production_stats'] = _clone_df_dict(production_stats)
 
@@ -10130,7 +9864,7 @@ def build_run_baseline_cache(
             universe=universe,
         )
     )
-    trade_imports, trade_exports = load_trade_import_export(paths, universe)
+    trade_imports, trade_exports = load_trade_import_export(paths, universe, rho_wood=rho_wood)
     cache['trade_imports'] = dict(trade_imports)
     cache['trade_exports'] = dict(trade_exports)
     cache['fbs_dsq'] = _clone_df(
@@ -10138,6 +9872,8 @@ def build_run_baseline_cache(
             paths.fbs_csv,
             paths.dict_v3_path,
             universe,
+            production_lookup=prod_lookup,
+            production_scope_reference=production_stats.get('dmi_production_reference'),
         )
     )
     cache['fbs_dsq_lookup'] = _build_demand_total_lookup(cache.get('fbs_dsq'))
@@ -10148,6 +9884,7 @@ def build_run_baseline_cache(
             production_lookup=prod_lookup,
             latest_hist_prod=latest_hist_prod,
             feed_override_df=None,
+            production_scope_reference=production_stats.get('dmi_production_reference'),
         )
     )
 
@@ -10162,7 +9899,7 @@ def build_run_baseline_cache(
                 paths.land_cover_base_xlsx,
                 universe,
                 years=active_years,
-                source=CFG.get('base_land_cover_source', 'LUH2'),
+                source=baseline_cfg.get('base_land_cover_source', 'LUH2'),
             )
         )
     else:
@@ -10174,6 +9911,7 @@ def build_run_baseline_cache(
                 years=active_years,
             )
         )
+    cache['pasture_luc_fingerprint']=input_fingerprint(paths.pasture_feed_bundle)
     _PIPELINE_STATIC_CACHE[cache_key] = cache
     return cache
 # main pipeline
@@ -10187,7 +9925,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
                      use_fao_modules: bool = False,
                     save_root: Optional[str] = None,
                      future_last_only: bool = False,
-                     use_linear: bool = True,
+                     use_linear: Optional[bool] = None,
                      fast_emis_only: bool = False,
                      fast_emis_year: int = 2080,
                      mc_precheck: bool = False,
@@ -10197,11 +9935,90 @@ def _run_one_pipeline_impl(paths: DataPaths,
                      strategy_cost_regions: Optional[Tuple[str, ...]] = None,
                      prebuilt_config: Optional[ScenarioConfig] = None,
                      prebuilt_universe: Optional[Universe] = None,
-                     prebuilt_run_cache: Optional[Dict[str, Any]] = None) -> str:
+                     prebuilt_run_cache: Optional[Dict[str, Any]] = None,
+                     response_options: Optional[ModelResponseOptions] = None,
+                     runtime_config: Optional[RunConfiguration] = None,
+                     summary_sink: Optional[dict] = None) -> str:
     """Run one scenario (or MC draw) end-to-end and write results under {save_root}/{scenario_id}/"""
+    runtime_config = runtime_config or RunConfiguration.capture(CFG)
+    from bioenergy_sci import physical_settings
+    effective_cfg = physical_settings(runtime_config.as_dict())
+    from baseline_productivity import load_baseline_productivity, apply_shared_crop_yields, apply_shared_feed_resources
+    baseline_productivity = load_baseline_productivity(effective_cfg.get('baseline_productivity_profile'))
+    response_options = resolve_model_options(effective_cfg, resolved=response_options)
+    effective_cfg.update(response_options.as_dict())
+    from pasture_feed_contract import configure_paths, load_bundle, source_requirements_contract
+    from pasture_luc_accounts import VERSION as LAND_ACCOUNT_VERSION, input_fingerprint
+    configure_paths(paths,effective_cfg)
+    if paths.pasture_feed_input_mode != 'verified':
+        raise ValueError('Formal pipeline requires verified pasture/feed inputs; legacy_diagnostic is only for isolated audits')
+    from processing_feed_supply import POLICIES
+    processing_policy=effective_cfg.get('processing_coproduct_policy','static_reference_shares')
+    if processing_policy not in POLICIES:
+        raise ValueError('Unsupported processing_coproduct_policy: '+str(processing_policy))
+    verified_bundle=load_bundle(paths.pasture_feed_bundle,scenario=scenario_id,
+        require_afforestation=effective_cfg.get('afforestation_cap_basis','source_specific_area')!='disabled',
+        future_recipe_policy='historical_reference' if processing_policy=='static_reference_shares' else 'provided')
+    paths.verified_pasture_bundle=verified_bundle
+    origin_mode=effective_cfg.get('feed_origin_allocation','fixed_reference')
+    if origin_mode not in {'fixed_reference','verified_quality_sources'}:
+        raise ValueError('Unsupported feed origin allocation policy: '+str(origin_mode))
+    origin_compatibility=None
+    if origin_mode=='verified_quality_sources':
+        if processing_policy!='static_reference_shares':
+            raise ValueError('Verified quality origins require the audited static reference recipe')
+        from feed_origin_compatibility import load_feed_origin_compatibility
+        origin_path=effective_cfg.get('feed_origin_compatibility_profile')
+        if not origin_path:raise ValueError('Verified quality origins require their compiled evidence profile')
+        origin_compatibility=load_feed_origin_compatibility(origin_path,Path(paths.pasture_feed_bundle)/'feed_sources.csv')
+
+    if verified_bundle.dmi_reference is None:
+        raise ValueError('Formal runs require dmi_2020 frozen reference accounts')
+    paths.dmi_reference=verified_bundle.dmi_reference
+    from luc_process_labels import validate_luc_dictionary
+    land_options={'version':LAND_ACCOUNT_VERSION,'afforestation_cap_basis':effective_cfg.get('afforestation_cap_basis','source_specific_area'),
+                  'atol_ha':effective_cfg.get('land_balance_atol_ha',1e-4),'rtol':effective_cfg.get('land_balance_rtol',1e-9),
+                  'other_natural_land_buffer_enabled':effective_cfg.get('other_natural_land_buffer_enabled',False),
+                  'other_natural_land_buffer_priority':effective_cfg.get('other_natural_land_buffer_priority','fixed_market'),
+                  'land_cost_coupling':effective_cfg.get('land_cost_coupling','joint')}
+    land_options['cotton_joint_accounts'] = True
+    land_options['afforestation_other_natural_enabled'] = bool(land_options['other_natural_land_buffer_enabled']
+        and verified_bundle.frames['afforestation.csv'].source_class.eq('O').any())
+    validate_luc_dictionary(paths.dict_v3_path, other_afforestation=land_options['afforestation_other_natural_enabled'])
+    if land_options['other_natural_land_buffer_enabled']:
+        if str(effective_cfg.get('luc_response_engine','legacy')).lower() != 'cohort':
+            raise ValueError('Other-natural land buffer requires directional cohort carbon accounting')
+    if _resolve_luc_coupling_mode(effective_cfg) not in {'solver_luc','optimize_luc'}:
+        raise ValueError('Conserved land accounts require solver gross flows for LUC')
+    if bool(effective_cfg.get('clean_solver_land_conversion_cycles_for_luc',False)):
+        raise ValueError('Gross solver flows cannot be netted or remapped after optimization')
+    use_linear = response_options.use_linear_model
     import time
     import traceback
     start_time = time.time()
+    luc_response_engine = str(effective_cfg.get('luc_response_engine', 'legacy')).strip().lower()
+    if luc_response_engine not in {'legacy', 'cohort'}:
+        raise ValueError(f"Unsupported luc_response_engine={luc_response_engine!r}")
+    luc_response_cfg = None
+    luc_response_profile = None
+    luc_response_config_sha256 = None
+    if luc_response_engine == 'cohort':
+        import hashlib
+        import json
+        luc_response_profile = str(effective_cfg.get('luc_response_profile', 'legacy_reference'))
+        luc_response_cfg = load_response_config(
+            effective_cfg['luc_response_config_path'], luc_response_profile
+        )
+        # Load afresh on every invocation. Hash resolved settings, not only
+        # the path, so the run record distinguishes edited response profiles.
+        luc_response_config_sha256 = hashlib.sha256(
+            json.dumps(luc_response_cfg, sort_keys=True, separators=(',', ':'),
+                       ensure_ascii=True, allow_nan=False).encode('utf-8')
+        ).hexdigest()
+    from luc_response_identity import build_luc_response_identity
+    luc_accounting_identity = build_luc_response_identity(effective_cfg, input_paths={
+        'luc_param_xlsx': paths.luc_param_xlsx, 'dict_v3_path': paths.dict_v3_path,
+    })
     strategy_cost_owner_explicit = active_strategy_cost_keys is not None
     (
         active_strategy_cost_keys,
@@ -10220,11 +10037,11 @@ def _run_one_pipeline_impl(paths: DataPaths,
             )
         )
     try:
-        os.environ["NZF_DEBUG_LEVEL"] = str(max(0, int(CFG.get('debug_level', 0) or 0)))
+        os.environ["NZF_DEBUG_LEVEL"] = str(max(0, int(effective_cfg.get('debug_level', 0) or 0)))
     except Exception:
         os.environ["NZF_DEBUG_LEVEL"] = "0"
     print(f"\n{'='*100}")
-    print(f"[START] 开始运行情景: {scenario_id}")
+    print(f"[START] Starting scenario: {scenario_id}")
     print(f"{'='*100}\n")
     
     # Define the historical cutoff consistently with build_model.
@@ -10237,7 +10054,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
     else:
         save_root_path = Path(save_root)
         outdir = save_root_path if save_root_path.name == scenario_id else save_root_path / scenario_id
-    if CFG.get('clean_output_dir', False):
+    if effective_cfg.get('clean_output_dir', False):
         if outdir.exists():
             cleanup_errors = []
             for entry in outdir.iterdir():
@@ -10266,9 +10083,9 @@ def _run_one_pipeline_impl(paths: DataPaths,
                 pass
     model_logger = _configure_model_logger(log_dir, scenario_id)
     model_log_path = log_dir / "model.log"
-    _log_step(f"开始运行情景 {scenario_id}")
-    _log_step(f"日志文件路径：{log_dir}")
-    _log_step(f"模型日志文件：{model_log_path}")
+    _log_step(f"Starting scenario {scenario_id}")
+    _log_step(f"Log directory: {log_dir}")
+    _log_step(f"Model log file: {model_log_path}")
 
     def _utc_timestamp() -> str:
         return dt.datetime.now(dt.timezone.utc).isoformat()
@@ -10283,29 +10100,39 @@ def _run_one_pipeline_impl(paths: DataPaths,
         "schema_version": 1,
         "run_id": run_id,
         "scenario_id": str(scenario_id),
+        "resolved_model_options": response_options.as_dict(),
+        "model_response_signature": response_options.signature,
+        "food_demand_reference_version": FOOD_DEMAND_REFERENCE_VERSION,
         "pipeline_status": "running",
         "started_at_utc": _utc_timestamp(),
         "updated_at_utc": _utc_timestamp(),
         "output_dir": str(outdir),
         "solver": normalize_solver_status(None, sol_count=0, has_solution=False),
         "bioenergy": {
-            "requested": bool(CFG.get("bioenergy_enabled", False)),
+            "requested": bool(effective_cfg.get("bioenergy_enabled", False)),
             "effective": False,
-            "scenario": str(CFG.get("bioenergy_scenario", "") or ""),
+            "scenario": str(effective_cfg.get("bioenergy_scenario", "") or ""),
             "postsolve_status": "not_run",
         },
         "emissions": {
+            "activity_version": EMISSION_ACTIVITY_VERSION,
             "completeness": None,
             "manifest": EMISSION_MODULE_MANIFEST_FILENAME,
             "modules": copy.deepcopy(emission_module_records),
         },
         "run_config": {
+            "configuration_snapshot_sha256": runtime_config.sha256,
             "fast_emis_only": bool(fast_emis_only),
             "fast_emis_year": int(fast_emis_year),
             "future_last_only": bool(future_last_only),
             "use_linear": bool(use_linear),
             "use_fao_modules": bool(use_fao_modules),
             "resume_fingerprint": str(resume_fingerprint or ""),
+            "luc_response_engine": luc_response_engine,
+            "luc_accounting_identity": luc_accounting_identity,
+            "luc_response_profile": luc_response_profile,
+            "luc_response_config_sha256": luc_response_config_sha256,
+            "luc_response_config": copy.deepcopy(luc_response_cfg),
             "active_strategy_cost_keys": list(active_strategy_cost_keys or ()),
             "strategy_cost_owner_explicit": strategy_cost_owner_explicit,
             "strategy_cost_owner_source": strategy_cost_owner_source,
@@ -10344,6 +10171,8 @@ def _run_one_pipeline_impl(paths: DataPaths,
                 "message": str(error),
             }
         run_status_payload["updated_at_utc"] = _utc_timestamp()
+        if finished and pipeline_status == "completed":
+            run_status_payload["reference_artifacts"] = declare_reference_artifacts(outdir)
         if finished:
             run_status_payload["finished_at_utc"] = _utc_timestamp()
             run_status_payload["elapsed_seconds"] = max(
@@ -10351,7 +10180,21 @@ def _run_one_pipeline_impl(paths: DataPaths,
                 float(time.time() - start_time),
             )
         write_run_status(outdir, run_status_payload)
+        if summary_sink is not None and finished:
+            summary_sink["run_status"] = copy.deepcopy(run_status_payload)
+            summary_sink["accepted"] = run_status_payload["pipeline_status"] == "completed"
 
+    from scenario_run_identity import plain as _config_record_plain
+    (outdir / "run_configuration.json").write_text(json.dumps({
+        "schema": 1, "run_id": run_id, "scenario_id": str(scenario_id),
+        "configuration_snapshot_sha256": runtime_config.sha256,
+        "source_settings": _config_record_plain(runtime_config.as_dict()),
+        "paths": _config_record_plain(paths),
+        "scenario_config": _config_record_plain(prebuilt_config or ScenarioConfig()),
+        "output_dir": str(outdir),
+        "initialization": get_setting("initialization"),
+        "resolved_model_options": response_options.as_dict(),
+    }, indent=2, ensure_ascii=False, allow_nan=False), encoding="utf-8")
     _persist_run_status("running")
 
     def _log_emission_intensity(emis_sum_local: Dict[str, pd.DataFrame],
@@ -10362,10 +10205,10 @@ def _run_one_pipeline_impl(paths: DataPaths,
                 return
             detail_df = emis_sum_local.get('long')
             if not isinstance(detail_df, pd.DataFrame) or detail_df.empty:
-                _log_step("[EMIS-INTENSITY] 无可用的排放明细（long为空）")
+                _log_step("[EMIS-INTENSITY] No emission details available (long is empty)")
                 return
             if not isinstance(production_df, pd.DataFrame) or production_df.empty:
-                _log_step("[EMIS-INTENSITY] 无可用的production_summary，跳过强度诊断")
+                _log_step("[EMIS-INTENSITY] No production_summary available; skipping intensity diagnostics")
                 return
 
             try:
@@ -10375,7 +10218,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
                 crop_items = set(emis_item_df[emis_item_df['Process'].isin(crop_procs)]['Item_Emis'].dropna().unique())
                 livestock_items = set(emis_item_df[emis_item_df['Process'].isin(livestock_procs)]['Item_Emis'].dropna().unique())
             except Exception as e:
-                _log_step(f"[EMIS-INTENSITY] 读取dict_v3失败，跳过强度诊断: {e}")
+                _log_step(f"[EMIS-INTENSITY] Failed to read dict_v3; skipping intensity diagnostics: {e}")
                 return
 
             target_years = [2020, 2080]
@@ -10389,7 +10232,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
 
             df = detail_df.copy()
             if 'M49_Country_Code' not in df.columns or 'GHG' not in df.columns or 'value' not in df.columns:
-                _log_step("[EMIS-INTENSITY] 排放明细缺少关键列，跳过强度诊断")
+                _log_step("[EMIS-INTENSITY] Emission details missing key columns; skipping intensity diagnostics")
                 return
             if 'year' in df.columns:
                 df['year'] = pd.to_numeric(df['year'], errors='coerce')
@@ -10401,7 +10244,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
 
             prod = production_df.copy()
             if 'M49_Country_Code' not in prod.columns or 'commodity' not in prod.columns or 'production_t' not in prod.columns:
-                _log_step("[EMIS-INTENSITY] production_summary缺少关键列，跳过强度诊断")
+                _log_step("[EMIS-INTENSITY] production_summary missing key columns; skipping intensity diagnostics")
                 return
             if 'year' in prod.columns:
                 prod['year'] = pd.to_numeric(prod['year'], errors='coerce')
@@ -10411,7 +10254,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
             prod = prod[prod['year'].isin(target_years)]
 
             _log_step("=" * 80)
-            _log_step("[EMIS-INTENSITY] 排放强度诊断（中国/美国/印度/巴西，2020/2080）")
+            _log_step("[EMIS-INTENSITY] Emission intensity diagnostics (China/USA/India/Brazil, 2020/2080)")
             _log_step("=" * 80)
             for country_name, m49_code in target_m49.items():
                 m49_norm = _infer_m49_code(m49_code)
@@ -10421,7 +10264,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
                 for yr in target_years:
                     emis_sub = df[(df['M49_Country_Code'] == m49_norm) & (df['year'] == yr)]
                     if emis_sub.empty:
-                        _log_step(f"[EMIS-INTENSITY] {display_name}({m49_norm}) {yr}年：无排放数据")
+                        _log_step(f"[EMIS-INTENSITY] {display_name}({m49_norm}) year {yr}: no emissions data")
                         continue
                     crop_emis = emis_sub[emis_sub['Process'].isin(crop_procs)]['co2eq_kt'].sum()
                     livestock_emis = emis_sub[emis_sub['Process'].isin(livestock_procs)]['co2eq_kt'].sum()
@@ -10434,19 +10277,19 @@ def _run_one_pipeline_impl(paths: DataPaths,
                     livestock_intensity = (livestock_emis * 1e3 / livestock_prod) if livestock_prod > 0 else None
 
                     _log_step(
-                        f"[EMIS-INTENSITY] {display_name}({m49_norm}) {yr}年 | "
-                        f"作物: 排放={crop_emis:,.2f} ktCO2eq, 产量={crop_prod:,.2f} t, 强度="
+                        f"[EMIS-INTENSITY] {display_name}({m49_norm}) year {yr} | "
+                        f"Crop: emissions={crop_emis:,.2f} ktCO2eq, prod={crop_prod:,.2f} t, intensity="
                         f"{crop_intensity:,.4f} tCO2eq/t" if crop_intensity is not None else
-                        f"[EMIS-INTENSITY] {display_name}({m49_norm}) {yr}年 | 作物: 排放={crop_emis:,.2f} ktCO2eq, 产量={crop_prod:,.2f} t, 强度=NA"
+                        f"[EMIS-INTENSITY] {display_name}({m49_norm}) year {yr} | Crop: emissions={crop_emis:,.2f} ktCO2eq, prod={crop_prod:,.2f} t, intensity=NA"
                     )
                     _log_step(
-                        f"[EMIS-INTENSITY] {display_name}({m49_norm}) {yr}年 | "
-                        f"畜牧: 排放={livestock_emis:,.2f} ktCO2eq, 产量={livestock_prod:,.2f} t, 强度="
+                        f"[EMIS-INTENSITY] {display_name}({m49_norm}) year {yr} | "
+                        f"Livestock: emissions={livestock_emis:,.2f} ktCO2eq, prod={livestock_prod:,.2f} t, intensity="
                         f"{livestock_intensity:,.4f} tCO2eq/t" if livestock_intensity is not None else
-                        f"[EMIS-INTENSITY] {display_name}({m49_norm}) {yr}年 | 畜牧: 排放={livestock_emis:,.2f} ktCO2eq, 产量={livestock_prod:,.2f} t, 强度=NA"
+                        f"[EMIS-INTENSITY] {display_name}({m49_norm}) year {yr} | Livestock: emissions={livestock_emis:,.2f} ktCO2eq, prod={livestock_prod:,.2f} t, intensity=NA"
                     )
         except Exception as e:
-            _log_step(f"[EMIS-INTENSITY] 强度诊断失败: {e}")
+            _log_step(f"[EMIS-INTENSITY] Intensity diagnostics failed: {e}")
     # 1) Universe & nodes
     cfg = prebuilt_config if isinstance(prebuilt_config, ScenarioConfig) else ScenarioConfig()
     if isinstance(prebuilt_universe, Universe):
@@ -10455,6 +10298,9 @@ def _run_one_pipeline_impl(paths: DataPaths,
         universe = build_universe_from_dict_v3(paths.dict_v3_path, cfg)
     base_year = int(getattr(cfg, 'years_hist_end', 2020) or 2020)
     run_cache = prebuilt_run_cache if isinstance(prebuilt_run_cache, dict) else {}
+    _validate_prebuilt_baseline_cache(run_cache, verified_fingerprint=verified_bundle.fingerprint,
+        response_options=response_options, effective_cfg=effective_cfg, universe=universe,
+        config=cfg, future_last_only=future_last_only)
     prepared_node_blueprint = run_cache.get('prepared_node_blueprint')
     node_blueprint = run_cache.get('node_blueprint')
     node_invariants_cached = isinstance(prepared_node_blueprint, list) and len(prepared_node_blueprint) > 0
@@ -10469,30 +10315,29 @@ def _run_one_pipeline_impl(paths: DataPaths,
     # At this point scenario_ctx is only for simple parameters such as land_carbon_price.
     # Recalculate D0-dependent parameters such as ruminant_intake_cap after loading D0.
     scenario_ctx = dict(scenario_params) if isinstance(scenario_params, dict) else {}
-
-    def _finite_land_carbon_price(raw: Any, fallback: Optional[float] = None) -> Optional[float]:
-        try:
-            val = float(raw)
-        except Exception:
-            return fallback
-        if not np.isfinite(val):
-            return fallback
-        return val
-
-    def _sanitize_land_carbon_price_by_year(raw_map: Any) -> Dict[int, float]:
-        if not isinstance(raw_map, dict):
-            return {}
-        out_map: Dict[int, float] = {}
-        for year_key, raw_val in raw_map.items():
-            try:
-                year_int = int(year_key)
-            except Exception:
+    if 'future_import_share_floor_by' not in scenario_ctx and effective_cfg.get('market_import_share_profile'):
+        profile = json.loads(Path(effective_cfg['market_import_share_profile']).read_text(encoding='utf-8'))
+        years_in_run = set(_active_years_for_run(universe, future_last_only))
+        countries_in_run, goods_in_run = set(universe.countries), set(universe.commodities)
+        floors = {}
+        for row in profile['future_import_share_floor_rows']:
+            account = (row['country'], row['commodity'], int(row['year']))
+            if account[2] not in years_in_run or account[0] not in countries_in_run or account[1] not in goods_in_run:
                 continue
-            out_map[year_int] = float(_finite_land_carbon_price(raw_val, 0.0) or 0.0)
-        return out_map
+            share = float(row['reference_import_share_floor'])
+            if account in floors or not 0. <= share <= 1.:
+                raise ValueError(f'Invalid calibrated import share for {account}: {share}')
+            floors[account] = share
+        scenario_ctx['future_import_share_floor_by'] = floors
+
+    from luc_cost_coefficients import price_knots as _sanitize_land_carbon_price_by_year
+    from pasture_luc_accounts import number as land_number
+
+    def _finite_land_carbon_price(raw, fallback=None):
+        return fallback if raw is None else land_number(raw, 'land carbon price')
 
     raw_lcp_by_year = scenario_ctx.get('land_carbon_price_by_year')
-    if isinstance(raw_lcp_by_year, dict) and raw_lcp_by_year:
+    if raw_lcp_by_year is not None and raw_lcp_by_year != {}:
         scenario_ctx['land_carbon_price_by_year'] = _sanitize_land_carbon_price_by_year(raw_lcp_by_year)
     else:
         scenario_lcp_raw = scenario_ctx.get('land_carbon_price', scenario_ctx.get('land_co2_price'))
@@ -10504,7 +10349,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
                 for y in universe.years
             }
         else:
-            default_land_price = CFG.get('land_carbon_price')
+            default_land_price = effective_cfg.get('land_carbon_price')
             default_price_val = _finite_land_carbon_price(default_land_price, None)
             if default_price_val is not None:
                 scenario_ctx['land_carbon_price_by_year'] = {
@@ -10512,7 +10357,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
                     for y in universe.years
                 }
     forest_area_multiplier = None
-    forest_area_allocation_mode = str(CFG.get('forest_area_allocation_mode', 'uniform') or 'uniform').strip().lower()
+    forest_area_allocation_mode = str(effective_cfg.get('forest_area_allocation_mode', 'uniform') or 'uniform').strip().lower()
     if isinstance(scenario_ctx, dict):
         forest_raw = scenario_ctx.get('forest_area_multiplier', scenario_ctx.get('forest_area_scale'))
         forest_mode_raw = scenario_ctx.get(
@@ -10532,18 +10377,21 @@ def _run_one_pipeline_impl(paths: DataPaths,
             if forest_area_multiplier is not None:
                 if not np.isfinite(forest_area_multiplier) or forest_area_multiplier <= 0:
                     _log_step(
-                        f"[LAND-SCENARIO] 忽略无效 forest_area_multiplier={forest_raw!r}；"
-                        "必须是有限正数"
+                        f"[LAND-SCENARIO] Ignoring invalid forest_area_multiplier={forest_raw!r}; "
+                        "must be a finite positive number"
                     )
                     forest_area_multiplier = None
                 elif abs(forest_area_multiplier - 1.0) > 1e-12:
                     _log_step(
-                        f"[LAND-SCENARIO] 启用森林面积倍率: {forest_area_multiplier:.4f} "
-                        f"(相对{base_year}年基准, mode={forest_area_allocation_mode})"
+                        f"[LAND-SCENARIO] Enabled forest area multiplier: {forest_area_multiplier:.4f} "
+                        f"(relative to {base_year} baseline, mode={forest_area_allocation_mode})"
                     )
     # Select IPCC/GLEAM dm_conversion_multiplier using feed_requirement_scheme.
-    scheme_norm = str(CFG.get('feed_requirement_scheme') or '').strip().lower()
+    scheme_norm = str(effective_cfg.get('feed_requirement_scheme') or '').strip().lower()
     if scheme_norm in ('ipcc', 'gleam'):
+        unavailable = scenario_ctx.get('unsupported_feed_benchmark_by_scheme', {}).get(scheme_norm)
+        if unavailable:
+            raise ValueError(unavailable)
         dm_key = 'dm_conversion_multiplier_ipcc' if scheme_norm == 'ipcc' else 'dm_conversion_multiplier_gleam'
         fr_key = 'feed_reduction_by_ipcc' if scheme_norm == 'ipcc' else 'feed_reduction_by_gleam'
         dm_map = scenario_ctx.get(dm_key, {})
@@ -10572,10 +10420,13 @@ def _run_one_pipeline_impl(paths: DataPaths,
         nodes = [n for n in nodes if n.year in keep]
     data = ScenarioData(nodes=nodes, universe=universe, config=cfg)
     active_years = sorted({n.year for n in data.nodes})
+    emission_years = emission_reporting_years(
+        active_years, fast=fast_emis_only, target_year=fast_emis_year, baseline_year=base_year)
+    run_status_payload["run_config"]["emission_reporting_years"] = emission_years
 
-    use_regional = bool(CFG.get('use_regional_aggregation', False))
+    use_regional = bool(effective_cfg.get('use_regional_aggregation', False))
     if use_regional and not _LINEAR_MODEL_AVAILABLE:
-        _log_step(" 未找到线性区域模块，无法执行区域聚合，自动回退到国家级。")
+        _log_step("Linear regional module not found; falling back to country level.")
         use_regional = False
     if _LINEAR_MODEL_AVAILABLE:
         try:
@@ -10585,20 +10436,20 @@ def _run_one_pipeline_impl(paths: DataPaths,
     
     # Report scenario_effects.
     _log_step("="*80)
-    _log_step(f"[DEBUG-SCENARIO] 情景ID: {scenario_id}")
+    _log_step(f"[DEBUG-SCENARIO] Scenario ID: {scenario_id}")
     _log_step(f"[DEBUG-SCENARIO] scenario_params: {scenario_params}")
     _log_step(f"[DEBUG-SCENARIO] scenario_effects: {'None' if scenario_effects is None else f'{len(scenario_effects)} effects'}")
     if scenario_effects:
         s_effects = [e for e in scenario_effects if e.scenario_id == scenario_id]
-        _log_step(f"[DEBUG-SCENARIO] 当前情景({scenario_id})的effects数量: {len(s_effects)}")
+        _log_step(f"[DEBUG-SCENARIO] Effect count for current scenario ({scenario_id}): {len(s_effects)}")
         if s_effects:
             for i, e in enumerate(s_effects[:3], 1):
                 _log_step(f"  [{i}] kind={e.kind}, unit={e.unit}, value_2080={e.value_2080}, commodities={e.commodities[:2] if len(e.commodities) > 2 else e.commodities}...")
     _log_step("="*80)
     
     _log_step(f"active_years: {active_years}")
-    _log_step(f"年份范围: {min(active_years)} - {max(active_years)}, 共 {len(active_years)} 年")
-    _log_step("\u5df2\u6784\u5efa Universe \u4e0e\u8282\u70b9")
+    _log_step(f"Year range: {min(active_years)} - {max(active_years)}, total {len(active_years)} years")
+    _log_step("Built Universe and nodes")
     
     # Immediately verify scenario_effects propagation.
     _log_step("="*80)
@@ -10607,7 +10458,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
     _log_step(f"[SCENARIO CHECK] scenario_effects: {'None' if scenario_effects is None else f'{len(scenario_effects)} effects'}")
     if scenario_effects:
         s1_count = sum(1 for e in scenario_effects if e.scenario_id == 'S1')
-        _log_step(f"[SCENARIO CHECK] S1 effects数量: {s1_count}")
+        _log_step(f"[SCENARIO CHECK] S1 effect count: {s1_count}")
     _log_step("="*80)
     luc_area_long = pd.DataFrame()
     luc_emis_detail = pd.DataFrame()
@@ -10628,7 +10479,11 @@ def _run_one_pipeline_impl(paths: DataPaths,
     if run_cache.get('gfire_emission_frames') is not None:
         gfire_emission_frames = _clone_df_dict(run_cache.get('gfire_emission_frames'), deep=False)
         gfire_combined_df = _clone_df(run_cache.get('gfire_combined_df'), deep=False)
-        validate_fixed_gfire_coverage({'combined': gfire_combined_df}, active_years)
+        if fast_emis_only:
+            gfire_emission_frames = {key: filter_emission_years(value, emission_years)
+                                    for key, value in gfire_emission_frames.items()}
+            gfire_combined_df = filter_emission_years(gfire_combined_df, emission_years)
+        validate_fixed_gfire_coverage({'combined': gfire_combined_df}, emission_years)
         mark_emission_module(
             emission_module_records,
             "GFIRE",
@@ -10648,17 +10503,18 @@ def _run_one_pipeline_impl(paths: DataPaths,
             notes="Loaded from the per-process static runtime cache.",
         )
         _log_step(
-            f"加载GFIRE固定排放(缓存): hist={len(gfire_emission_frames.get('historical', pd.DataFrame()))}, "
+            f"Loaded GFIRE fixed emissions (cached): hist={len(gfire_emission_frames.get('historical', pd.DataFrame()))}, "
             f"future={len(gfire_emission_frames.get('future_extension', pd.DataFrame()))}, "
             f"combined={len(gfire_combined_df)}"
         )
     else:
-        gfire_excel_path = os.path.join(get_input_base(), 'Emission', 'Emission_LULUCF_Historical_updated.xlsx')
+        gfire_excel_path = get_data_path('history_land_emissions')
         try:
             gfire_emission_frames = load_fixed_gfire_emissions(
                 excel_path=gfire_excel_path,
                 dict_v3_path=paths.dict_v3_path,
-                active_years=active_years,
+                active_years=emission_years,
+                report_years=emission_years if fast_emis_only else None,
                 country_by_m49=universe.country_by_m49,
                 iso3_by_country=universe.iso3_by_country,
             )
@@ -10680,7 +10536,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
                     else "GFIRE loader returned no combined emission rows."
                 ),
             )
-            _log_step(f"加载GFIRE固定排放: hist={len(gfire_emission_frames.get('historical', pd.DataFrame()))}, "
+            _log_step(f"Loaded GFIRE fixed emissions: hist={len(gfire_emission_frames.get('historical', pd.DataFrame()))}, "
                       f"future={len(gfire_emission_frames.get('future_extension', pd.DataFrame()))}, "
                       f"combined={len(gfire_combined_df)}")
         except Exception as exc:
@@ -10695,7 +10551,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
             _log_step(f"WARNING: Savanna/Peatlands fire emissions merge failed: {exc}")
     # 2) Elasticities
     if node_invariants_cached:
-        _log_step("[CACHE] 使用缓存节点弹性与温度乘子")
+        _log_step("[CACHE] Using cached node elasticities and temperature multipliers")
     else:
         apply_supply_ty_elasticity(data.nodes, paths.elasticity_xlsx)
         # Demand cross-price & population elasticities
@@ -10706,32 +10562,37 @@ def _run_one_pipeline_impl(paths: DataPaths,
             apply_temperature_multiplier_to_nodes(
                 paths.temperature_xlsx,
                 data.nodes,
-                scenario=CFG.get('temperature_scenario') or CFG.get('sspdb_scenario'),
-                region=CFG.get('temperature_region'),
-                variable=CFG.get('temperature_variable'),
-                model=CFG.get('temperature_model'),
-                model_aggregation=CFG.get('temperature_model_aggregation'),
-                strict=bool(CFG.get('temperature_strict', True)),
+                scenario=effective_cfg.get('temperature_scenario') or effective_cfg.get('sspdb_scenario'),
+                region=effective_cfg.get('temperature_region'),
+                variable=effective_cfg.get('temperature_variable'),
+                model=effective_cfg.get('temperature_model'),
+                model_aggregation=effective_cfg.get('temperature_model_aggregation'),
+                strict=bool(effective_cfg.get('temperature_strict', True)),
             )
         except Exception:
-            if CFG.get('temperature_strict', True):
+            if effective_cfg.get('temperature_strict', True):
                 raise
             pass
-    _log_step("\u5df2\u52a0\u8f7d\u4f9b\u9700\u5f39\u6027\u4e0e\u6e29\u5ea6\u4e58\u5b50")
+    _log_step("Loaded supply/demand elasticities and temperature multipliers")
     # 3) Activities (S2 auto-build)
     production_stats = run_cache.get('production_stats')
     if isinstance(production_stats, dict) and production_stats:
-        _log_step("[CACHE] 使用缓存 production_stats")
+        _log_step("[CACHE] Using cached production_stats")
     else:
         production_stats = load_production_statistics(
             paths,
             universe,
-            feed_requirement_scheme=CFG.get('feed_requirement_scheme'),
+            feed_requirement_scheme=effective_cfg.get('feed_requirement_scheme'),
         )
     # All default DataFrames include M49_Country_Code.
     production_df = _clone_df(run_cache.get('production_df'), deep=False) if run_cache.get('production_df') is not None else production_stats.get('production', pd.DataFrame(columns=['M49_Country_Code','country','iso3','year','commodity','production_t']))
     yield_hist_df = production_stats.get('yield', pd.DataFrame(columns=['M49_Country_Code','country','iso3','year','commodity','yield_t_per_ha']))
+    if 'base_yield_peer_audit' in production_stats:
+        production_stats['base_yield_peer_audit'].to_csv(outdir/'base_yield_peer_audit.csv', index=False)
     area_hist_df = production_stats.get('area', pd.DataFrame(columns=['M49_Country_Code','country','iso3','year','commodity','area_ha']))
+    oilcrop_area_audit=area_hist_df.attrs.get('oilcrop_area_audit')
+    if isinstance(oilcrop_area_audit,pd.DataFrame):
+        oilcrop_area_audit.to_csv(outdir/'oilcrop_area_scope_audit.csv',index=False)
     slaughter_hist_df = production_stats.get('slaughter', pd.DataFrame(columns=['M49_Country_Code','country','iso3','year','commodity','slaughter_head']))
     livestock_yield_df = production_stats.get('livestock_yield', pd.DataFrame(columns=['M49_Country_Code','country','iso3','year','commodity','yield_t_per_head']))
     stock_hist_df = production_stats.get('stock', pd.DataFrame(columns=['M49_Country_Code','country','iso3','year','commodity','stock_head']))
@@ -10739,6 +10600,12 @@ def _run_one_pipeline_impl(paths: DataPaths,
     fertilizer_amt_df = production_stats.get('fertilizer_amount', pd.DataFrame(columns=['M49_Country_Code','country','iso3','year','commodity','fertilizer_n_input_t']))
     feed_req_df = production_stats.get('feed_requirement', pd.DataFrame(columns=['M49_Country_Code','country','iso3','year','commodity','feed_requirement_kg_per_head']))
     manure_ratio_df = production_stats.get('manure_management_ratio', pd.DataFrame(columns=['M49_Country_Code','country','iso3','year','commodity','manure_management_ratio']))
+    for key in ('dmi_reference_accounts','dmi_stock_reference','dmi_production_reference','dmi_reference_gaps',
+                'crop_yield_reference_audit'):
+        frame=production_stats.get(key)
+        if isinstance(frame,pd.DataFrame):frame.to_csv(outdir/(key+'.csv'),index=False)
+    (outdir/'dmi_reference_fingerprint.json').write_text(
+        json.dumps(verified_bundle.fingerprint.get('dmi',{}),indent=2,default=str),encoding='utf-8')
     base_year = int(cfg.years_hist_end or 2020)
     yield_effective_df = yield_hist_df
     yield_mult_applied = False
@@ -10799,7 +10666,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
         fert_base = _build_base_map(fertilizer_eff_df, 'fertilizer_efficiency_kgN_per_ha')
         manure_base = _build_base_map(manure_ratio_df, 'manure_management_ratio')
         feed_base = _build_base_map(feed_req_df, 'feed_requirement_kg_per_head')
-        mode = str(CFG.get('mc_y2020_non_ef_mode', 'shared') or 'shared').strip().lower()
+        mode = str(effective_cfg.get('mc_y2020_non_ef_mode', 'shared') or 'shared').strip().lower()
         if mode in ('a', 'country', 'per_country', 'independent', 'per-country'):
             mode = 'per_country'
         elif mode in ('per_country_commodity', 'country_commodity', 'per-country-commodity', 'per_country_item', 'per-item'):
@@ -10914,6 +10781,12 @@ def _run_one_pipeline_impl(paths: DataPaths,
         return out
 
     def _apply_yield_multiplier(df: pd.DataFrame, yield_mult_map: Dict[Tuple[str, str, int], float], base_year_val: int) -> Tuple[pd.DataFrame, bool]:
+        if yield_mult_map:
+            values = pd.to_numeric(pd.Series(yield_mult_map, dtype=object), errors='raise')
+            invalid = ~np.isfinite(values) | values.le(0)
+            if invalid.any():
+                raise ValueError(f"Invalid yield_multiplier (must be finite and positive): {values[invalid].to_dict()}")
+            yield_mult_map = values.to_dict()
         if not isinstance(df, pd.DataFrame) or df.empty or not yield_mult_map:
             return df, False
         df = df.copy()
@@ -10921,7 +10794,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
         active_mask = year_num.gt(base_year_val)
         if not active_mask.any():
             return df, False
-        out = pd.Series(1.0, index=df.index, dtype='float64')
+        out = pd.Series(np.nan, index=df.index, dtype='float64')
         commodity_series = (
             df.get('commodity', pd.Series('', index=df.index))
             .fillna('')
@@ -10941,10 +10814,10 @@ def _run_one_pipeline_impl(paths: DataPaths,
             index=active_idx,
             dtype='object',
         )
-        out.loc[active_idx] = pd.to_numeric(country_keys.map(yield_mult_map), errors='coerce').fillna(1.0)
+        out.loc[active_idx] = country_keys.map(yield_mult_map)
         if 'M49_Country_Code' in df.columns:
             m49_series = df['M49_Country_Code'].map(_infer_m49_code).fillna('')
-            missing_mask = active_mask & out.eq(1.0) & m49_series.ne('')
+            missing_mask = active_mask & out.isna() & m49_series.ne('')
             if missing_mask.any():
                 missing_idx = df.index[missing_mask]
                 m49_keys = pd.Series(
@@ -10952,14 +10825,20 @@ def _run_one_pipeline_impl(paths: DataPaths,
                     index=missing_idx,
                     dtype='object',
                 )
-                mapped = pd.to_numeric(m49_keys.map(yield_mult_map), errors='coerce')
-                out.loc[missing_idx] = mapped.fillna(out.loc[missing_idx])
+                out.loc[missing_idx] = m49_keys.map(yield_mult_map)
+        out = out.fillna(1.0)
         yield_vals = pd.to_numeric(df.get('yield_t_per_ha'), errors='coerce')
         update_mask = active_mask & yield_vals.notna()
         df.loc[update_mask, 'yield_t_per_ha'] = yield_vals.loc[update_mask] * out.loc[update_mask]
         return df, True
 
     def _apply_yield_absolute(df: pd.DataFrame, yield_abs_map: Dict[Tuple[str, str, int], float], base_year_val: int) -> Tuple[pd.DataFrame, bool]:
+        if yield_abs_map:
+            values = pd.to_numeric(pd.Series(yield_abs_map, dtype=object), errors='raise')
+            invalid = ~np.isfinite(values) | values.le(0)
+            if invalid.any():
+                raise ValueError(f"Invalid yield_absolute_by (must be finite and positive): {values[invalid].to_dict()}")
+            yield_abs_map = values.to_dict()
         if not isinstance(df, pd.DataFrame) or df.empty or not yield_abs_map:
             return df, False
         df = df.copy()
@@ -10987,7 +10866,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
             index=active_idx,
             dtype='object',
         )
-        out.loc[active_idx] = pd.to_numeric(country_keys.map(yield_abs_map), errors='coerce')
+        out.loc[active_idx] = country_keys.map(yield_abs_map)
         if 'M49_Country_Code' in df.columns:
             m49_series = df['M49_Country_Code'].map(_infer_m49_code).fillna('')
             missing_mask = active_mask & out.isna() & m49_series.ne('')
@@ -10998,8 +10877,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
                     index=missing_idx,
                     dtype='object',
                 )
-                mapped = pd.to_numeric(m49_keys.map(yield_abs_map), errors='coerce')
-                out.loc[missing_idx] = mapped
+                out.loc[missing_idx] = m49_keys.map(yield_abs_map)
         update_mask = out.notna()
         if update_mask.any():
             df.loc[update_mask, 'yield_t_per_ha'] = out.loc[update_mask]
@@ -11008,7 +10886,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
     def _log_yield_diag(df: pd.DataFrame, tag: str) -> None:
         if not isinstance(df, pd.DataFrame) or df.empty:
             return
-        _log_step(f"[YIELD-DIAG]{tag} 关键国家单产均值对比 (t/ha)")
+        _log_step(f"[YIELD-DIAG]{tag} Key-country mean yield comparison (t/ha)")
         diag_targets = [
             ("'156", "China"),
             ("'840", "United States"),
@@ -11023,53 +10901,53 @@ def _run_one_pipeline_impl(paths: DataPaths,
             else:
                 df_country = df_country[df_country['country'].astype(str).str.strip() == label]
             if df_country.empty:
-                _log_step(f"[YIELD-DIAG]{tag} {label} (M49={m49_norm}) 无单产数据")
+                _log_step(f"[YIELD-DIAG]{tag} {label} (M49={m49_norm}) no yield data")
                 continue
             mean_2020 = df_country.loc[df_country['year'] == 2020, 'yield_t_per_ha'].mean()
             mean_2080 = df_country.loc[df_country['year'] == 2080, 'yield_t_per_ha'].mean()
             mean_2020_str = f"{mean_2020:.4g}" if pd.notna(mean_2020) else "NA"
             mean_2080_str = f"{mean_2080:.4g}" if pd.notna(mean_2080) else "NA"
             _log_step(f"[YIELD-DIAG]{tag} {label} (M49={m49_norm}) 2020={mean_2020_str}, 2080={mean_2080_str}")
-    try:
-        future_years = sorted(y for y in active_years if y > base_year)
-        if isinstance(yield_effective_df, pd.DataFrame) and not yield_effective_df.empty:
-            yield_effective_df = yield_effective_df.copy()
-            if 'M49_Country_Code' in yield_effective_df.columns:
-                yield_effective_df['M49_Country_Code'] = yield_effective_df['M49_Country_Code'].apply(_infer_m49_code)
-            if future_years:
-                base_rows = yield_effective_df[yield_effective_df['year'] == base_year]
-                if base_rows.empty:
-                    _log_step(f"[YIELD] 缺少{base_year}单产，未来年无法基于基期扩展")
-                else:
-                    existing_years = set(int(y) for y in yield_effective_df['year'].unique())
-                    missing_years = [y for y in future_years if y not in existing_years]
-                    if missing_years:
-                        extended_rows = []
-                        for y in missing_years:
-                            tmp = base_rows.copy()
-                            tmp['year'] = y
-                            extended_rows.append(tmp)
-                        if extended_rows:
-                            yield_effective_df = pd.concat([yield_effective_df] + extended_rows, ignore_index=True)
-            yield_mult = scenario_ctx.get('yield_multiplier', {}) if isinstance(scenario_ctx, dict) else {}
-            if yield_mult:
-                yield_effective_df, yield_mult_applied = _apply_yield_multiplier(
-                    yield_effective_df, yield_mult, base_year
-                )
-            yield_abs = scenario_ctx.get('yield_absolute_by', {}) if isinstance(scenario_ctx, dict) else {}
-            if yield_abs:
-                yield_effective_df, _ = _apply_yield_absolute(
-                    yield_effective_df, yield_abs, base_year
-                )
-    except Exception as e:
-        _log_step(f"[YIELD] 构建未来单产失败，回退到历史单产: {e}")
-        yield_effective_df = yield_hist_df
+    future_years = sorted(y for y in active_years if y > base_year)
+    if isinstance(yield_effective_df, pd.DataFrame) and not yield_effective_df.empty:
+        yield_effective_df = yield_effective_df.copy()
+        if 'M49_Country_Code' in yield_effective_df.columns:
+            yield_effective_df['M49_Country_Code'] = yield_effective_df['M49_Country_Code'].apply(_infer_m49_code)
+        if future_years:
+            base_rows = yield_effective_df[yield_effective_df['year'] == base_year]
+            if base_rows.empty:
+                _log_step(f"[YIELD] Missing {base_year} yield; cannot extend future years from base")
+            else:
+                # Future coverage belongs to each country/commodity account;
+                # one reported country must not suppress the others' references.
+                keys = ['country', 'commodity']
+                base_keys = pd.MultiIndex.from_frame(base_rows[keys])
+                extended_rows = []
+                for y in future_years:
+                    existing = yield_effective_df.loc[yield_effective_df['year'].eq(y), keys]
+                    missing = ~base_keys.isin(pd.MultiIndex.from_frame(existing))
+                    tmp = base_rows.loc[missing].copy()
+                    if not tmp.empty:
+                        tmp['year'] = y
+                        extended_rows.append(tmp)
+                if extended_rows:
+                    yield_effective_df = pd.concat([yield_effective_df] + extended_rows, ignore_index=True)
+        yield_mult = scenario_ctx.get('yield_multiplier', {}) if isinstance(scenario_ctx, dict) else {}
+        if yield_mult:
+            yield_effective_df, yield_mult_applied = _apply_yield_multiplier(
+                yield_effective_df, yield_mult, base_year
+            )
+        yield_abs = scenario_ctx.get('yield_absolute_by', {}) if isinstance(scenario_ctx, dict) else {}
+        if yield_abs:
+            yield_effective_df, _ = _apply_yield_absolute(
+                yield_effective_df, yield_abs, base_year
+            )
     try:
         if yield_mult_applied:
             yield_diag_pending = False
             _log_yield_diag(yield_effective_df, "")
     except Exception as e:
-        _log_step(f"[YIELD-DIAG] 单产诊断失败: {e}")
+        _log_step(f"[YIELD-DIAG] Yield diagnostics failed: {e}")
     # if DEBUG_DUMP_INTERMEDIATE is set, write key DataFrames to workspace and exit early
     try:
         if os.environ.get('DEBUG_DUMP_INTERMEDIATE') == '1':
@@ -11097,7 +10975,6 @@ def _run_one_pipeline_impl(paths: DataPaths,
             return str(outdir)
     except Exception as _e:
         pass  # Ignore dump failures.
-    # Print actual livestock DataFrame contents.
     print(f"  slaughter_hist_df: {len(slaughter_hist_df)} rows")
     print(f"  livestock_yield_df: {len(livestock_yield_df)} rows")
     print(f"  stock_hist_df: {len(stock_hist_df)} rows")
@@ -11134,16 +11011,19 @@ def _run_one_pipeline_impl(paths: DataPaths,
         if not feed_conversion_multiplier:
             feed_outputs = _clone_feed_demand_outputs(run_cache.get('feed_demand_base'), deep=True)
             if feed_outputs is not None:
-                _log_step("[CACHE] 使用缓存 base feed demand outputs")
+                _log_step("[CACHE] Using cached base feed demand outputs")
         if feed_outputs is None:
             feed_outputs = build_feed_demand_from_stock(
                 stock_df=stock_hist_df,
+                production_df=production_df,
+                scenario_params=scenario_ctx,
+                feed_efficiency=cfg.feed_efficiency,
                 universe=universe,
                 maps=item_maps,
                 paths=paths,
                 years=universe.years,
                 conversion_multiplier=feed_conversion_multiplier,
-                feed_requirement_scheme=CFG.get('feed_requirement_scheme'),
+                feed_requirement_scheme=effective_cfg.get('feed_requirement_scheme'),
             )
             if not feed_conversion_multiplier and isinstance(run_cache, dict):
                 cached_feed_outputs = _clone_feed_demand_outputs(feed_outputs, deep=True)
@@ -11188,6 +11068,8 @@ def _run_one_pipeline_impl(paths: DataPaths,
                 })
             feed_eff_df = pd.DataFrame(rows)
     except Exception as exc:
+        if paths.pasture_feed_input_mode == 'verified':
+            raise RuntimeError(f'Verified feed reconstruction failed; no fallback to the old feed account: {exc}') from exc
         _log_step(f"Feed demand reconstruction failed, fallback to FAOSTAT feed data. Detail: {exc}")
 
     nutrition_feed_t_map_base = _build_nutrition_feed_map_from_df(feed_override_df, universe=universe)
@@ -11198,7 +11080,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
         base_rows = grass_requirement_df[grass_requirement_df['year'] == base_year]
         base_countries = set(base_rows['country'].dropna().unique()) if 'country' in base_rows.columns else set()
         missing_countries = sorted(set(universe.countries) - base_countries)
-        if missing_countries:
+        if missing_countries and paths.pasture_feed_input_mode == 'legacy_diagnostic':
             _log_step(f"[GRASS-BASE] missing base-year grass_area_need_ha countries (year={base_year}, count={len(missing_countries)}):")
             _log_step(", ".join(missing_countries))
             # Detailed diagnostics for missing base-year grass requirement.
@@ -11316,7 +11198,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
     # Roundwood unit conversion: m3 -> ton (tDM) using rho_wood from LUC params
     if 'rho_wood' in run_cache:
         rho_wood = float(run_cache.get('rho_wood') or 0.5)
-        _log_step(f"[ROUNDWOOD] 使用缓存 rho_wood={rho_wood:.6g} tDM/m3")
+        _log_step(f"[ROUNDWOOD] Using cached rho_wood={rho_wood:.6g} tDM/m3")
     else:
         rho_wood = 0.5
         try:
@@ -11328,13 +11210,13 @@ def _run_one_pipeline_impl(paths: DataPaths,
 
     if run_cache.get('roundwood_supply_df') is not None:
         roundwood_supply_df = _clone_df(run_cache.get('roundwood_supply_df'), deep=False)
-        _log_step(f"[ROUNDWOOD] 使用缓存 roundwood_supply_df: {len(roundwood_supply_df)} 行")
+        _log_step(f"[ROUNDWOOD] Using cached roundwood_supply_df: {len(roundwood_supply_df)} rows")
     else:
         roundwood_supply_df = load_roundwood_supply(paths.trade_forestry_csv, universe, years=active_years)
 
     if run_cache.get('production_df') is not None:
         production_df = _clone_df(run_cache.get('production_df'), deep=False)
-        _log_step(f"[CACHE] 使用缓存 production_df(含Roundwood): {len(production_df)} 行")
+        _log_step(f"[CACHE] Using cached production_df (with Roundwood): {len(production_df)} rows")
     elif isinstance(roundwood_supply_df, pd.DataFrame) and not roundwood_supply_df.empty:
         try:
             production_df = _merge_roundwood_into_production_df(
@@ -11343,9 +11225,9 @@ def _run_one_pipeline_impl(paths: DataPaths,
                 universe=universe,
                 rho_wood=rho_wood,
             )
-            _log_step(f" 已将 Roundwood 产量数据合并到 production_df")
+            _log_step(f"Merged Roundwood production into production_df")
         except Exception as e:
-            _log_step(f" 合并 Roundwood 到 production_df 失败: {e}")
+            _log_step(f"Failed to merge Roundwood into production_df: {e}")
     
     prod_lookup: Dict[Tuple[str, str, int], float] = {}
     latest_hist_prod: Dict[Tuple[str, str], Tuple[int, float]] = {}
@@ -11354,7 +11236,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
         prod_lookup = dict(run_cache.get('prod_lookup') or {})
         latest_hist_prod = dict(run_cache.get('latest_hist_prod') or {})
         _log_step(
-            f"[CACHE] 使用缓存 prod_lookup={len(prod_lookup)}, latest_hist_prod={len(latest_hist_prod)}"
+            f"[CACHE] Using cached prod_lookup={len(prod_lookup)}, latest_hist_prod={len(latest_hist_prod)}"
         )
     elif len(production_df):
         prod_lookup, latest_hist_prod = _build_prod_maps_from_production_df(
@@ -11362,17 +11244,17 @@ def _run_one_pipeline_impl(paths: DataPaths,
             hist_end_year=int(cfg.years_hist_end or 2020),
         )
     # Fill future-node Q0 from hist_end baseline values.
-    _log_step(f"latest_hist_prod中的记录数: {len(latest_hist_prod)}")
+    _log_step(f"Records in latest_hist_prod: {len(latest_hist_prod)}")
     if len(production_df) > 0:
         all_commodities = production_df['commodity'].unique()
         livestock_commodities_in_prod = [c for c in all_commodities if any(kw in str(c).lower() for kw in livestock_keywords)]
-        _log_step(f"[诊断] production_df中的畜牧商品 ({len(livestock_commodities_in_prod)}个): {livestock_commodities_in_prod[:10]}")
+        _log_step(f"[Diag] Livestock items in production_df ({len(livestock_commodities_in_prod)}): {livestock_commodities_in_prod[:10]}")
         y2020_prod = production_df[production_df['year'] == 2020]
         if len(y2020_prod) > 0:
             livestock_2020 = y2020_prod[y2020_prod['commodity'].apply(lambda c: any(kw in str(c).lower() for kw in livestock_keywords))]
-            _log_step(f"[诊断] 2020年畜牧商品数据: {len(livestock_2020)} 行")
+            _log_step(f"[Diag] Year 2020 livestock rows: {len(livestock_2020)}")
     livestock_in_universe = [c for c in universe.commodities if any(kw in str(c).lower() for kw in livestock_keywords)]
-    _log_step(f"[诊断] universe.commodities中的畜牧商品 ({len(livestock_in_universe)}个): {livestock_in_universe}")
+    _log_step(f"[Diag] Livestock items in universe.commodities ({len(livestock_in_universe)}): {livestock_in_universe}")
     nodes_filled_q0 = 0
     nodes_missing_q0_livestock = []
     for n in data.nodes:
@@ -11388,12 +11270,15 @@ def _run_one_pipeline_impl(paths: DataPaths,
                         nodes_missing_q0_livestock.append((n.country, n.commodity, n.year))
         if val is not None:
             n.Q0 = float(val)
-    _log_step(f"为未来年份填充Q0的节点数: {nodes_filled_q0}")
+    _log_step(f"Future nodes populated with Q0: {nodes_filled_q0}")
+    from product_scope_adapter import apply_reviewed_production_scopes
+    product_scope_reference=production_stats.get('dmi_production_reference',pd.DataFrame())
+    apply_reviewed_production_scopes(data.nodes,product_scope_reference)
     if nodes_missing_q0_livestock:
-        _log_step(f"[诊断]  缺少Q0的畜牧节点示例: {nodes_missing_q0_livestock}")
+        _log_step(f"[Diag] Sample livestock nodes missing Q0: {nodes_missing_q0_livestock}")
     if run_cache.get('gce_act') is not None:
         gce_act = _clone_df_dict(run_cache.get('gce_act'), deep=False)
-        _log_step("[CACHE] 使用缓存 gce_act")
+        _log_step("[CACHE] Using cached gce_act")
     else:
         gce_act = build_gce_activity_tables(production_csv=paths.production_faostat_csv,
                                             fbs_csv=paths.fbs_csv,
@@ -11407,33 +11292,35 @@ def _run_one_pipeline_impl(paths: DataPaths,
         trade_imports = dict(run_cache.get('trade_imports') or {})
         trade_exports = dict(run_cache.get('trade_exports') or {})
         _log_step(
-            f"[CACHE] 使用缓存 trade flows: imports={len(trade_imports)}, exports={len(trade_exports)}"
+            f"[CACHE] Using cached trade flows: imports={len(trade_imports)}, exports={len(trade_exports)}"
         )
     else:
-        trade_imports, trade_exports = load_trade_import_export(paths, universe)
+        trade_imports, trade_exports = load_trade_import_export(paths, universe, rho_wood=rho_wood)
     # 4) Demand from FBS (Domestic supply quantity) with Item_Demand_Map mapping
     if run_cache.get('fbs_dsq') is not None:
         fbs_dsq = _clone_df(run_cache.get('fbs_dsq'), deep=False)
-        _log_step(f"[CACHE] 使用缓存 FBS DSQ: {len(fbs_dsq)} 行")
+        _log_step(f"[CACHE] Using cached FBS DSQ: {len(fbs_dsq)} rows")
     else:
         fbs_dsq = build_demand_total_from_fbs_domestic_supply(
             paths.fbs_csv,
             paths.dict_v3_path,
             universe,
+            production_lookup=prod_lookup,
+            production_scope_reference=product_scope_reference,
         )
     fbs_dsq_lookup = run_cache.get('fbs_dsq_lookup')
     if isinstance(fbs_dsq_lookup, dict) and fbs_dsq_lookup:
         applied_demand = _apply_demand_total_lookup_to_nodes(data.nodes, fbs_dsq_lookup)
-        _log_step(f"[CACHE] 使用缓存 FBS DSQ lookup: {len(fbs_dsq_lookup)} keys, applied={applied_demand}")
+        _log_step(f"[CACHE] Using cached FBS DSQ lookup: {len(fbs_dsq_lookup)} keys, applied={applied_demand}")
     else:
         apply_demand_total_to_nodes(data.nodes, fbs_dsq)
     # 4b) Demand components from FBS (Food/Feed/Seed) for feed link only
-    feed_crop_category = _normalize_feed_crop_category(CFG.get('feed_crop_category'))
+    feed_crop_category = _normalize_feed_crop_category(effective_cfg.get('feed_crop_category'))
     feed_override_for_fbs = feed_override_df if feed_crop_category == 'gleam' else None
     cached_fbs_comp_hist = run_cache.get('fbs_comp_hist')
     if feed_override_for_fbs is None and isinstance(cached_fbs_comp_hist, pd.DataFrame):
         fbs_comp = _clone_df(cached_fbs_comp_hist, deep=False)
-        _log_step(f"[CACHE] 使用缓存 FBS demand components: {len(fbs_comp)} 行")
+        _log_step(f"[CACHE] Using cached FBS demand components: {len(fbs_comp)} rows")
     else:
         fbs_comp = build_demand_components_from_fbs(
             paths.fbs_csv,
@@ -11441,12 +11328,13 @@ def _run_one_pipeline_impl(paths: DataPaths,
             production_lookup=prod_lookup,
             latest_hist_prod=latest_hist_prod,
             feed_override_df=feed_override_for_fbs,
+            production_scope_reference=product_scope_reference,
         )
     if feed_override_for_fbs is None:
         fbs_comp_hist = fbs_comp
     elif isinstance(cached_fbs_comp_hist, pd.DataFrame):
         fbs_comp_hist = _clone_df(cached_fbs_comp_hist, deep=False)
-        _log_step(f"[CACHE] 使用缓存 FBS historical demand components: {len(fbs_comp_hist)} 行")
+        _log_step(f"[CACHE] Using cached FBS historical demand components: {len(fbs_comp_hist)} rows")
     else:
         fbs_comp_hist = build_demand_components_from_fbs(
             paths.fbs_csv,
@@ -11454,9 +11342,36 @@ def _run_one_pipeline_impl(paths: DataPaths,
             production_lookup=prod_lookup,
             latest_hist_prod=latest_hist_prod,
             feed_override_df=None,
+            production_scope_reference=product_scope_reference,
         )
-    base_trade_year = int(CFG.get('armington_trade_base_year', cfg.years_hist_end) or cfg.years_hist_end)
-    min_trade_volume = float(CFG.get('trade_min_volume', 1.0) or 0.0)
+    fbs_comp_hist.to_csv(outdir/'commodity_reference_accounts.csv',index=False)
+    for name in ('split_scope_audit','source_ledger','oilcrop_secondary_scope_issues','oilcrop_production_fallback_audit'):
+        audit=fbs_comp_hist.attrs.get(name)
+        if isinstance(audit,pd.DataFrame):audit.to_csv(outdir/(name+'.csv'),index=False)
+    from red_meat_trade_reference import align_red_meat_trade_reference
+    trade_imports, trade_exports, red_meat_trade_audit = align_red_meat_trade_reference(
+        fbs_comp_hist, trade_imports, trade_exports, base_year=hist_end_year,
+    )
+    red_meat_trade_audit.to_csv(outdir/'red_meat_trade_reference_audit.csv', index=False)
+    _log_step('[TRADE-SCOPE] FBS carcass-equivalent red-meat controls: '
+              + str(red_meat_trade_audit['status'].value_counts().to_dict()))
+    source_trade_imports=dict(trade_imports)
+    source_trade_exports=dict(trade_exports)
+    from cotton_joint_accounts import cotton_market_history, load_cotton_reference
+    cotton_history = cotton_market_history(load_cotton_reference(),data.nodes,
+        source_trade_imports,source_trade_exports,hist_end_year)
+    cotton_absorption = {}
+    for row in cotton_history.itertuples(index=False):
+        key = (row.country,'Cotton',row.year)
+        source_trade_imports[key] = row.raw_equivalent_import_t
+        source_trade_exports[key] = row.raw_equivalent_export_t
+        cotton_absorption[key] = row.nonfood_use_raw_equivalent_t
+    cotton_history.to_csv(outdir/'cotton_nonfood_reference.csv',index=False)
+    missing_cotton_history = {key for key,value in cotton_absorption.items() if pd.isna(value)}
+    if missing_cotton_history:
+        data.nodes = [n for n in data.nodes if (n.country,n.commodity,n.year) not in missing_cotton_history]
+    base_trade_year = int(effective_cfg.get('armington_trade_base_year', cfg.years_hist_end) or cfg.years_hist_end)
+    min_trade_volume = float(effective_cfg.get('trade_min_volume', 1.0) or 0.0)
     trade_fill_stats = fill_zero_trade_with_supply_demand(
         trade_imports,
         trade_exports,
@@ -11464,6 +11379,11 @@ def _run_one_pipeline_impl(paths: DataPaths,
         base_year=base_trade_year,
         min_trade_volume=min_trade_volume,
     )
+    # Processed lint trade is in raw-cotton equivalent. Preserve its observed
+    # origins and quantities, including source balances with stock movements.
+    for key in cotton_absorption:
+        trade_imports[key] = source_trade_imports[key]
+        trade_exports[key] = source_trade_exports[key]
     _log_step(
         f"[TRADE-FILL] base_year={base_trade_year} "
         f"fill_export={trade_fill_stats['filled_export']} "
@@ -11477,9 +11397,10 @@ def _run_one_pipeline_impl(paths: DataPaths,
         hist_end=cfg.years_hist_end,
         trade_imports=trade_imports,
         trade_exports=trade_exports,
+        observed_absorption=cotton_absorption,
     )
     latest_hist_supply: Dict[Tuple[str, str], float] = {k: v[1] for k, v in latest_hist_prod.items()}
-    trade_exempt_path = os.path.join(get_src_base(), "Country-Item-noTradeConstraint-list.xlsx")
+    trade_exempt_path = get_data_path('country_item_notradeconstraint_list_xlsx')
     trade_cap_exempt_pairs = _load_trade_cap_exempt_pairs(
         trade_exempt_path,
         str(paths.dict_v3_path),
@@ -11487,7 +11408,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
         use_regional,
         list(universe.countries),
     )
-    if bool(CFG.get('trade_cap_exempt_all_pairs', False)):
+    if bool(effective_cfg.get('trade_cap_exempt_all_pairs', False)):
         if use_regional:
             region_keys = {
                 str(get_region(country, dict_v3_path=str(paths.dict_v3_path)))
@@ -11502,33 +11423,51 @@ def _run_one_pipeline_impl(paths: DataPaths,
             for comm in universe.commodities
         }
         _log_step(f"[TRADE] trade_cap_exempt_all_pairs=True -> exempt all pairs: {len(trade_cap_exempt_pairs)}")
-    # Every positive livestock feed ingredient needs its own market account,
-    # including countries with no reference food/production observation.
+    # Freeze the eligible future feed market universe before reference accounts
+    # and elasticities are assembled. Zero chosen shares remain genuine zero
+    # flows; they must not switch cross-price equations on or off.
     required_feed_pairs=set()
     feed_entry_rows=[]
-    if str(CFG.get('feed_crop_link_mode','off')) != 'off' and feed_outputs is not None:
+    if str(effective_cfg.get('feed_crop_link_mode','off')) != 'off' and feed_outputs is not None:
         detail=feed_outputs.crop_feed_by_livestock
         if not detail.empty:
             required_feed_pairs=set(zip(detail.loc[detail.feed_t.gt(0),'country'].astype(str),
                 detail.loc[detail.feed_t.gt(0),'feed_commodity'].astype(str)))
+    if str(effective_cfg.get('feed_crop_link_mode','off')) != 'off' and verified_bundle.future_recipe is not None:
+        required_feed_pairs.update(verified_bundle.future_recipe.market_pairs)
+    # Explicit future trade accounts survive independently of feed options.
+    # Fixed diets must not delete keys still used by the source-price model.
+    required_trade_pairs=set()
+    for key in scenario_ctx.get('future_import_share_floor_by',{}):
+        if (not isinstance(key,tuple) or len(key)!=3 or key[0] not in universe.countries
+                or key[1] not in universe.commodities or key[2] not in active_years
+                or key[2]<=cfg.years_hist_end):
+            raise ValueError('Invalid explicit future trade account: '+str(key))
+        required_trade_pairs.add(key[:2])
+    required_entry_pairs=required_feed_pairs|required_trade_pairs
     existing_keys={(str(n.country),str(n.commodity),int(n.year)) for n in data.nodes}
     base_prices={}
     for n in data.nodes:
         if int(n.year)==int(cfg.years_hist_end) and float(n.P0)>0:
             base_prices.setdefault(str(n.commodity),[]).append(float(n.P0))
-    for country,commodity in sorted(required_feed_pairs):
+    for country,commodity in sorted(required_entry_pairs):
         for year in [int(cfg.years_hist_end)]+[int(y) for y in active_years if int(y)>int(cfg.years_hist_end)]:
             if (country,commodity,year) not in existing_keys:
                 data.nodes.append(Node(country,universe.iso3_by_country.get(country,''),year,commodity,
                     Q0=0.,D0=0.,P0=float(np.median(base_prices.get(commodity,[1.]))),
-                    meta={'feed_only_entry':True,'seed_coefficient_unidentified':True}))
-                feed_entry_rows.append(dict(country=country,commodity=commodity,year=year,action='added_feed_market_account'))
+                    meta={'seed_coefficient_unidentified':True}))
+                feed_entry_rows.append(dict(country=country,commodity=commodity,year=year,
+                    action='added_feed_market_account' if (country,commodity) in required_feed_pairs else 'added_explicit_trade_account'))
     for n in data.nodes:
-        if (str(n.country),str(n.commodity)) in required_feed_pairs and float(n.Q0)==0 and float(n.D0)==0:
-            n.meta=n.meta or {};n.meta['feed_only_entry']=True
+        if (str(n.country),str(n.commodity)) in required_trade_pairs and float(n.Q0)==0 and float(n.D0)==0:
+            n.meta=n.meta or {};n.meta['trade_only_entry']=True
+        if (str(n.country),str(n.commodity)) in required_feed_pairs:
+            n.meta=n.meta or {};n.meta['feed_market_eligible']=True
+            if float(n.Q0)==0 and float(n.D0)==0:
+                n.meta['feed_only_entry']=True
     pd.DataFrame(feed_entry_rows,columns=['country','commodity','year','action']).to_csv(outdir/'feed_market_entry_accounts.csv',index=False)
     # Drop country-commodity pairs with zero supply and demand in base year
-    if CFG.get('drop_zero_base_nodes', True):
+    if effective_cfg.get('drop_zero_base_nodes', True):
         base_year = int(cfg.years_hist_end or 2020)
         zero_tol = 1e-12
         zero_keys = set()
@@ -11538,7 +11477,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
             q0 = float(getattr(n, 'Q0', 0.0) or 0.0)
             d0 = float(getattr(n, 'D0', 0.0) or 0.0)
             if abs(q0) <= zero_tol and abs(d0) <= zero_tol:
-                if (str(n.country),str(n.commodity)) in required_feed_pairs:
+                if (str(n.country),str(n.commodity)) in required_entry_pairs:
                     continue
                 if trade_cap_exempt_pairs and (n.country, n.commodity) in trade_cap_exempt_pairs:
                     continue
@@ -11559,7 +11498,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
     else:
         base_year = int(cfg.years_hist_end or 2020)
         zero_tol = 1e-12
-        min_base = CFG.get('zero_base_min_baseline', 1e-6)
+        min_base = effective_cfg.get('zero_base_min_baseline', 1e-6)
         try:
             min_base = float(min_base)
         except Exception:
@@ -11603,6 +11542,8 @@ def _run_one_pipeline_impl(paths: DataPaths,
         'De/Reforestation_crop area', 'De/Reforestation_pasture area',
         'Ag land abandonment_crop area', 'Ag land abandonment_pasture area',
     }
+    from luc_process_labels import ITEM_BY_PROCESS
+    ignore_commodities.update(ITEM_BY_PROCESS.values())
     cross_demo_country = "China"
     cross_demo_comm = "Chickens, layers"
     crossD_zero_count = crossS_zero_count = None
@@ -11630,34 +11571,42 @@ def _run_one_pipeline_impl(paths: DataPaths,
             zero_inc_eps.append((n.country, n.commodity, n.year))
     def _log_zero(label: str, arr: list):
         if not arr:
-            _log_step(f"{label}：0 个")
+            _log_step(f"{label}: 0")
             return
         if len(arr) <= 100:
-            _log_step(f"{label}：{len(arr)} 个，列表：{arr}")
+            _log_step(f"{label}: {len(arr)}, list: {arr}")
         else:
-            _log_step(f"{label}：{len(arr)} 个，示例前3: {arr[:3]}")
-    _log_zero("供给自价弹性为0的未来节点", zero_supply_eps)
-    _log_zero("供给产率弹性为0的未来节点", zero_supply_yield)
-    _log_zero("供给温度弹性为0的未来节点", zero_supply_temp)
-    _log_zero("需求自价弹性为0的未来节点", zero_demand_eps)
-    _log_zero("需求人口弹性为0的未来节点", zero_pop_eps)
-    _log_zero("需求收入弹性为0的未来节点", zero_inc_eps)
+            _log_step(f"{label}: {len(arr)}, first 3: {arr[:3]}")
+    _log_zero("Future nodes with zero own-price supply elasticity", zero_supply_eps)
+    _log_zero("Future nodes with zero yield supply elasticity", zero_supply_yield)
+    _log_zero("Future nodes with zero temperature supply elasticity", zero_supply_temp)
+    _log_zero("Future nodes with zero own-price demand elasticity", zero_demand_eps)
+    _log_zero("Future nodes with zero population demand elasticity", zero_pop_eps)
+    _log_zero("Future nodes with zero income demand elasticity", zero_inc_eps)
     if crossD_zero_count is not None:
-        _log_zero("需求交叉弹性为0的类型数 (China, Chickens, layers)", [(cross_demo_country, cross_demo_comm, crossD_zero_count)])
+        _log_zero("Zero cross-price demand elasticity count (China, Chickens, layers)", [(cross_demo_country, cross_demo_comm, crossD_zero_count)])
     if crossS_zero_count is not None:
-        _log_zero("供给交叉弹性为0的类型数 (China, Chickens, layers)", [(cross_demo_country, cross_demo_comm, crossS_zero_count)])
-    # For missing baseline demand (year<=hist_end, D0<=0, Q0>0), use Q0 as self-sufficiency demand to avoid global oversupply.
+        _log_zero("Zero cross-price supply elasticity count (China, Chickens, layers)", [(cross_demo_country, cross_demo_comm, crossS_zero_count)])
+    # An observed zero for total domestic supply and its uses survives the
+    # historical self-sufficiency fallback. Conflicting FBS accounts undergo
+    # the usual component and trade reconciliation below.
+    zero_fbs = fbs_comp_hist.loc[
+        fbs_comp_hist['domestic_supply_t_reported'].eq(True)
+        & fbs_comp_hist['domestic_supply_t'].eq(0)
+        & fbs_comp_hist['use_total_t'].eq(0)
+        & fbs_comp_hist['component_status'].eq('mapped'), ['country','commodity','year']]
+    known_use = set(cotton_absorption).union(zero_fbs.itertuples(index=False, name=None))
     restored_demand = 0
     for n in data.nodes:
         if n.year <= cfg.years_hist_end:
             q0 = float(getattr(n, 'Q0', 0.0) or 0.0)
             d0 = float(getattr(n, 'D0', 0.0) or 0.0)
-            if d0 <= 0.0 and q0 > 0.0:
+            if d0 <= 0.0 and q0 > 0.0 and (n.country, n.commodity, int(n.year)) not in known_use:
                 n.D0 = q0
                 restored_demand += 1
     if restored_demand:
-        _log_step(f"基准年缺失需求已用本国供应回填：{restored_demand} 个节点")
-    _log_step("\u5df2\u5e94\u7528 FBS \u9700\u6c42\u62c6\u5206\uff0c\u5df2\u6839\u636e\u8d38\u6613\u6570\u636e\u66f4\u65b0\u57fa\u51c6\u9700\u6c42")
+        _log_step(f"Restored missing base-year demand from domestic supply: {restored_demand} nodes")
+    _log_step("Applied FBS demand components and updated baseline demand from trade data")
 
     # B03: unscaled FBS seeds and domestic production share the model commodity
     # mapping. Keep a complete calibration ledger, including unidentified ratios.
@@ -11666,7 +11615,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
     seed_fallback = {(str(n.country), str(n.commodity)): float(n.D0) * seed_shares.get(
         (_infer_m49_code(n.country) or str(n.country), str(n.commodity)), float('nan'))
         for n in data.nodes if int(n.year)==int(cfg.years_hist_end)}
-    seed_reference_components = load_seed_reference_components(paths, universe)
+    seed_reference_components = load_seed_reference_components(paths, universe, components=fbs_comp_hist)
     seed_calibration = calibrate_seed_coefficients(data.nodes, seed_reference_components,
         base_year=int(cfg.years_hist_end),
         crop_commodities={j for j in universe.commodities if universe.item_cat2_by_commodity.get(j)=='Crop'},
@@ -11674,12 +11623,15 @@ def _run_one_pipeline_impl(paths: DataPaths,
     assign_seed_coefficients(data.nodes, seed_calibration)
     seed_calibration.to_csv(outdir / 'seed_reference_coefficients.csv', index=False, encoding='utf-8-sig')
 
-    feed_link_mode = _normalize_feed_link_mode(CFG.get('feed_crop_link_mode'))
+    feed_link_mode = _normalize_feed_link_mode(effective_cfg.get('feed_crop_link_mode'))
     feed_link_base_map: Dict[Tuple[str, str, int], float] = {}
     feed_link_base_map_country: Dict[Tuple[str, str, int], float] = {}
     feed_link_coef_map: Dict[Tuple[str, str, int], float] = {}
     feed_link_coef_map_base: Dict[Tuple[str, str, int], float] = {}
     feed_link_livestock: List[str] = []
+    feed_background={'crop':{},'pasture':{},'stock':{},'dm':{}}
+    region_map=({c:get_region(c,dict_v3_path=str(paths.dict_v3_path))
+        for c in universe.countries} if use_regional else None)
     if feed_link_mode != 'off':
         if feed_crop_category == 'gleam':
             feed_link_base_map = _build_feed_base_from_gleam(feed_override_df, cfg.feed_efficiency)
@@ -11697,6 +11649,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
     # Apply base-year world prices to Node.P0 (anchor for linearized price changes)
     cached_price_map = run_cache.get('base_price_map')
     if isinstance(cached_price_map, dict) and cached_price_map:
+        resolved_base_price_map = cached_price_map
         base_year = int(cfg.years_hist_end or 2020)
         fallback_counts = run_cache.get('base_price_fallback_counts') or {'base': 0, 'le': 0, 'ge': 0}
         updated = _apply_base_price_map_to_nodes(data.nodes, cached_price_map, base_year=base_year)
@@ -11708,6 +11661,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
     else:
         price_status = str(run_cache.get('base_price_status') or '')
         price_map, fallback_counts, build_status = _build_base_price_map(paths, universe, cfg)
+        resolved_base_price_map = price_map
         if price_map:
             base_year = int(cfg.years_hist_end or 2020)
             updated = _apply_base_price_map_to_nodes(data.nodes, price_map, base_year=base_year)
@@ -11723,10 +11677,25 @@ def _run_one_pipeline_impl(paths: DataPaths,
         else:
             _log_step("[PRICE] price_df empty; skip P0 assignment")
 
+    if response_options.uses_usd2017_price_reference:
+        from resource_cost_prices import load_resource_cost_price_reference
+        cost_prices = load_resource_cost_price_reference(
+            base_year=int(cfg.years_hist_end or 2020), native_prices=resolved_base_price_map,
+            price_workbook=paths.prices_csv, rho_wood=rho_wood,
+            reference_path=response_options.resource_cost_price_reference_path)
+        by_commodity = cost_prices.set_index('commodity')
+        land_options['resource_cost_price_reference_usd2017'] = by_commodity['usd2017_per_model_unit'].to_dict()
+        land_options['resource_cost_price_reference_p0'] = by_commodity['legacy_p0'].to_dict()
+        cost_prices.to_csv(log_dir / 'resource_cost_price_reference.csv', index=False)
+        run_status_payload['resource_cost_price_reference'] = dict(
+            basis='usd2017', base_year=int(cfg.years_hist_end or 2020), commodities=len(cost_prices),
+            input_sha256=response_options.resource_cost_price_reference_sha256,
+            wood_tdm_per_m3=rho_wood, audit='Log/resource_cost_price_reference.csv')
+
     # Load price wedge from input if enabled
-    wedge_rcy_flag = CFG.get('price_wedge_by_region_comm_year')
-    wedge_rc_flag = CFG.get('price_wedge_by_region_comm')
-    wedge_r_flag = CFG.get('price_wedge_by_region')
+    wedge_rcy_flag = effective_cfg.get('price_wedge_by_region_comm_year')
+    wedge_rc_flag = effective_cfg.get('price_wedge_by_region_comm')
+    wedge_r_flag = effective_cfg.get('price_wedge_by_region')
     load_rcy = wedge_rcy_flag is True
     load_rc = wedge_rc_flag is True
     load_r = wedge_r_flag is True
@@ -11744,15 +11713,15 @@ def _run_one_pipeline_impl(paths: DataPaths,
             _log_step(f"[PRICE_WEDGE] load failed: {exc}")
             wedge_data = {}
         if load_rcy:
-            CFG['price_wedge_by_region_comm_year'] = wedge_data.get('by_region_comm_year', {})
+            effective_cfg['price_wedge_by_region_comm_year'] = wedge_data.get('by_region_comm_year', {})
         if load_rc:
-            CFG['price_wedge_by_region_comm'] = wedge_data.get('by_region_comm', {})
+            effective_cfg['price_wedge_by_region_comm'] = wedge_data.get('by_region_comm', {})
         if load_r:
-            CFG['price_wedge_by_region'] = wedge_data.get('by_region', {})
+            effective_cfg['price_wedge_by_region'] = wedge_data.get('by_region', {})
         _log_step(
-            f"[PRICE_WEDGE] loaded: rcy={len(CFG.get('price_wedge_by_region_comm_year') or {})} "
-            f"rc={len(CFG.get('price_wedge_by_region_comm') or {})} "
-            f"r={len(CFG.get('price_wedge_by_region') or {})} "
+            f"[PRICE_WEDGE] loaded: rcy={len(effective_cfg.get('price_wedge_by_region_comm_year') or {})} "
+            f"rc={len(effective_cfg.get('price_wedge_by_region_comm') or {})} "
+            f"r={len(effective_cfg.get('price_wedge_by_region') or {})} "
             f"(use_regional_aggregation={use_regional})"
         )
     
@@ -11765,24 +11734,24 @@ def _run_one_pipeline_impl(paths: DataPaths,
     
     
     _log_step("="*80)
-    _log_step(f"[DEBUG-CRITICAL] 准备重新计算scenario参数")
+    _log_step(f"[DEBUG-CRITICAL] Preparing to recalculate scenario parameters")
     _log_step(f"[DEBUG-CRITICAL] scenario_effects is None? {scenario_effects is None}")
     _log_step(f"[DEBUG-CRITICAL] scenario_effects type: {type(scenario_effects) if scenario_effects is not None else 'None'}")
     if scenario_effects is not None:
-        _log_step(f"[DEBUG-CRITICAL] scenario_effects总数: {len(scenario_effects)}")
+        _log_step(f"[DEBUG-CRITICAL] Total scenario_effects: {len(scenario_effects)}")
     _log_step("="*80)
     
     if scenario_effects is not None:
         _log_step("="*80)
-        _log_step(f" 使用完整数据重新计算情景参数: {scenario_id}")
+        _log_step(f"Recalculating scenario parameters with complete data: {scenario_id}")
         _log_step("="*80)
         
         # Check D0 for 2020 ruminant nodes.
         from S3_6_scenarios import RUMINANT_COMMS
         rumi_nodes_2020 = [n for n in data.nodes if n.year == 2020 and n.commodity in RUMINANT_COMMS]
-        _log_step(f" 诊断信息：")
-        _log_step(f"  - 2020年总节点数: {len([n for n in data.nodes if n.year == 2020])}")
-        _log_step(f"  - 2020年反刍动物节点数: {len(rumi_nodes_2020)}")
+        _log_step(f" Diagnostics:")
+        _log_step(f"  - Total year 2020 nodes: {len([n for n in data.nodes if n.year == 2020])}")
+        _log_step(f"  - Year 2020 ruminant nodes: {len(rumi_nodes_2020)}")
         
         if rumi_nodes_2020:
             d0_stats = {
@@ -11790,33 +11759,49 @@ def _run_one_pipeline_impl(paths: DataPaths,
                 'total_d0': sum(n.D0 for n in rumi_nodes_2020 if n.D0 is not None),
                 'countries': len(set(n.country for n in rumi_nodes_2020))
             }
-            _log_step(f"  - 有D0值的反刍节点: {d0_stats['has_d0']}/{len(rumi_nodes_2020)}")
-            _log_step(f"  - 2020年反刍总需求: {d0_stats['total_d0']:.2f} t")
-            _log_step(f"  - 覆盖国家数: {d0_stats['countries']}")
+            _log_step(f"  - Ruminant nodes with positive D0: {d0_stats['has_d0']}/{len(rumi_nodes_2020)}")
+            _log_step(f"  - Year 2020 total ruminant demand: {d0_stats['total_d0']:.2f} t")
+            _log_step(f"  - Covered countries: {d0_stats['countries']}")
             
-            # Print the first three nodes with D0.
             sample_nodes = [n for n in rumi_nodes_2020 if n.D0 is not None and n.D0 > 0][:3]
             if sample_nodes:
-                _log_step(f"  - D0示例:")
+                _log_step(f"  - D0 sample:")
                 for n in sample_nodes:
                     _log_step(f"    {n.country} | {n.commodity} | D0={n.D0:.2f}")
         else:
-            _log_step(f"   未找到2020年反刍动物节点！")
+            _log_step(f"   No year 2020 ruminant nodes found.")
             _log_step(f"  - RUMINANT_COMMS: {RUMINANT_COMMS}")
-            # Print the first ten commodity names actually present in 2020.
             unique_comms = sorted(set(n.commodity for n in data.nodes if n.year == 2020))[:10]
-            _log_step(f"  - 2020年实际商品示例（前10个）: {unique_comms}")
+            _log_step(f"  - Sample year 2020 commodities (first 10): {unique_comms}")
         
         # MC: expand Y2020_XX bounds to absolute values using 2020 baselines
         scenario_effects = _expand_mc_y2020_bounds(scenario_effects)
         # Recalculate scenario parameters using nodes with filled Q0/D0.
+        best_reference = {}
+        if any(e.scenario_id == scenario_id and uses_historical_best(e) for e in scenario_effects):
+            # Convert physical historical targets using the same local accounts as the solver.
+            intake = verified_bundle.frames['intake.csv'].set_index(['M49_Country_Code', 'livestock_commodity'])
+            best_reference['feed_intensity'] = intake.annual_dmi_kg_per_head.to_dict()
+            # The balance ledger also contains structural zeros for unreported loss accounts.
+            losses = fbs_comp_hist.loc[fbs_comp_hist.year.eq(base_year) & fbs_comp_hist.use_total_t.gt(0)
+                                       & fbs_comp_hist.losses_t_reported.eq(True) & fbs_comp_hist.losses_t.notna()]
+            losses = losses.set_index(['country', 'commodity'])
+            loss_share = losses.losses_t * float(effective_cfg.get('residual_base_ratio', 1.0)) / losses.use_total_t
+            best_reference['losses_ratio'] = loss_share.to_dict()
+            best_reference['yield_rate'] = {**_build_base_map(yield_hist_df, 'yield_t_per_ha'),
+                                            **_build_base_map(livestock_yield_df, 'yield_t_per_head')}
+            best_reference['fertilizer_rate'] = _build_base_map(fertilizer_eff_df, 'fertilizer_efficiency_kgN_per_ha')
         new_scenario_ctx = apply_scenario_to_data(
             scenario_effects,
             scenario_id,
             universe,
             data.nodes,
-            excluded_commodities=CFG.get('exclude_commodities'),
+            excluded_commodities=effective_cfg.get('exclude_commodities'),
+            best_reference=best_reference,
         )
+        if new_scenario_ctx.get('historical_best_audit'):
+            pd.DataFrame(new_scenario_ctx['historical_best_audit']).to_csv(
+                Path(log_dir)/'historical_best_application.csv', index=False)
         
         # Update scenario_ctx in place to preserve references.
         # Merge land carbon price defaults with scenario overrides (ignore NaN placeholders)
@@ -11835,8 +11820,11 @@ def _run_one_pipeline_impl(paths: DataPaths,
         scenario_ctx.update(new_scenario_ctx)
 
         # Select IPCC/GLEAM dm_conversion_multiplier via feed_requirement_scheme.
-        scheme_norm = str(CFG.get('feed_requirement_scheme') or '').strip().lower()
+        scheme_norm = str(effective_cfg.get('feed_requirement_scheme') or '').strip().lower()
         if scheme_norm in ('ipcc', 'gleam'):
+            unavailable = scenario_ctx.get('unsupported_feed_benchmark_by_scheme', {}).get(scheme_norm)
+            if unavailable:
+                raise ValueError(unavailable)
             dm_key = 'dm_conversion_multiplier_ipcc' if scheme_norm == 'ipcc' else 'dm_conversion_multiplier_gleam'
             fr_key = 'feed_reduction_by_ipcc' if scheme_norm == 'ipcc' else 'feed_reduction_by_gleam'
             dm_map = scenario_ctx.get(dm_key, {})
@@ -11855,53 +11843,50 @@ def _run_one_pipeline_impl(paths: DataPaths,
                         scen_feed[k] = _feed_signed_rate_from_multiplier(mult)
                     scenario_ctx['feed_reduction_by'] = scen_feed
         
-        _log_step(f" 情景参数重新计算完成")
-        _log_step(f"  - feed_reduction_by: {len(scenario_ctx.get('feed_reduction_by', {}))} 条")
-        _log_step(f"  - ruminant_intake_cap: {len(scenario_ctx.get('ruminant_intake_cap', {}))} 条")
-        _log_step(f"  - land_carbon_price_by_year: {len(scenario_ctx.get('land_carbon_price_by_year', {}))} 年份")
-        _log_step(f"  - emission_factor_multiplier: {len(scenario_ctx.get('emission_factor_multiplier', {}))} 条")
-        _log_step(f"  - emission_factor_absolute_by: {len(scenario_ctx.get('emission_factor_absolute_by', {}))} 条")
-        _log_step(f"  - emission_factor_bound_by: {len(scenario_ctx.get('emission_factor_bound_by', {}))} 条")
-        _log_step(f"  - fertilizer_rate_multiplier: {len(scenario_ctx.get('fertilizer_rate_multiplier', {}))} 条")
-        _log_step(f"  - fertilizer_efficiency_absolute_by: {len(scenario_ctx.get('fertilizer_efficiency_absolute_by', {}))} 条")
-        _log_step(f"  - yield_multiplier: {len(scenario_ctx.get('yield_multiplier', {}))} 条")
-        _log_step(f"  - yield_absolute_by: {len(scenario_ctx.get('yield_absolute_by', {}))} 条")
-        _log_step(f"  - manure_management_ratio_multiplier: {len(scenario_ctx.get('manure_management_ratio_multiplier', {}))} 条")
-        _log_step(f"  - manure_management_ratio_absolute_by: {len(scenario_ctx.get('manure_management_ratio_absolute_by', {}))} 条")
-        _log_step(f"  - waste_reduction_rate_by: {len(scenario_ctx.get('waste_reduction_rate_by', {}))} 条")
-        _log_step(f"  - losses_ratio_by: {len(scenario_ctx.get('losses_ratio_by', {}))} 条")
-        _log_step(f"  - crop_soil_management_multiplier: {len(scenario_ctx.get('crop_soil_management_multiplier', {}))} 条")
+        _log_step(f" Scenario parameter recalculation complete")
+        _log_step(f"  - feed_reduction_by: {len(scenario_ctx.get('feed_reduction_by', {}))} entries")
+        _log_step(f"  - ruminant_intake_cap: {len(scenario_ctx.get('ruminant_intake_cap', {}))} entries")
+        _log_step(f"  - land_carbon_price_by_year: {len(scenario_ctx.get('land_carbon_price_by_year', {}))} years")
+        _log_step(f"  - emission_factor_multiplier: {len(scenario_ctx.get('emission_factor_multiplier', {}))} entries")
+        _log_step(f"  - emission_factor_absolute_by: {len(scenario_ctx.get('emission_factor_absolute_by', {}))} entries")
+        _log_step(f"  - emission_factor_bound_by: {len(scenario_ctx.get('emission_factor_bound_by', {}))} entries")
+        _log_step(f"  - fertilizer_rate_multiplier: {len(scenario_ctx.get('fertilizer_rate_multiplier', {}))} entries")
+        _log_step(f"  - fertilizer_efficiency_absolute_by: {len(scenario_ctx.get('fertilizer_efficiency_absolute_by', {}))} entries")
+        _log_step(f"  - yield_multiplier: {len(scenario_ctx.get('yield_multiplier', {}))} entries")
+        _log_step(f"  - yield_absolute_by: {len(scenario_ctx.get('yield_absolute_by', {}))} entries")
+        _log_step(f"  - manure_management_ratio_multiplier: {len(scenario_ctx.get('manure_management_ratio_multiplier', {}))} entries")
+        _log_step(f"  - manure_management_ratio_absolute_by: {len(scenario_ctx.get('manure_management_ratio_absolute_by', {}))} entries")
+        _log_step(f"  - waste_reduction_rate_by: {len(scenario_ctx.get('waste_reduction_rate_by', {}))} entries")
+        _log_step(f"  - losses_ratio_by: {len(scenario_ctx.get('losses_ratio_by', {}))} entries")
+        _log_step(f"  - crop_soil_management_multiplier: {len(scenario_ctx.get('crop_soil_management_multiplier', {}))} entries")
         
         # Check that ruminant_intake_cap is valid and not entirely zero.
         rumi_cap = scenario_ctx.get('ruminant_intake_cap', {})
         if rumi_cap:
             values = list(rumi_cap.values())
             non_zero = sum(1 for v in values if v > 0)
-            _log_step(f"  - ruminant_intake_cap 非零记录: {non_zero}/{len(values)} ({non_zero/len(values)*100:.1f}%)")
+            _log_step(f"  - ruminant_intake_cap non-zero records: {non_zero}/{len(values)} ({non_zero/len(values)*100:.1f}%)")
             if non_zero > 0:
                 # Show examples.
                 sample_items = [(k, v) for k, v in rumi_cap.items() if v > 0][:3]
                 for (country, commodity, year), cap in sample_items:
-                    _log_step(f"    例: {country}, {commodity}, {year}年 cap={cap:.2f} t")
+                    _log_step(f"    Sample: {country}, {commodity}, year {year} cap={cap:.2f} t")
 
         # Apply yield_multiplier to yield_effective_df if generated only now.
         if not yield_mult_applied:
-            try:
-                yield_mult = scenario_ctx.get('yield_multiplier', {}) if isinstance(scenario_ctx, dict) else {}
-                if yield_mult:
-                    yield_effective_df, applied_now = _apply_yield_multiplier(
-                        yield_effective_df, yield_mult, base_year
-                    )
-                    if applied_now:
-                        yield_mult_applied = True
-                        _log_step("[YIELD] 已在情景参数重算后应用yield_multiplier到yield_effective_df")
-                yield_abs = scenario_ctx.get('yield_absolute_by', {}) if isinstance(scenario_ctx, dict) else {}
-                if yield_abs:
-                    yield_effective_df, _ = _apply_yield_absolute(
-                        yield_effective_df, yield_abs, base_year
-                    )
-            except Exception as e:
-                _log_step(f"[YIELD] 情景重算后应用yield_multiplier失败: {e}")
+            yield_mult = scenario_ctx.get('yield_multiplier', {}) if isinstance(scenario_ctx, dict) else {}
+            if yield_mult:
+                yield_effective_df, applied_now = _apply_yield_multiplier(
+                    yield_effective_df, yield_mult, base_year
+                )
+                if applied_now:
+                    yield_mult_applied = True
+                    _log_step("[YIELD] Applied yield_multiplier to yield_effective_df after scenario recalculation")
+            yield_abs = scenario_ctx.get('yield_absolute_by', {}) if isinstance(scenario_ctx, dict) else {}
+            if yield_abs:
+                yield_effective_df, _ = _apply_yield_absolute(
+                    yield_effective_df, yield_abs, base_year
+                )
 
         # Print yield diagnostics here if not printed earlier.
         if yield_diag_pending and yield_mult_applied:
@@ -11909,7 +11894,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
                 _log_yield_diag(yield_effective_df, " (after scenario)")
                 yield_diag_pending = False
             except Exception as e:
-                _log_step(f"[YIELD-DIAG] 单产诊断失败: {e}")
+                _log_step(f"[YIELD-DIAG] Yield diagnostics failed: {e}")
 
         # FeedEfficiency becomes available only after scenario effects are
         # expanded against populated nodes.  Rebuild both crop and grass feed
@@ -11921,12 +11906,15 @@ def _run_one_pipeline_impl(paths: DataPaths,
         if isinstance(feed_conversion_multiplier, dict) and feed_conversion_multiplier:
             rebuilt_feed_outputs = build_feed_demand_from_stock(
                 stock_df=stock_hist_df,
+                production_df=production_df,
+                scenario_params=scenario_ctx,
+                feed_efficiency=cfg.feed_efficiency,
                 universe=universe,
                 maps=item_maps,
                 paths=paths,
                 years=universe.years,
                 conversion_multiplier=feed_conversion_multiplier,
-                feed_requirement_scheme=CFG.get('feed_requirement_scheme'),
+                feed_requirement_scheme=effective_cfg.get('feed_requirement_scheme'),
             )
             if (
                 isinstance(rebuilt_feed_outputs.crop_feed_demand, pd.DataFrame)
@@ -11990,7 +11978,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
         from S3_6_scenarios import RUMINANT_COMMS
         rumi_cap_values = list(scenario_params['ruminant_intake_cap'].values())
         if rumi_cap_values and all(v == 0.0 for v in rumi_cap_values):
-            _log_step(" 检测到 ruminant_intake_cap 全为0，使用当前节点数据重新计算...")
+            _log_step("Detected all-zero ruminant_intake_cap; recalculating from current node data...")
             
             # Recalculate 2020 ruminant demand baselines by country and commodity.
             base_rumi = {}
@@ -12000,11 +11988,13 @@ def _run_one_pipeline_impl(paths: DataPaths,
                     key = (n.country, n.commodity)
                     base_rumi[key] = base_rumi.get(key, 0.0) + d0
             
-            _log_step(f"   2020年ruminant需求基准: {len(base_rumi)} 个 (country, commodity) 组合")
+            _log_step(f"   Year 2020 ruminant demand baseline: {len(base_rumi)} (country, commodity) pairs")
             
             # Find ruminant_reduction in effects.
             from S3_6_scenarios import load_scenarios, _linear_path_2020_2080
-            effects = load_scenarios(paths.scenario_config_xlsx, universe, sheet='Scenario')
+            effects = load_scenarios(paths.scenario_config_xlsx, universe, sheet=get_setting('scenario_sheet'))
+        if not effects:
+            raise ValueError(f"Scenario sheet contains no effects in {paths.scenario_config_xlsx}")
             rumi_effects = [e for e in effects if e.scenario_id == scenario_id and 
                            e.kind in ('ruminant_intake_decreasing_ratio', 'ruminant_intake_ratio', 'ruminant_reduction')]
             
@@ -12024,34 +12014,34 @@ def _run_one_pipeline_impl(paths: DataPaths,
                 
                 # Update scenario_ctx.
                 scenario_ctx['ruminant_intake_cap'] = new_rumi_cap
-                _log_step(f"    重新计算完成: {len(new_rumi_cap)} 个 (country, commodity, year) 组合")
+                _log_step(f"    Recalculation complete: {len(new_rumi_cap)} (country, commodity, year) entries")
                 
                 # Example output
                 if new_rumi_cap:
                     sample_key = list(new_rumi_cap.keys())[0]
                     sample_country, sample_commodity = sample_key[0], sample_key[1]
                     base_demand = base_rumi.get((sample_country, sample_commodity), 0.0)
-                    _log_step(f"   示例 ({sample_country}, {sample_commodity}):")
-                    _log_step(f"      2020 基准需求: {base_demand:.2f} t")
+                    _log_step(f"   Sample ({sample_country}, {sample_commodity}):")
+                    _log_step(f"      Year 2020 baseline demand: {base_demand:.2f} t")
                     for y in [2030, 2050, 2080]:
                         key = (sample_country, sample_commodity, y)
                         if key in new_rumi_cap:
                             cap = new_rumi_cap[key]
                             if base_demand > 0:
                                 change_pct = (cap / base_demand - 1.0) * 100
-                                _log_step(f"      {y} 年上限: {cap:.2f} t (变化 {change_pct:.1f}%)")
+                                _log_step(f"      Year {y} cap: {cap:.2f} t (change {change_pct:.1f}%)")
                             else:
-                                _log_step(f"      {y} 年上限: {cap:.2f} t")
+                                _log_step(f"      Year {y} cap: {cap:.2f} t")
             else:
                 if not rumi_effects:
-                    _log_step("    未找到 ruminant_reduction 情景配置")
+                    _log_step("    No ruminant_reduction scenario configuration found")
                 if not base_rumi:
-                    _log_step("    未找到 2020 年 ruminant 需求数据")
+                    _log_step("    No year 2020 ruminant demand data found")
     
     stock_env_raw_df = production_stats.get('stock_env_raw') if isinstance(production_stats, dict) else None
     if isinstance(stock_env_raw_df, pd.DataFrame) and not stock_env_raw_df.empty:
         data.gle_livestock_stock_df = _clone_df(stock_env_raw_df, deep=False)
-        _log_step(f"[CACHE] 使用缓存 livestock stock 数据: {len(data.gle_livestock_stock_df)} 行")
+        _log_step(f"[CACHE] Using cached livestock stock data: {len(data.gle_livestock_stock_df)} rows")
     else:
         data.gle_livestock_stock_df = build_livestock_stock_from_env(paths.livestock_patterns_csv, universe)
     
@@ -12059,10 +12049,10 @@ def _run_one_pipeline_impl(paths: DataPaths,
     # paths.use_simplified_land_cover: True reads Excel; False extracts LUH2 NetCDF.
     if run_cache.get('land_cover_base_df') is not None:
         luh2_land_df = _clone_df(run_cache.get('land_cover_base_df'), deep=False)
-        _log_step(f"[LAND] 使用缓存土地覆盖数据: {len(luh2_land_df)} 行")
+        _log_step(f"[LAND] Using cached land cover data: {len(luh2_land_df)} rows")
     elif paths.use_simplified_land_cover:
-        land_cover_source = CFG.get('base_land_cover_source', 'LUH2')
-        _log_step(f"[LAND] 使用简化Excel文件读取土地覆盖数据 (source={land_cover_source})")
+        land_cover_source = effective_cfg.get('base_land_cover_source', 'LUH2')
+        _log_step(f"[LAND] Reading land cover data from simplified Excel file (source={land_cover_source})")
         luh2_land_df = load_land_cover_from_excel(
             paths.land_cover_base_xlsx,
             universe,
@@ -12070,13 +12060,21 @@ def _run_one_pipeline_impl(paths: DataPaths,
             source=land_cover_source,
         )
     else:
-        _log_step("[LAND] 从LUH2 NetCDF提取土地覆盖数据")
+        _log_step("[LAND] Extracting land cover data from LUH2 NetCDF")
         luh2_land_df = load_luh2_land_cover(paths.luh2_states_nc, paths.luh2_mask_nc, universe, years=active_years)
 
     if paths.use_simplified_land_cover:
-        _log_step(f"[LAND-SOURCE] land cover from {paths.land_cover_base_xlsx} (sheet={CFG.get('base_land_cover_source', 'LUH2')})")
+        _log_step(f"[LAND-SOURCE] land cover from {paths.land_cover_base_xlsx} (sheet={effective_cfg.get('base_land_cover_source', 'LUH2')})")
     else:
         _log_step(f"[LAND-SOURCE] land cover from LUH2: states={paths.luh2_states_nc}, mask={paths.luh2_mask_nc} (land_use=forest/grassland, area_ha)")
+
+    verified_land=verified_bundle.frames['land.csv'].copy()
+    verified_land['country']=verified_land.M49_Country_Code
+    verified_land['iso3']=verified_land.country.map(universe.iso3_by_country).fillna('')
+    verified_long=verified_land.melt(id_vars=['M49_Country_Code','country','iso3','year'],
+        value_vars=['cropland_ha','grassland_ha','forest_ha'],var_name='land_use',value_name='area_ha')
+    verified_long['land_use']=verified_long.land_use.map({'cropland_ha':'cropland','grassland_ha':'grassland','forest_ha':'forest'})
+    luh2_land_df=pd.concat([luh2_land_df.loc[~pd.to_numeric(luh2_land_df.year).eq(2020)],verified_long],ignore_index=True,sort=False)
 
     if (
         forest_area_multiplier is not None
@@ -12111,11 +12109,11 @@ def _run_one_pipeline_impl(paths: DataPaths,
                 )
                 forest_after = float(pd.to_numeric(luh2_land_df.loc[forest_mask, 'area_ha'], errors='coerce').fillna(0.0).sum())
                 _log_step(
-                    f"[LAND-SCENARIO] 已缩放森林面积记录 {affected_rows} 行: "
+                    f"[LAND-SCENARIO] Scaled {affected_rows} forest area rows: "
                     f"sum={forest_before:,.0f} -> {forest_after:,.0f} ha"
                 )
         else:
-            _log_step("[LAND-SCENARIO] 未找到可缩放的森林面积记录（year>2020, land_use=forest）")
+            _log_step("[LAND-SCENARIO] No scalable forest area records found (year>2020, land_use=forest)")
     
     if isinstance(luh2_land_df, pd.DataFrame) and not luh2_land_df.empty:
         data.gos_areas_df = luh2_land_df
@@ -12135,6 +12133,27 @@ def _run_one_pipeline_impl(paths: DataPaths,
         data.gos_areas_df = build_gv_areas_from_inputs(paths.inputs_landuse_csv, universe)
         base_area_df = pd.DataFrame()
     fires_df = build_land_use_fires_timeseries(paths.emis_fires_csv, universe)
+    # Compose AFTER scenario effects, before physical yields and response shifts
+    # are assigned. Historical rows and explicit absolute scenario targets stay intact.
+    shared_yield_audit = []
+    pasture_yield_factors = dict(scenario_ctx.get('pasture_yield_multiplier',{}))
+    for row in baseline_productivity.pasture:
+        key=(row['country'],row['year'])
+        pasture_yield_factors[key]=pasture_yield_factors.get(key,1.)*row['factor']
+    scenario_ctx['pasture_yield_multiplier'] = pasture_yield_factors
+    pd.DataFrame(baseline_productivity.pasture).to_csv(outdir/'shared_baseline_pasture_yield_audit.csv',index=False)
+    if baseline_productivity.crops and isinstance(yield_effective_df, pd.DataFrame) and not yield_effective_df.empty:
+        if 'M49_Country_Code' not in yield_effective_df:
+            yield_effective_df = yield_effective_df.copy()
+            yield_effective_df['M49_Country_Code'] = yield_effective_df['country'].map(_infer_m49_code)
+        yield_effective_df, shared_yield_audit = apply_shared_crop_yields(
+            yield_effective_df, scenario_ctx, baseline_productivity)
+        yield_mult_applied = yield_mult_applied or any(r['disposition']=='shared_BASE_times_scenario' for r in shared_yield_audit)
+    pd.DataFrame(shared_yield_audit).to_csv(outdir/'shared_baseline_crop_yield_audit.csv', index=False)
+    (outdir/'shared_baseline_productivity.json').write_text(json.dumps(dict(
+        profile_sha256=baseline_productivity.sha256, reference_year=baseline_productivity.reference_year,
+        policy='common_future_BASE_then_scenario;historical_2020_unchanged',
+        interpretation='user_authorized_calibration_assumptions_not_observed_agronomic_potential'),indent=2))
     # 4.1) Derive and assign yield0 (t/ha) from historical FAOSTAT yields.
     solver_yield_by_region_comm_year: Dict[Tuple[str, str, int], float] = {}
     try:
@@ -12223,25 +12242,39 @@ def _run_one_pipeline_impl(paths: DataPaths,
         ratio_reference, stock_reference_audit = reconcile_livestock_reference(
             production_df, stock_hist_df, paths=paths, universe=universe,
             base_year=int(cfg.years_hist_end))
-        missing_observed_stock=stock_reference_audit.loc[
-            stock_reference_audit.stock_reference_source.eq('existing_animal_stock_converter_missing_observation')].copy()
-        if not missing_observed_stock.empty:
-            supplement=pd.DataFrame(dict(country=missing_observed_stock.M49_Country_Code,
-                M49_Country_Code=missing_observed_stock.M49_Country_Code,
-                commodity=missing_observed_stock.Item_Emis,stock_head=missing_observed_stock.stock_head,
-                year=int(cfg.years_hist_end)))
-            supplement['iso3']=supplement.country.map(universe.iso3_by_country).fillna('')
-            supplementary_feed=build_feed_demand_from_stock(stock_df=supplement,universe=universe,
-                maps=item_maps,paths=paths,years=[int(cfg.years_hist_end)],conversion_multiplier={},
-                feed_requirement_scheme=CFG.get('feed_requirement_scheme'))
-            supplementary_feed.crop_feed_by_livestock.to_csv(outdir/'estimated_missing_stock_crop_feed_reference.csv',index=False)
-            supplementary_feed.grass_by_livestock.to_csv(outdir/'estimated_missing_stock_dm_reference.csv',index=False)
-            feed_reference_outputs.crop_feed_by_livestock=pd.concat([
-                feed_reference_outputs.crop_feed_by_livestock,supplementary_feed.crop_feed_by_livestock],ignore_index=True)
-            feed_reference_outputs.grass_by_livestock=pd.concat([
-                feed_reference_outputs.grass_by_livestock,supplementary_feed.grass_by_livestock],ignore_index=True)
-        missing_observed_stock.to_csv(outdir/'estimated_missing_stock_reference.csv',index=False)
+        unresolved_stock=stock_reference_audit.loc[
+            stock_reference_audit.status.eq('physical_stock_or_animal_flow_unresolved')].copy()
+        stock_reference_audit.to_csv(outdir/'livestock_stock_reference.csv',index=False)
+        unresolved_stock.to_csv(outdir/'physical_stock_reference_gaps.csv',index=False)
+        if not unresolved_stock.empty:
+            raise ValueError('Physical stocks/animal flows remain unresolved for emissions; '
+                             'product DMI is retained independently; see physical_stock_reference_gaps.csv')
+        scenario_ctx['strict_stock_reference']=True
+        from nonresident_livestock import nonresident_stock_reference
+        scenario_ctx['nonresident_stock_reference'] = nonresident_stock_reference(
+            stock_reference_audit, commodity_col='Item_Emis')
+        from resident_parent_activity import resident_parent_stock_reference
+        scenario_ctx['resident_parent_stock_reference'] = resident_parent_stock_reference(
+            stock_reference_audit, commodity_col='Item_Emis')
+        from processing_output_reference import processing_output_reference
+        scenario_ctx['processing_output_reference'] = processing_output_reference(
+            stock_reference_audit, commodity_col='Item_Emis')
         feed_background = {}
+        future_reference = None
+        future_recipe = getattr(verified_bundle, 'future_recipe', None)
+        if future_recipe is not None and future_recipe.target_year in active_years:
+            from types import SimpleNamespace
+            from pasture_feed_contract import build_product_feed_outputs
+            future_bundle = SimpleNamespace(frames={**verified_bundle.frames,
+                'intake.csv': future_recipe.intake,
+                'feed_sources.csv': future_recipe.sources, 'commodity_feed.csv': future_recipe.mix},
+                fingerprint=verified_bundle.fingerprint)
+            future_outputs = build_product_feed_outputs(future_bundle, stock_hist_df,
+                production_df, universe, [int(cfg.years_hist_end)])
+            future_reference = (future_recipe.target_year,
+                future_outputs.crop_feed_by_livestock, future_outputs.grass_by_livestock)
+            future_outputs.source_requirements.to_csv(outdir/'future_fixed_recipe_reference_quantities.csv',index=False)
+            future_outputs.crop_feed_by_livestock.to_csv(outdir/'future_fixed_recipe_market_reference.csv',index=False)
         feed_link_coef_map, product_pasture, product_feed_audit = build_product_coefficients(
             feed_reference_outputs.crop_feed_by_livestock,
             feed_reference_outputs.grass_by_livestock, production_df,
@@ -12249,10 +12282,131 @@ def _run_one_pipeline_impl(paths: DataPaths,
             intake_multiplier=scenario_ctx.get('dm_conversion_multiplier', {}),
             yield_multiplier=scenario_ctx.get('yield_multiplier', {}),
             multiplier_basis=scenario_ctx.get('feed_multiplier_basis', 'per_head'),
-            region_by_country=region_map, feed_efficiency=cfg.feed_efficiency, background=feed_background)
+            region_by_country=region_map, feed_efficiency=cfg.feed_efficiency, background=feed_background,
+            future_reference=future_reference,
+            pasture_yield_multiplier=scenario_ctx['pasture_yield_multiplier'])
+        from feed_product_accounts import audit_pasture_reference
+        pasture_products,pasture_countries=audit_pasture_reference(
+            feed_reference_outputs.grass_by_livestock,production_df,product_pasture,feed_background,
+            base_year=int(cfg.years_hist_end),land=verified_bundle.frames['land.csv'],
+            region_by_country=region_map)
+        pasture_products.to_csv(outdir/'pasture_product_reference_audit.csv',index=False)
+        pasture_countries.to_csv(outdir/'pasture_area_reference_audit.csv',index=False)
+        active_feed_countries=set(verified_bundle.frames['intake.csv'].M49_Country_Code)
+        shared_forage={(r['country'],r['year']):dict(r) for r in baseline_productivity.forage
+                       if r['year'] in active_years and r['country'] in active_feed_countries}
+        for row in effective_cfg.get('nonpasture_forage_yield_adjustments',[]):
+            key=(_infer_m49_code(row['country']),int(row['year']))
+            if key in shared_forage:
+                shared_forage[key]['factor'] *= float(row['factor'])
+                shared_forage[key]['source_id'] += ';'+row['source_id']
+                shared_forage[key]['assumption'] += ';additional_scenario:'+row['assumption']
+            else:
+                shared_forage[key]=dict(row)
+        # Leaf residues already inside a model aggregate must follow its actual
+        # production. Preserve 2020 mass and the raw source bundle; do not add
+        # an external copy of the same domestic resource.
+        from feed_residue_production_link import restore_aggregate_residue_links
+        from types import SimpleNamespace
+        aggregate_supply,aggregate_residue_audit=restore_aggregate_residue_links(
+            verified_bundle.frames['nonmarket_supply.csv'],production_df,item_maps.production_by_item,
+            paths.dict_v3_path,commodities=set(universe.commodities),base_year=int(cfg.years_hist_end))
+        aggregate_residue_audit.to_csv(outdir/'aggregate_residue_production_links.csv',index=False)
+        resource_bundle=SimpleNamespace(**{**vars(verified_bundle),
+            'frames':{**verified_bundle.frames,'nonmarket_supply.csv':aggregate_supply}})
+        land_options['nonmarket_feed']=source_requirements_contract(
+            feed_reference_outputs.grass_by_livestock,production_df,resource_bundle,
+            years=active_years,base_year=int(cfg.years_hist_end),
+            intake_multiplier=scenario_ctx.get('dm_conversion_multiplier',{}),yield_multiplier=scenario_ctx.get('yield_multiplier',{}),
+            multiplier_basis=scenario_ctx.get('feed_multiplier_basis','per_head'),feed_efficiency=cfg.feed_efficiency,
+            region_by_country=region_map,
+            nonpasture_yield_adjustments=list(shared_forage.values()))
+        apply_shared_feed_resources(land_options['nonmarket_feed'],baseline_productivity)
+        pd.DataFrame(baseline_productivity.cultivated_forage).to_csv(
+            outdir/'shared_baseline_cultivated_forage_yield_audit.csv',index=False)
+        pd.DataFrame(land_options['nonmarket_feed']['shared_baseline_resource_audit']).to_csv(
+            outdir/'shared_baseline_feed_resource_audit.csv',index=False)
+        from processing_feed_supply import POLICIES, load_processing_feed_supply
+        processing_policy=effective_cfg.get('processing_coproduct_policy','static_reference_shares')
+        if processing_policy not in POLICIES:
+            raise ValueError('Unsupported processing_coproduct_policy: '+str(processing_policy))
+        land_options['nonmarket_feed']['coproduct_policy']=processing_policy
+        if processing_policy=='static_reference_shares':
+            from processing_feed_supply import static_reference_feed
+            static_accounts,static_coproducts=static_reference_feed(verified_bundle)
+            static_accounts.to_csv(outdir/'static_feed_reference_accounts.csv',index=False)
+            static_coproducts.to_csv(outdir/'static_coproduct_reference_allocation.csv',index=False)
+            pd.DataFrame(land_options['nonmarket_feed']['reference_resource_audit']).to_csv(
+                outdir/'static_feed_historical_resource_audit.csv',index=False)
+            (outdir/'processing_feed_policy.json').write_text(json.dumps(dict(
+                policy=processing_policy,reference_year=int(cfg.years_hist_end),
+                source_bundle_sha256=verified_bundle.fingerprint,
+                allocation='fixed_validated_historical_diet_shares_before_market_solve',
+                coproduct_supply='exogenous_fixed_recipe_provision;not_fixed_2020_tonnage',
+                raw_feed='existing_net_primary_feed_coefficient;no_second_credit',
+                future_recipe_candidate='not_used',processing_trade_variables=False,
+                feed_priority_optimization=False,industrial_materials='excluded',
+                residual_base_ratio=effective_cfg.get('residual_base_ratio')),indent=2))
+        if processing_policy=='processing_trade_priority':
+            if future_recipe is None or set(int(y) for y in active_years if int(y)>cfg.years_hist_end)!={future_recipe.target_year}:
+                raise ValueError('Processing feed allocation requires a verified recipe for the future endpoint')
+            contract_path=effective_cfg.get('processing_coproduct_contract')
+            if not contract_path:
+                raise ValueError('processing_trade_priority requires a sourced processing_coproduct_contract')
+            processing_supply=load_processing_feed_supply(contract_path,
+                verified_bundle.frames['nonmarket_supply.csv'],countries=verified_bundle.frames['intake.csv'].M49_Country_Code.unique())
+            from feed_product_accounts import parameter_value, intensity_multiplier
+            multipliers={}
+            for row in future_recipe.materials.drop_duplicates(['M49_Country_Code','livestock_commodity']).itertuples(index=False):
+                c,l,t=row.M49_Country_Code,row.livestock_commodity,future_recipe.target_year
+                intake=parameter_value(scenario_ctx.get('dm_conversion_multiplier',{}),c,l,t)
+                productivity=parameter_value(scenario_ctx.get('yield_multiplier',{}),c,l,t)
+                basis=scenario_ctx.get('feed_multiplier_basis','per_head')
+                factor=(intensity_multiplier(intake,productivity,basis=basis) if row.activity_type=='product'
+                        else intake if basis=='per_head' else 1.)/cfg.feed_efficiency
+                multipliers[c,l,t]=factor
+            from processing_feed_supply import allocation_recipe_inputs
+            allocation_scope=effective_cfg.get('processing_feed_allocation_scope','concentrate')
+            land_options['nonmarket_feed']['processing_feed']=dict(supply=processing_supply,
+                recipe=allocation_recipe_inputs(verified_bundle, nutrition_policy=effective_cfg.get(
+                    'processing_feed_nutrition_policy', 'conserve_candidate')),
+                multipliers=multipliers,policy=processing_policy,
+                allocation_scope=allocation_scope)
+            if allocation_scope=='all_biological':
+                pasture_yields=verified_bundle.frames['pasture_yield.csv'].set_index('M49_Country_Code').pasture_yield_kg_per_ha.to_dict()
+                pasture_countries=set(future_recipe.materials.loc[future_recipe.materials.source_kind.eq('pasture'),'M49_Country_Code'])
+                if any(not np.isfinite(pasture_yields.get(c,np.nan)) or pasture_yields.get(c,0.)<=0. for c in pasture_countries):
+                    raise ValueError('Joint pasture allocation requires a sourced positive effective pasture yield')
+                land_options['nonmarket_feed']['processing_feed']['pasture_yield_kg_per_ha']=pasture_yields
+            processing_supply.routes.to_csv(outdir/'processing_feed_routes_reference.csv',index=False)
+            processing_supply.pools.to_csv(outdir/'processing_feed_pools_reference.csv',index=False)
+            (outdir/'processing_feed_policy.json').write_text(json.dumps(dict(policy=processing_policy,
+                contract_sha256=processing_supply.fingerprint,industrial_materials='excluded',
+                residual_base_ratio=effective_cfg.get('residual_base_ratio'),
+                allocation='conserve_DMI_protein_energy_and_quality;minimize_primary_feed_before_cost',
+                processing_input='partition_of_existing_nonfeed_use_plus_exports;no_duplicate_demand'),indent=2))
+        pd.DataFrame(land_options['nonmarket_feed']['nonpasture_yield_scenario_audit'],columns=[
+            'country','year','factor','source_id','assumption','pool','land_class','reference_capacity_dm_kg',
+            'future_capacity_dm_kg','reference_area_per_kg_DM','future_area_per_kg_DM','reference_cover_ha']).to_csv(
+                outdir/'nonpasture_forage_yield_scenario.csv',index=False)
+        pd.DataFrame(land_options['nonmarket_feed']['industrial_reference_2020']).to_csv(
+            outdir/'industrial_materials_2020_reference_only.csv',index=False)
+        if origin_compatibility is not None:
+            from feed_origin_compatibility import apply_feed_origin_compatibility
+            origin_audit=apply_feed_origin_compatibility(land_options['nonmarket_feed'],origin_compatibility,
+                nodes=data.nodes,reference_sources=verified_bundle.frames['feed_sources.csv'],
+                product_pasture=product_pasture,feed_coefficients=feed_link_coef_map,
+                background_crop=feed_background['crop'],base_year=int(cfg.years_hist_end))
+            (outdir/'feed_origin_calibration_audit.json').write_text(json.dumps(origin_audit,ensure_ascii=False,indent=2))
+            scenario_ctx['pulses_market_reclassification']={(r['country'],r['year']):
+                (origin_compatibility.pulses_commodity,origin_compatibility.pulses_dm_fraction)
+                for r in origin_audit['pulses_market_substitution']}
+
         # Include any additional ingredient accounts introduced by the ten
         # explicitly estimated missing-stock references as well.
         detailed_pairs=set(zip(product_feed_audit.country.astype(str),product_feed_audit.feed_commodity.astype(str)))
+        if future_reference is not None:
+            detailed_pairs.update(future_recipe.market_pairs)
         late_pairs=detailed_pairs-required_feed_pairs
         existing={(str(n.country),str(n.commodity),int(n.year)) for n in data.nodes}
         for country,commodity in sorted(late_pairs):
@@ -12263,6 +12417,10 @@ def _run_one_pipeline_impl(paths: DataPaths,
                         meta={'feed_only_entry':True,'seed_coefficient_unidentified':True}))
                     feed_entry_rows.append(dict(country=country,commodity=commodity,year=year,action='added_estimated_stock_feed_market'))
         required_feed_pairs.update(detailed_pairs)
+        required_entry_pairs.update(detailed_pairs)
+        for n in data.nodes:
+            if (str(n.country),str(n.commodity)) in detailed_pairs:
+                n.meta=n.meta or {};n.meta['feed_market_eligible']=True
         pd.DataFrame(feed_entry_rows,columns=['country','commodity','year','action']).to_csv(outdir/'feed_market_entry_accounts.csv',index=False)
         product_feed_audit.to_csv(outdir / 'feed_product_reference.csv', index=False)
         feed_background['reference_totals'].to_csv(outdir / 'feed_dm_reference_by_livestock.csv',index=False)
@@ -12291,7 +12449,8 @@ def _run_one_pipeline_impl(paths: DataPaths,
             if str(node.commodity) in feed_link_livestock:
                 node.meta = node.meta or {}
                 node.meta['livestock_feed_account'] = True
-                missing_reference=(str(node.country),str(node.commodity)) not in feed_reference_keys
+                missing_reference=((str(node.country),str(node.commodity)) not in feed_reference_keys
+                    and (str(node.country),str(node.commodity)) not in scenario_ctx['processing_output_reference'])
                 node.meta['livestock_feed_unidentified']=missing_reference
                 if missing_reference and int(node.year)==int(cfg.years_hist_end) and float(node.Q0)>0:
                     missing_feed_reference.append(dict(country=str(node.country),commodity=str(node.commodity),
@@ -12309,22 +12468,27 @@ def _run_one_pipeline_impl(paths: DataPaths,
         }
         stock_reference_audit.to_csv(outdir / 'livestock_stock_reference.csv', index=False)
 
-    _log_step("\u5df2\u6784\u5efa\u751f\u4ea7/\u571f\u5730/\u80a5\u6599\u7b49\u6d3b\u52a8\u6570\u636e")
+    _log_step("Built production/land/fertilizer activity data")
     # 5) Apply scenario parameters to data (feed reduction, ruminant cap, land carbon price, yield, etc.)
     scen = scenario_ctx
-    demand_method = str(CFG.get('demand_method', 'elasticity')).lower()
+    demand_method = str(effective_cfg.get('demand_method', 'elasticity')).lower()
+    historical_profiles = scenario_ctx.get('nutrition_profile_by_country')
+    historical_ruminant_shares = scenario_ctx.get('ruminant_share_by_country')
+    if historical_profiles or historical_ruminant_shares:
+        if demand_method not in {'nutrition', 'nutrition_band', 'nutrition_anchor'}:
+            raise ValueError("A historical diet profile requires a nutrition demand method")
     if demand_method in {'nutrition', 'nutrition_band', 'nutrition_anchor'} and scen.get('ruminant_intake_cap'):
         _log_step(f"[DEBUG-APPLY] demand_method={demand_method} -> skip ruminant_intake_cap (profile-only)")
         scen['ruminant_intake_cap'] = {}
     
     # Report scenario_ctx contents.
     _log_step("="*80)
-    _log_step(f"[DEBUG-APPLY] 准备应用scenario参数到节点")
+    _log_step(f"[DEBUG-APPLY] Applying scenario parameters to nodes")
     _log_step(f"[DEBUG-APPLY] scenario_ctx keys: {list(scenario_ctx.keys())}")
-    _log_step(f"[DEBUG-APPLY] ruminant_intake_cap数量: {len(scenario_ctx.get('ruminant_intake_cap', {}))}")
+    _log_step(f"[DEBUG-APPLY] ruminant_intake_cap count: {len(scenario_ctx.get('ruminant_intake_cap', {}))}")
     rumi_cap_sample = list(scenario_ctx.get('ruminant_intake_cap', {}).items())[:3]
     if rumi_cap_sample:
-        _log_step(f"[DEBUG-APPLY] ruminant_intake_cap示例: {rumi_cap_sample}")
+        _log_step(f"[DEBUG-APPLY] ruminant_intake_cap sample: {rumi_cap_sample}")
     _log_step("="*80)
     
     # Legacy feed_reduction_by adjusted final commodity demand.  A modern
@@ -12412,7 +12576,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
     # ruminant caps: store in node meta; hard constraints will be added later
     rumi_cap = scen.get('ruminant_intake_cap', {})
     if rumi_cap:
-        _log_step(f"[DEBUG-APPLY] 开始应用ruminant_intake_cap到节点meta，共{len(rumi_cap)}条")
+        _log_step(f"[DEBUG-APPLY] Applying {len(rumi_cap)} ruminant_intake_cap entries to node meta")
         applied_count = 0
         for n in data.nodes:
             # Use (country, commodity, year) tuple keys.
@@ -12420,9 +12584,9 @@ def _run_one_pipeline_impl(paths: DataPaths,
             if cap is not None:
                 n.meta['ruminant_cap_total'] = float(cap)
                 applied_count += 1
-        _log_step(f"[DEBUG-APPLY]  已应用ruminant_cap到{applied_count}个节点的meta")
+        _log_step(f"[DEBUG-APPLY] Applied ruminant_cap to {applied_count} node meta entries")
     else:
-        _log_step(f"[DEBUG-APPLY]  ruminant_intake_cap为空，未应用任何cap")
+        _log_step(f"[DEBUG-APPLY] ruminant_intake_cap is empty; no caps applied")
     # Optional EF multipliers; scenario_effects use emission_factor_multiplier,
     # legacy MC dictionaries use ef_multiplier_by.
     ef_mult = {}
@@ -12430,46 +12594,52 @@ def _run_one_pipeline_impl(paths: DataPaths,
         ef_map = scen.get(ef_key, {}) if isinstance(scen, dict) else {}
         if isinstance(ef_map, dict) and ef_map:
             ef_mult.update(ef_map)
-    _log_step("\u5df2\u5e94\u7528\u60c5\u666f\u53c2\u6570\u5230\u8282\u70b9")
+    _log_step("Applied scenario parameters to nodes")
     hist_end = cfg.years_hist_end
     MIN_BASELINE = 1e-6
     adjusted_nodes: List[Any] = []
     dropped_future = 0
+    from product_scope_adapter import fill_future_reference_quantities
     for n in data.nodes:
         if n.year > hist_end:
             key = (n.country, n.commodity)
-            q0 = float(getattr(n, 'Q0', 0.0) or 0.0)
-            d0 = float(getattr(n, 'D0', 0.0) or 0.0)
-            if q0 <= 0.0:
-                prev_q = latest_hist_supply.get(key)
-                if prev_q is not None and prev_q > 0.0:
-                    q0 = float(prev_q)
-                    n.Q0 = q0
-            if d0 <= 0.0:
-                prev_d = latest_hist_demand.get(key)
-                if prev_d is not None and prev_d[1] > 0.0:
-                    d0 = float(prev_d[1])
-                    n.D0 = d0
+            prev_d = latest_hist_demand.get(key)
+            q0, d0 = fill_future_reference_quantities(n,
+                historical_supply=latest_hist_supply.get(key),
+                historical_demand=prev_d[1] if prev_d is not None else None,
+                minimum_baseline=MIN_BASELINE)
             if q0 <= 0.0 and d0 <= 0.0:
-                if (str(n.country),str(n.commodity)) in required_feed_pairs:
+                if (str(n.country),str(n.commodity)) in required_entry_pairs:
                     adjusted_nodes.append(n)
                     continue
                 dropped_future += 1
                 continue
-            if q0 <= 0.0:
-                q0 = max(d0, MIN_BASELINE)
-                n.Q0 = q0
-            if d0 <= 0.0:
-                d0 = max(q0, MIN_BASELINE)
-                n.D0 = d0
         adjusted_nodes.append(n)
     if dropped_future:
-        _log_step(f"\u672a\u6765\u8282\u70b9\u4e2d\u5220\u9664 {dropped_future} \u4e2a\u57fa\u51c6\u4e3a 0 \u7684\u8282\u70b9")
+        _log_step(f"Dropped {dropped_future} zero-baseline future nodes")
     data.nodes = adjusted_nodes
+    # Historical/D0 fallback above must not reopen individually reviewed
+    # resident-production exclusions. Their demand and trade remain intact.
+    product_scope_audit=apply_reviewed_production_scopes(data.nodes,product_scope_reference)
+    if product_scope_audit:
+        pd.DataFrame(product_scope_audit).to_csv(outdir/'resident_product_scope_audit.csv',index=False)
+    processing_reference = scenario_ctx.get('processing_output_reference', {})
+    processing_rows = []
+    for n in data.nodes:
+        contract = processing_reference.get((str(n.country),str(n.commodity)))
+        if contract is not None and int(n.year) > int(hist_end):
+            n.meta = dict(n.meta or {})
+            n.meta['processing_output_reference'] = dict(contract)
+            n.Q0 = float(contract['output_t'])
+            processing_rows.append(dict(country=n.country,commodity=n.commodity,year=n.year,**contract))
+    if processing_rows:
+        pd.DataFrame(processing_rows).to_csv(outdir/'bounded_processing_output_scope.csv',index=False)
     nodes = data.nodes
     # 6) LUC (passes land carbon price for intensification proxy)
     land_cp_by_year: Dict[int, float] = scen.get('land_carbon_price_by_year', {})
-    
+    if any(float(v)!=0 for v in (land_cp_by_year or {}).values()) and luc_response_engine!='cohort':
+        raise ValueError('Nonzero land carbon price requires the synchronized cohort engine')
+
     # Disable pre-solve LUC calculations; recompute after optimization using Qs.
     # Pre-solve Q0 excludes optimized production and dynamic grassland demand.
     # Correct post-solve LUC logic is at lines 2270-2561, based on Qs and dynamic grassland demand.
@@ -12489,7 +12659,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
     # cfg=LUCConfig(land_carbon_price_per_tco2=float(land_cp_by_year.get(2080, 0.0)))
     
     # log_step("Preliminary land-use-change calculation completed")
-    _log_step("跳过solve前的LUC计算，将在优化后基于Qs和动态草地需求重新计算")
+    _log_step("Skipping pre-solve LUC calculation; will recalculate post-solve from Qs and dynamic grassland demand")
     
     # Initialize empty LUC results for post-solve recalculation.
     luc_area_df = pd.DataFrame()
@@ -12575,7 +12745,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
         roundwood_for_luc = roundwood_supply_df[['iso3', 'year', 'roundwood_m3']].copy()
         roundwood_for_luc['iso3'] = roundwood_for_luc['iso3'].astype(str)
     _log_step(
-        "LUC 输入摘要："
+        "LUC input summary: "
         f" area_rows={0 if luc_area_df is None else len(luc_area_df)}, "
         f"base_cols={list(base_area_df.columns) if isinstance(base_area_df, pd.DataFrame) and len(base_area_df.columns) <= 10 else 'N/A'}, "
         f"coarse_rows={0 if coarse_transitions_df is None else len(coarse_transitions_df)}, "
@@ -12593,7 +12763,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
         ):
             luc_emis_summary = _clone_df(luc_cache_entry.get('summary'), deep=True)
             luc_transitions_hist = _clone_df(luc_cache_entry.get('transitions'), deep=True)
-            _log_step("[CACHE] 使用缓存 historical LUC bookkeeping")
+            _log_step("[CACHE] Using cached historical LUC bookkeeping")
         else:
             luc_emis_summary, luc_transitions_hist = run_luc_bookkeeping(
                 luh_file=paths.luh2_states_nc,
@@ -12610,10 +12780,10 @@ def _run_one_pipeline_impl(paths: DataPaths,
                     'summary': _clone_df(luc_emis_summary, deep=True),
                     'transitions': _clone_df(luc_transitions_hist, deep=True),
                 }
-        _log_step("\u5df2\u751f\u6210 LUC \u8bb0\u8d26\u6392\u653e")
+        _log_step("Generated LUC bookkeeping emissions")
     except Exception as exc:
         detail = traceback.format_exc()
-        _log_step(f"LUC \u8bb0\u8d26\u6a21\u5757\u6267\u884c\u5931\u8d25\uff1a{exc}\n{detail}")
+        _log_step(f"LUC bookkeeping module execution failed: {exc}\n{detail}")
         raise
     if isinstance(luc_emis_summary, pd.DataFrame) and not luc_emis_summary.empty:
         iso_to_country = {iso: cty for cty, iso in universe.iso3_by_country.items()}
@@ -12684,10 +12854,10 @@ def _run_one_pipeline_impl(paths: DataPaths,
             )
         except Exception:
             _fao_runs = {}
-        _log_step("\u5df2\u4ece FAO \u6a21\u5757\u8bfb\u53d6\u6392\u653e\u5f3a\u5ea6")
+        _log_step("Loaded emission intensities from FAO modules")
     else:
         _fao_runs = {}
-        _log_step("\u8df3\u8fc7 FAO \u6a21\u5757\u6392\u653e\u5f3a\u5ea6\uff08use_fao_modules=False\uff09")
+        _log_step("Skipping FAO module emission intensities (use_fao_modules=False)")
     # Scenario emission factors are applied below, after the BASE ledger has
     # been loaded.  That ordering is required to aggregate gas-specific
     # multipliers onto solver process CO2e without scaling unrelated gases.
@@ -12697,7 +12867,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
         # pre_macc_e0=True: apply MACC to e0 before modeling (set S3.0 land_carbon_price to 0).
         # pre_macc_e0=False: skip upfront MACC; if needed, set SolveOpt.land_carbon_price in S3.0.
         # Supply-side unit tax adders (tax_unit = price * e_land) can coexist without double counting.
-        macc_df = _load_macc_df(os.path.join(get_input_base(), 'MACC-Global-US.pkl'))
+        macc_df = _load_macc_df(get_data_path('macc_global_us_pkl'))
         lulucf_procs = [p for p in universe.processes if _is_lulucf_process(p, universe.process_meta)]
         if len(macc_df):
             for n in data.nodes:
@@ -12712,7 +12882,10 @@ def _run_one_pipeline_impl(paths: DataPaths,
                 n.e0_by_proc = e0
     # 7.3) Convert land carbon price to supply-side unit tax adder:
     # tax_unit = price * (land_intensity_ha_per_ton * land_carbon_tco2_per_ha)
-    if land_cp_by_year:
+    # The dated gross-conversion policy enters the land resource account. Applying a
+    # forest-clearing proxy to tonnes grown on existing fields would charge twice.
+    carbon_metric = effective_cfg.get('luc_carbon_price_metric', 'discounted_annual')
+    if carbon_metric == 'annual_endpoint' and land_cp_by_year:
         land_tax_ef_by_m49: Dict[str, Tuple[float, float]] = {}
         tc2co2 = 44.0 / 12.0
         params = load_params_from_excel(paths.luc_param_xlsx)
@@ -12722,7 +12895,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
             raise ValueError("[LAND-TAX] LUCE_parameter.xlsx missing cveg/csoil lookup; cannot build M49 EF.")
         if not os.path.exists(paths.dict_v3_path):
             raise FileNotFoundError(f"[LAND-TAX] dict_v3.xlsx not found: {paths.dict_v3_path}")
-        nutrient_indicator = str(CFG.get('intake_indicator', 'energy')).strip().lower()
+        nutrient_indicator = str(effective_cfg.get('intake_indicator', 'energy')).strip().lower()
         nutrient_factor_by_comm: Dict[str, float] = {}
         try:
             from S2_0_load_data import load_nutrient_factors_from_dict_v3
@@ -12788,6 +12961,40 @@ def _run_one_pipeline_impl(paths: DataPaths,
                 raise ValueError(f"[LAND-TAX] missing LUCE EF for M49: {preview}{suffix}")
         except Exception as exc:
             raise ValueError(f"[LAND-TAX] failed to build M49 carbon EF: {exc}") from exc
+        # The supply-side carbon charge uses the same time metric as the
+        # land objective and post-solve ledger. Full stock changes are only
+        # retained for the explicit legacy engine and the comparison audit.
+        land_tax_factors_by_year = {}
+        land_tax_coefficient_audit = []
+        priced_future_years = sorted({int(n.year) for n in data.nodes
+            if int(n.year) > hist_end_year and float(land_cp_by_year.get(n.year, 0.0)) > 0.0})
+        for tax_year in priced_future_years:
+            if luc_response_engine == 'cohort':
+                from luc_cost_coefficients import make_carbon_spec, build_coefficients
+                if effective_cfg.get('luc_carbon_price_metric', 'annual_endpoint') != 'annual_endpoint':
+                    raise ValueError('Supply land-carbon charge requires the same annual_endpoint metric as the cohort objective')
+                tax_spec = make_carbon_spec(params, str(paths.dict_v3_path), luc_response_cfg,
+                    m49_list, target_year=tax_year,
+                    path_mode=_resolve_luc_accounting_path_mode(effective_cfg),
+                    path_shape_power=effective_cfg.get('luc_accounting_path_shape_power', 2.0))
+                tax_coefficients = build_coefficients(tax_spec)
+                tax_basis = 'cohort_annual_endpoint'
+            else:
+                tax_basis = 'legacy_full_stock_difference'
+            for m49 in m49_list:
+                for index, (land_type, direction) in enumerate([
+                        ('crop', 'forest_to_cropland'), ('pasture', 'forest_to_grassland')]):
+                    original_stock_factor = land_tax_ef_by_m49[m49][index]
+                    factor = (max(0.0, tax_coefficients['total'][m49, direction])
+                        if luc_response_engine == 'cohort' else original_stock_factor)
+                    land_tax_factors_by_year[m49, tax_year, land_type] = factor
+                    land_tax_coefficient_audit.append(dict(country=m49, year=tax_year,
+                        land_type=land_type, direction=direction, carbon_price_basis=tax_basis,
+                        legacy_full_stock_tco2_per_ha=original_stock_factor,
+                        applied_tco2_per_ha=factor,
+                        path_mode=_resolve_luc_accounting_path_mode(effective_cfg)))
+        pd.DataFrame(land_tax_coefficient_audit).to_csv(log_dir / 'land_carbon_tax_coefficients.csv', index=False)
+        land_tax_unit_audit = []
         land_tax_applied = 0
         land_tax_missing_intensity = 0
         land_tax_by_type = {'crop': 0, 'pasture': 0}
@@ -12843,7 +13050,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
             return s * np.log1p(val / s)
         for n in data.nodes:
             price = float(land_cp_by_year.get(n.year, 0.0))
-            if price <= 0:
+            if int(n.year) <= hist_end_year or price <= 0:
                 continue
             land_intensity, land_type, used_nutrient = _land_intensity_for_node(n)
             if land_intensity <= 0 or land_type not in {'crop', 'pasture'}:
@@ -12867,16 +13074,27 @@ def _run_one_pipeline_impl(paths: DataPaths,
             m49_key = _norm_m49(n.country)
             if not m49_key or m49_key not in land_tax_ef_by_m49:
                 raise ValueError(f"[LAND-TAX] missing M49 carbon EF for {n.country} ({m49_key})")
-            ef_crop, ef_pasture = land_tax_ef_by_m49[m49_key]
-            land_ef = ef_pasture if land_type == 'pasture' else ef_crop
+            land_ef = land_tax_factors_by_year[m49_key, int(n.year), land_type]
             if land_ef <= 0 or land_intensity_adj <= 0:
                 continue
-            setattr(
-                n,
-                'tax_unit',
-                float(getattr(n, 'tax_unit', 0.0)) + price * land_ef * land_intensity_adj,
-            )
-            land_tax_applied += 1
+            previous_tax = float(getattr(n, 'tax_unit', 0.0))
+            potential_land_tax = price * land_ef * land_intensity_adj
+            # Sequential land costs act only after the market is fixed. Keep
+            # independent scenario taxes, but do not feed land carbon costs
+            # back into supply prices through this separate legacy route.
+            land_tax = potential_land_tax if land_options['land_cost_coupling'] == 'joint' else 0.0
+            setattr(n, 'tax_unit', previous_tax + land_tax)
+            legacy_factor = land_tax_ef_by_m49[m49_key][1 if land_type == 'pasture' else 0]
+            land_tax_unit_audit.append(dict(country=m49_key, commodity=n.commodity,
+                year=int(n.year), carbon_price=price, carbon_price_basis=(
+                    'cohort_annual_endpoint' if luc_response_engine == 'cohort' else 'legacy_full_stock_difference'),
+                land_intensity_ha_per_ton=land_intensity_adj,
+                legacy_land_tax_per_ton=price * legacy_factor * land_intensity_adj,
+                applied_land_tax_per_ton=land_tax, other_tax_per_ton=previous_tax,
+                potential_land_tax_per_ton=potential_land_tax,
+                land_cost_coupling=land_options['land_cost_coupling'],
+                total_tax_per_ton=previous_tax + land_tax))
+            land_tax_applied += int(land_tax != 0.0)
             land_tax_by_type[land_type] = land_tax_by_type.get(land_type, 0) + 1
             land_tax_intensity_stats[land_type].append(float(land_intensity_adj))
         _log_step(
@@ -12910,6 +13128,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
                 f"[LAND-TAX] intensity_{land_type}_log: n={len(vals)}, "
                 f"min={np.min(arr):.6g}, p50={np.median(arr):.6g}, max={np.max(arr):.6g}"
             )
+        pd.DataFrame(land_tax_unit_audit).to_csv(log_dir / 'land_carbon_unit_tax_audit.csv', index=False)
     # 7.4) Build tax_unit_adder (scenario + land carbon price) for solver
     tax_unit_adder: Dict[Tuple[str, str, int], float] = {}
     scen_tax_unit = scen.get('tax_unit_adder', {}) or {}
@@ -12944,7 +13163,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
             _log_step(f"[DEBUG-APPLY] tax_unit_adder sample failed: {exc}")
     # 8) Build model & add ruminant hard-cap constraints
     # Nutrition and land constraints for future years
-    driver_bundle = _get_static_driver_bundle(paths, universe)
+    driver_bundle = _get_static_driver_bundle(paths, universe, runtime_cfg=effective_cfg)
     pop_map = driver_bundle['pop_map']
     intake_targets = driver_bundle['intake_targets']
     nut_rhs = build_nutrition_rhs_for_future(universe, pop_map, intake_targets)
@@ -12968,46 +13187,88 @@ def _run_one_pipeline_impl(paths: DataPaths,
     )
     bioenergy_land_balance_audit = pd.DataFrame()
     bioenergy_postsolve_assessment = pd.DataFrame()
-    bioenergy_enabled = bool(CFG.get("bioenergy_enabled", False))
+    bioenergy_enabled = bool(effective_cfg.get("bioenergy_enabled", False))
+    from energy_plantations import WOODY, plantation_sites, rotation_adjustments
+    woody_management=effective_cfg.get('bioenergy_woody_management','production_forest')
+    if bioenergy_enabled and woody_management not in {'production_forest','agricultural_coppice'}:
+        raise ValueError(f'Unknown woody land management {woody_management}')
+    forest_management=bioenergy_enabled and woody_management=='production_forest'
+    if forest_management and not luc_response_engine=='cohort':
+        raise ValueError('Production energy forest requires the cohort LUC engine to replace generic forest biomass by rotation stocks')
+    fixed_plantations = forest_management and effective_cfg.get('bioenergy_dedicated_crop_supply_mode','eligible_only')=='eligible_only'
+    plantation_sources = pd.DataFrame()
+    sci_profile = None
     if bioenergy_enabled:
         bioenergy_scenario = str(
             scenario_ctx.get("bioenergy_scenario")
-            or CFG.get("bioenergy_scenario")
+            or effective_cfg.get("bioenergy_scenario")
             or scenario_id
         ).strip()
         historical_path = (
-            CFG.get("bioenergy_historical_feedstock_path")
+            effective_cfg.get("bioenergy_historical_feedstock_path")
             or getattr(paths, "bioenergy_historical_feedstock_csv", None)
         )
         scenario_path = (
-            CFG.get("bioenergy_scenario_path")
+            effective_cfg.get("bioenergy_scenario_path")
             or getattr(paths, "bioenergy_scenario_csv", None)
         )
         parameter_path = (
-            CFG.get("bioenergy_feedstock_parameters_path")
+            effective_cfg.get("bioenergy_feedstock_parameters_path")
             or getattr(paths, "bioenergy_feedstock_parameters_csv", None)
         )
         resource_path = (
-            CFG.get("bioenergy_resource_constraints_path")
+            effective_cfg.get("bioenergy_resource_constraints_path")
             or getattr(paths, "bioenergy_resource_constraints_csv", None)
         )
         try:
-            bioenergy_bundle = build_bioenergy_bundle(
+            from bioenergy_sci import active as sci_active, make_profile, regional_crop_accounts, select_path
+            if sci_active(effective_cfg):
+                selection=select_path(effective_cfg,bioenergy_scenario)
+                if selection["package_sha256"] != response_options.bioenergy_sci_package_sha256:
+                    raise ValueError("SCI package changed after model configuration was resolved")
+                (outdir/"bioenergy_sci_selection.json").write_text(json.dumps(selection,indent=2,ensure_ascii=False))
+                sci_profile=make_profile(selection,[y for y in active_years if y>hist_end_year])
+                bioenergy_scenario=selection["tier"]+"_bioenergy"
+                regional_path = outdir / "bioenergy_sci_regional_targets.csv"
+                sci_profile.regional.assign(allocation_stage="profile_input").to_csv(regional_path, index=False)
+                sci_profile.suppliers.to_csv(outdir/"bioenergy_sci_production_reference.csv",index=False)
+            bioenergy_inputs = dict(
                 universe=universe,
                 active_years=active_years,
                 hist_end_year=hist_end_year,
                 scenario=bioenergy_scenario,
                 historical_feedstock_path=historical_path,
+                historical_crop_reference_path=effective_cfg.get("bioenergy_historical_crop_reference_path"),
+                quantity_basis=effective_cfg.get("bioenergy_quantity_basis","energy_target"),
+                dedicated_supply_mode=effective_cfg.get("bioenergy_dedicated_crop_supply_mode","eligible_only"),
+                residue_supply_mode=effective_cfg.get("bioenergy_residue_supply_mode","reference_cap"),
+                residue_boundary_mode=effective_cfg.get("bioenergy_residue_boundary_mode","legacy"),
+                residue_mix_mode=effective_cfg.get("bioenergy_residue_mix_mode","input"),
+                residue_boundary_path=effective_cfg.get("bioenergy_residue_boundary_path"),
+                wood_supply_contract_path=effective_cfg.get("bioenergy_wood_supply_contract_path"),
                 scenario_path=scenario_path,
                 parameter_path=parameter_path,
                 resource_path=resource_path,
+                beccs_storage_contract_path=effective_cfg.get('bioenergy_beccs_storage_contract_path'),
+                geological_storage_contract_path=effective_cfg.get('bioenergy_geological_storage_contract_path'),
+                coproduct_contract_path=effective_cfg.get('bioenergy_coproduct_contract_path'),
+                require_complete_beccs_accounting=True,
                 require_historical_bridge=bool(
-                    CFG.get("bioenergy_require_historical_feedstock_bridge", True)
+                    effective_cfg.get("bioenergy_require_historical_feedstock_bridge", True)
                 ),
                 require_scenario_rows=bool(
-                    CFG.get("bioenergy_require_scenario_rows", True)
+                    effective_cfg.get("bioenergy_require_scenario_rows", True)
                 ),
             )
+            bioenergy_source_fbs = fbs_comp_hist
+            bioenergy_bundle = build_bioenergy_bundle(
+                **bioenergy_inputs, scenario_frame=sci_profile.detail if sci_profile is not None else None
+            )
+            if sci_profile is not None:
+                physical_accounts = regional_crop_accounts(
+                    bioenergy_bundle.scenario_detail, sci_profile.regional, sci_profile.country_regions
+                )
+                physical_accounts.assign(allocation_stage="model_input").to_csv(regional_path, index=False)
         except Exception as exc:
             _persist_run_status(
                 "failed_bioenergy_input",
@@ -13020,6 +13281,15 @@ def _run_one_pipeline_impl(paths: DataPaths,
                 finished=True,
             )
             raise
+        from bioenergy_carbon_accounting import storage_contract_signature
+        if response_options.bioenergy_beccs_source_signature != storage_contract_signature(effective_cfg.get('bioenergy_beccs_storage_contract_path')):
+            raise ValueError('BECCS source contract changed during scenario preparation')
+        from bioenergy_storage_dynamics import geological_storage_signature
+        if response_options.bioenergy_geological_storage_signature != geological_storage_signature(effective_cfg.get('bioenergy_geological_storage_contract_path')):
+            raise ValueError('Geological storage source contract changed during scenario preparation')
+        from bioenergy_coproduct_accounting import coproduct_contract_signature
+        if response_options.bioenergy_coproduct_source_signature != coproduct_contract_signature(effective_cfg.get('bioenergy_coproduct_contract_path')):
+            raise ValueError('Coproduct source contract changed during scenario preparation')
         bioenergy_effective = bool(
             isinstance(bioenergy_bundle.scenario_detail, pd.DataFrame)
             and not bioenergy_bundle.scenario_detail.empty
@@ -13028,27 +13298,54 @@ def _run_one_pipeline_impl(paths: DataPaths,
             "running",
             bioenergy_updates={
                 "effective": bioenergy_effective,
+                "sci_pathway": sci_profile.selection if sci_profile is not None else None,
                 "scenario": bioenergy_scenario,
+                "beccs_source_identity": bioenergy_bundle.beccs_source_identity,
+                "coproduct_source_identity": bioenergy_bundle.coproduct_source_identity,
+                "geological_storage_source_identity": (bioenergy_bundle.geological_storage_accounts.source_identity
+                    if bioenergy_bundle.geological_storage_accounts is not None else {}),
             },
-        )
-        write_bioenergy_bundle(bioenergy_bundle, str(outdir))
-        baseline_reconciliation = build_baseline_reconciliation(
-            nodes=data.nodes,
-            fbs_components=fbs_comp_hist,
-            historical_crop_base_by_country_comm=bioenergy_bundle.historical_crop_base_by_country_comm,
-            hist_end_year=hist_end_year,
-        )
-        baseline_reconciliation.to_csv(
-            outdir / "bioenergy_baseline_reconciliation.csv",
-            index=False,
-            encoding="utf-8-sig",
         )
         bioenergy_crop_demand_map_country = dict(
             bioenergy_bundle.crop_demand_by_country_comm_year
         )
+        processing_markets = set()
+        credit_options = dict(
+            universe=universe,
+            use_regional=use_regional,
+            dict_v3_path=str(paths.dict_v3_path),
+            proxy_map=effective_cfg.get("bioenergy_coproduct_feed_proxy_map"),
+            credit_enabled=bool(effective_cfg.get("bioenergy_coproduct_feed_credit_enabled", True)),
+            feed_link_mode=feed_link_mode,
+            unit_mode=str(effective_cfg.get("bioenergy_coproduct_credit_unit_mode", "tdm_as_t_equivalent")),
+            feed_credit_cap_by_country_comm={
+                (str(c), str(j)): float(v or 0.0)
+                for (c, j, y), v in feed_link_base_map_country.items()
+                if int(y) == int(cfg.years_hist_end)
+            },
+            feed_credit_cap_mode=str(effective_cfg.get("bioenergy_coproduct_feed_credit_cap_mode", "historical_feed_base")),
+            feed_credit_cap_multiplier=float(effective_cfg.get("bioenergy_coproduct_feed_credit_cap_multiplier", 1.0)),
+        )
+        (
+            bioenergy_feed_credit_map_country, bioenergy_feed_credit_map_solver, bioenergy_feed_credit_audit,
+        ) = _build_bioenergy_feed_credit_solver_maps(bioenergy_bundle.coproduct_feed_handoff, **credit_options)
+        bioenergy_feed_credit_audit.to_csv(
+            outdir / "bioenergy_feed_credit_solver_audit.csv",
+            index=False,
+            encoding="utf-8-sig",
+        )
+        if sci_profile is not None:
+            from bioenergy_regional_processing import prepare_first_generation, unit_coproduct_yields
+            _, _, unit_credit_audit = _build_bioenergy_feed_credit_solver_maps(
+                unit_coproduct_yields(sci_profile.detail), **credit_options)
+            first_processing = prepare_first_generation(bioenergy_bundle.scenario_detail, sci_profile.country_regions,
+                                                       set(universe.countries), bioenergy_feed_credit_audit, unit_credit_audit)
+            land_options["bioenergy_first_processing"] = first_processing
+            processing_markets = {(r,site.commodity,t) for (r,_,t),site in first_processing["sites"].items()}
         node_stats = _add_bioenergy_demand_nodes(
             data.nodes,
             bioenergy_crop_demand_map_country,
+            processing_markets=processing_markets,
             universe=universe,
             trade_cap_exempt_pairs=trade_cap_exempt_pairs,
             use_regional=use_regional,
@@ -13059,11 +13356,31 @@ def _run_one_pipeline_impl(paths: DataPaths,
             use_regional=use_regional,
             dict_v3_path=str(paths.dict_v3_path),
         )
+        if fixed_plantations:
+            from S3_3_bioenergy import _energy_crop_land_requirement_map
+            handoff=bioenergy_bundle.land_handoff
+            bioenergy_bundle.energy_crop_land_requirement_by_country_year = _energy_crop_land_requirement_map(
+                handoff[~handoff.feedstock.isin(WOODY)])
         energy_crop_land_requirement_map_solver = _aggregate_country_year_dict(
             bioenergy_bundle.energy_crop_land_requirement_by_country_year,
             use_regional=use_regional,
             dict_v3_path=str(paths.dict_v3_path),
         )
+        if response_options.bioenergy_wood_supply_mode=='physical_activity':
+            if use_regional:raise ValueError('Physical wood supply requires country-resolved source accounts')
+            from bioenergy_wood_supply import load_wood_supply_contract
+            wood_contract=load_wood_supply_contract(effective_cfg['bioenergy_wood_supply_contract_path'])
+            if wood_contract.sha256!=response_options.bioenergy_wood_supply_signature:
+                raise ValueError('Physical wood source contract changed during preprocessing')
+            land_options['bioenergy_wood_supply']=dict(contract=wood_contract,detail=bioenergy_bundle.scenario_detail)
+            if sci_profile is not None:
+                land_options['sci_residue_profile']=sci_profile
+        if response_options.bioenergy_noncrop_supply_mode=='activity_scaled_historical_use':
+            from bioenergy_activity_supply import load_activity_supply_contract
+            activity_contract=load_activity_supply_contract(effective_cfg['bioenergy_noncrop_supply_contract_path'])
+            if activity_contract.sha256!=response_options.bioenergy_noncrop_supply_signature:
+                raise ValueError('Noncrop activity source changed during preprocessing')
+            land_options['bioenergy_noncrop_activity']=activity_contract
         residue_multiplier_count = _merge_crop_soil_management_multiplier(
             scenario_ctx,
             bioenergy_bundle.crop_residue_management_multiplier,
@@ -13073,21 +13390,6 @@ def _run_one_pipeline_impl(paths: DataPaths,
             universe=universe,
             value_col="bioenergy_demand_t",
         )
-        historical_market_map = {
-            (country, commodity, int(hist_end_year)): value
-            for (country, commodity), value
-            in bioenergy_bundle.historical_crop_base_by_country_comm.items()
-        }
-        historical_bioenergy_df = _demand_map_to_df(
-            historical_market_map,
-            universe=universe,
-            value_col="bioenergy_demand_t",
-        )
-        if not historical_bioenergy_df.empty:
-            bioenergy_crop_demand_df = pd.concat(
-                [historical_bioenergy_df, bioenergy_crop_demand_df],
-                ignore_index=True,
-            )
         _log_step(
             "[BIOENERGY] scenario=%s crop_keys_country=%d crop_keys_solver=%d "
             "crop_demand=%.6g t resource_rows=%d emissions_handoff=%d land_handoff=%d "
@@ -13110,38 +13412,27 @@ def _run_one_pipeline_impl(paths: DataPaths,
         )
         for diagnostic in bioenergy_bundle.diagnostics:
             _log_step(f"[BIOENERGY] {diagnostic}")
-        (
-            bioenergy_feed_credit_map_country,
-            bioenergy_feed_credit_map_solver,
-            bioenergy_feed_credit_audit,
-        ) = _build_bioenergy_feed_credit_solver_maps(
-            bioenergy_bundle.coproduct_feed_handoff,
-            universe=universe,
-            use_regional=use_regional,
-            dict_v3_path=str(paths.dict_v3_path),
-            proxy_map=CFG.get("bioenergy_coproduct_feed_proxy_map"),
-            credit_enabled=bool(CFG.get("bioenergy_coproduct_feed_credit_enabled", True)),
-            feed_link_mode=feed_link_mode,
-            unit_mode=str(CFG.get("bioenergy_coproduct_credit_unit_mode", "tdm_as_t_equivalent")),
-            feed_credit_cap_by_country_comm={
-                (str(c), str(j)): float(v or 0.0)
-                for (c, j, y), v in feed_link_base_map_country.items()
-                if int(y) == int(cfg.years_hist_end)
-            },
-            feed_credit_cap_mode=str(CFG.get("bioenergy_coproduct_feed_credit_cap_mode", "historical_feed_base")),
-            feed_credit_cap_multiplier=float(CFG.get("bioenergy_coproduct_feed_credit_cap_multiplier", 1.0)),
-        )
-        bioenergy_feed_credit_audit.to_csv(
-            outdir / "bioenergy_feed_credit_solver_audit.csv",
-            index=False,
-            encoding="utf-8-sig",
-        )
+        from pasture_feed_contract import attach_residue_energy
+        land_options['nonmarket_feed'], joint_residue_audit = attach_residue_energy(
+            land_options.get('nonmarket_feed',{}),bioenergy_bundle.residue_management_handoff,
+            reference_production={(n.country,n.commodity):float(n.Q0) for n in data.nodes
+                                  if int(n.year)==int(hist_end_year)})
+        if not bioenergy_bundle.joint_residue_ledger.empty:
+            if use_regional:raise ValueError('Joint residues require country-resolved gross resource inventories')
+            from joint_residue_resources import prepare_joint_residue_limits
+            land_options['nonmarket_feed']['joint_residue_trade_mode']=effective_cfg.get('bioenergy_residue_trade_mode','domestic_only')
+            land_options['nonmarket_feed']['joint_residue_limits']=prepare_joint_residue_limits(
+                bioenergy_bundle.joint_residue_ledger,
+                {(n.country,n.commodity):float(n.Q0) for n in data.nodes if int(n.year)==int(hist_end_year)})
+        joint_residue_audit.to_csv(outdir/'joint_residue_feed_energy_resource.csv',index=False)
         residue_feed_competition_audit = _build_bioenergy_residue_feed_competition_audit(
             bioenergy_bundle.residue_feed_competition_handoff,
             use_regional=use_regional,
             dict_v3_path=str(paths.dict_v3_path),
-            mode=str(CFG.get("bioenergy_residue_feed_competition_solver_mode", "diagnostic_only")),
+            mode=str(effective_cfg.get("bioenergy_residue_feed_competition_solver_mode", "diagnostic_only")),
         )
+        residue_feed_competition_audit['solver_mode']='joint_resource_constraint'
+        residue_feed_competition_audit['solver_status']='actual_energy_removal_charged_to_shared_residue_pool'
         residue_feed_competition_audit.to_csv(
             outdir / "bioenergy_residue_feed_competition_solver_audit.csv",
             index=False,
@@ -13163,11 +13454,129 @@ def _run_one_pipeline_impl(paths: DataPaths,
                 len(residue_feed_competition_audit),
             )
         )
-    nutrition_profile_choice = str(CFG.get('nutrition_profile', 'historical')).strip().lower()
-    nutrition_profile_sheet = CFG.get('nutrition_profile_sheet', 'low_land_new')
+    # One 2020 control account owns food/feed/seed/residual and CES reference.
+    # Preserve source data and emit issues before formal acceptance is checked.
+    from reference_reconciliation import (reconcile_base_accounts,apply_reference_ledger,
+        complete_reference_coverage,ensure_reference_markets)
+    from item_dictionary import load_item_dictionary
+    reference_dictionary=load_item_dictionary(paths.dict_v3_path)
+    reference_dictionary.rows.to_csv(outdir/'effective_item_dictionary.csv',index=False)
+    reference_node_count = len(data.nodes)
+    reference_market_audit=ensure_reference_markets(data.nodes,fbs_comp_hist,base_year=hist_end_year,
+        years=active_years,production_lookup=prod_lookup,iso3_by_country=universe.iso3_by_country)
+    if len(data.nodes) > reference_node_count:
+        # Reconciliation creates positive-use import accounts after the ordinary
+        # parameter stage. Initialize their demand response before calibration.
+        apply_demand_elasticities_to_nodes(data.nodes[reference_node_count:], universe, paths.elasticity_xlsx)
+    reference_market_audit.to_csv(outdir/'reference_market_entry_accounts.csv',index=False)
+    fbs_comp_hist,coverage_audit=complete_reference_coverage(
+        data.nodes,fbs_comp_hist,source_trade_imports,source_trade_exports,reference_dictionary,
+        base_year=hist_end_year,region_by_country=universe.region_aggMC_by_country)
+    coverage_audit.to_csv(outdir/'reference_missing_account_estimates.csv',index=False)
+    reference_feed=None
+    if feed_link_mode!='off':
+        detail=feed_reference_outputs.crop_feed_by_livestock
+        reference_feed=detail.loc[detail.year.eq(hist_end_year)].groupby(
+            ['country','feed_commodity']).feed_t.sum().to_dict()
+    shared_components,shared_trade,reference_issues=reconcile_base_accounts(
+        data.nodes,fbs_comp_hist,source_trade_imports,source_trade_exports,
+        base_year=hist_end_year,verified_feed=reference_feed,strict=False,
+        mapped_commodities=set(reference_dictionary.unique_aliases('demand').values()))
+    from item_dictionary import audit_mass_scope
+    scope_issues=audit_mass_scope(reference_dictionary)
+    scope_issues.to_csv(outdir/'dictionary_mass_scope_issues.csv',index=False)
+    if not scope_issues.empty:
+        reference_issues=pd.concat([reference_issues,scope_issues[['country','commodity','reason']]],ignore_index=True)
+    reference_issues.to_csv(outdir/'reference_account_issues.csv',index=False)
+    shared_trade.to_csv(outdir/'reference_trade_reconciliation.csv',index=False)
+    shared_components.to_csv(outdir/'commodity_reference_accounts.csv',index=False)
+    if not reference_issues.empty:
+        raise ValueError('Shared base reference is incomplete; inspect reference_account_issues.csv before solving')
+    emission_zero_supply_pairs = set(shared_trade.loc[
+        shared_trade['production'].eq(0.), ['region', 'commodity']
+    ].itertuples(index=False, name=None))
+    fbs_comp_hist=shared_components
+    apply_reference_ledger(data.nodes,shared_trade,trade_imports,trade_exports,base_year=hist_end_year)
+    if bioenergy_enabled:
+        # Claim a tonne only if both the source balance and the actual calibrated market can supply it.
+        source_surplus = shared_trade[['region','commodity','unclassified_source_t','nonfood_balance_basis']].rename(
+            columns={'region':'country'})
+        bioenergy_source_fbs = bioenergy_source_fbs.loc[bioenergy_source_fbs.year.eq(hist_end_year)].merge(
+            source_surplus, on=['country','commodity'], how='left', validate='one_to_one')
+        bioenergy_inputs.update(historical_fbs_components=bioenergy_source_fbs, historical_market_fbs=shared_components)
+        if bioenergy_bundle.historical_crop_base_by_country_comm:
+            reconcile_historical_market(bioenergy_bundle, bioenergy_source_fbs, hist_end_year,
+                                        market_fbs=shared_components)
+        write_bioenergy_bundle(bioenergy_bundle, str(outdir))
+        baseline_reconciliation = build_baseline_reconciliation(
+            nodes=data.nodes,
+            fbs_components=fbs_comp_hist,
+            historical_crop_base_by_country_comm=bioenergy_bundle.historical_crop_base_by_country_comm,
+            hist_end_year=hist_end_year,
+        )
+        baseline_reconciliation.to_csv(
+            outdir / "bioenergy_baseline_reconciliation.csv",
+            index=False,
+            encoding="utf-8-sig",
+        )
+        historical_market_map = {
+            (country, commodity, int(hist_end_year)): value
+            for (country, commodity), value
+            in bioenergy_bundle.historical_crop_base_by_country_comm.items()
+        }
+        historical_bioenergy_df = _demand_map_to_df(
+            historical_market_map,
+            universe=universe,
+            value_col="bioenergy_demand_t",
+        )
+        if not historical_bioenergy_df.empty:
+            bioenergy_crop_demand_df = pd.concat(
+                [historical_bioenergy_df, bioenergy_crop_demand_df],
+                ignore_index=True,
+            )
+    if feed_link_mode!='dynamic_constraints':
+        # Iterative feed already includes background herds in its override.
+        feed_background['crop']={}
+    feed_background['fixed_reference_crop']={}
+    if not shared_trade.empty:
+        # Outside linked ingredients, FBS feed remains a separate fixed use.
+        # With linkage off this includes every FBS feed commodity.
+        fixed_feed=shared_trade[shared_trade.feed_reference_kind.eq('FBS_fixed_outside_dynamic_ingredients')]
+        for row in fixed_feed.itertuples(index=False):
+            if row.feed_reference_t<=0:continue
+            region=(region_map or {}).get(row.region,row.region)
+            for year in active_years:
+                if year>hist_end_year:
+                    k=(region,row.commodity,int(year))
+                    feed_background['crop'][k]=feed_background['crop'].get(k,0.)+float(row.feed_reference_t)
+                    feed_background['fixed_reference_crop'][k]=feed_background['fixed_reference_crop'].get(k,0.)+float(row.feed_reference_t)
+    processing_feed=land_options.get('nonmarket_feed',{}).get('processing_feed')
+    if processing_feed:
+        current_reference=shared_trade.set_index(['region','commodity'])
+        for row in processing_feed['supply'].routes.itertuples(index=False):
+            ref=current_reference.loc[(row.country,row.parent_commodity)]
+            driver=float(ref.food_source_t+ref.nonfood_source_t+ref.exports)
+            if not np.isclose(driver,row.reference_driver_t,rtol=1e-10,atol=.001):
+                raise ValueError('Processing route was calibrated against a different market reference: '
+                                 +str((row.country,row.parent_commodity)))
+        processing_feed['fixed_crop']=dict(feed_background['fixed_reference_crop'])
+    pd.DataFrame([dict(region=r,commodity=c,year=t,feed_t=v,
+                       reference_year=hist_end_year,source_policy='FBS_fixed_outside_dynamic_ingredients')
+                  for (r,c,t),v in feed_background['fixed_reference_crop'].items()],
+                 columns=['region','commodity','year','feed_t','reference_year','source_policy']).to_csv(
+                     outdir/'fixed_feed_outside_dmi.csv',index=False)
+    seed_reference_components=load_seed_reference_components(paths,universe,components=fbs_comp_hist)
+    seed_calibration=calibrate_seed_coefficients(data.nodes,seed_reference_components,
+        base_year=hist_end_year,crop_commodities={j for j in universe.commodities
+            if universe.item_cat2_by_commodity.get(j)=='Crop'})
+    assign_seed_coefficients(data.nodes,seed_calibration)
+    seed_calibration.to_csv(outdir/'seed_reference_coefficients.csv',index=False)
+    nutrition_profile_choice = str(effective_cfg.get('nutrition_profile', 'historical')).strip().lower()
+    nutrition_profile_sheet = ('low_land_new' if historical_profiles or historical_ruminant_shares
+                               else effective_cfg.get('nutrition_profile_sheet', 'low_land_new'))
     nutrition_profile_xlsx = None
-    nutrition_use_baseyear_for_future = bool(CFG.get('nutrition_use_baseyear_for_future', True))
-    demand_method = str(CFG.get('demand_method', 'elasticity')).lower()
+    nutrition_use_baseyear_for_future = bool(effective_cfg.get('nutrition_use_baseyear_for_future', True))
+    demand_method = str(effective_cfg.get('demand_method', 'elasticity')).lower()
     if bioenergy_enabled and demand_method == "elasticity":
         raise ValueError(
             "bioenergy_enabled currently requires demand_method in "
@@ -13180,11 +13589,12 @@ def _run_one_pipeline_impl(paths: DataPaths,
     if demand_method in {'nutrition', 'nutrition_band', 'nutrition_anchor'}:
         scenario_profile_col = None
         scenario_rumi_rate = None
-        ruminate_supplement = str(CFG.get('ruminate_supplement', 'min')).strip().lower()
+        relative_food_rates = None
+        ruminate_supplement = str(effective_cfg.get('ruminate_supplement', 'min')).strip().lower()
         disable_intake_constraint = False
         if scenario_effects:
             scen_effects = [e for e in scenario_effects if e.scenario_id == scenario_id]
-            profile_vals = [e.value_2080 for e in scen_effects if e.kind in {
+            profile_vals = [e.value_2080 for e in scen_effects if not uses_historical_best(e) and e.kind in {
                 'nutrition_profile', 'nutrition_profile_xlsx', 'nutrition_profile_path'
             }]
             if profile_vals:
@@ -13193,17 +13603,35 @@ def _run_one_pipeline_impl(paths: DataPaths,
                     scenario_profile_col = uniq[0]
                     if len(set(uniq)) > 1:
                         _log_step(f"[NUT_PROFILE] multiple profile columns; using {scenario_profile_col}")
-            rumi_vals = [
-                e.value_2080
+            rumi_effects = [
+                e
                 for e in scen_effects
-                if e.kind in {
+                if not uses_historical_best(e) and e.kind in {
                     'ruminant_reduction',
                     'ruminant_intake_ratio',
                     'ruminant_intake_decreasing_ratio',
                 }
             ]
-            if rumi_vals:
-                rates = [r for r in (_parse_reduction_rate(v) for v in rumi_vals) if r is not None]
+            if rumi_effects:
+                rates = []
+                for effect in rumi_effects:
+                    rate = _parse_reduction_rate(effect.value_2080)
+                    if rate is None:
+                        raise ValueError(f'Invalid ruminant diet rate in {scenario_id}: {effect.value_2080!r}')
+                    if rate < 0 and _is_low_land_new_profile_sheet(nutrition_profile_sheet):
+                        if relative_food_rates is None:
+                            from item_dictionary import load_item_dictionary
+                            names=load_item_dictionary(paths.dict_v3_path).property('Item_Nutrition_Map')
+                            relative_food_rates={}
+                        selected={names.get(j) for j in effect.commodities}.intersection(RUMINANT_NUTRITION_ITEMS)
+                        for country in effect.countries:
+                            for item in selected:
+                                pair=(country,item)
+                                if pair in relative_food_rates and relative_food_rates[pair]!=rate:
+                                    raise ValueError(f'Conflicting relative ruminant rates for {country}/{item}')
+                                relative_food_rates[pair]=rate
+                    else:
+                        rates.append(rate)
                 if rates:
                     uniq = {round(r, 6) for r in rates}
                     scenario_rumi_rate = float(rates[0])
@@ -13213,7 +13641,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
                             "[NUT_PROFILE] multiple ruminant_reduction rates; "
                             f"using mean rate {scenario_rumi_rate} for single profile mapping"
                         )
-        if scenario_rumi_rate is not None and scenario_rumi_rate < 0 and ruminate_supplement == "none":
+        if (relative_food_rates or (scenario_rumi_rate is not None and scenario_rumi_rate < 0)) and ruminate_supplement == "none":
             disable_intake_constraint = True
             _log_step("[NUT_PROFILE] ruminate_supplement=none -> disable Intake_constraint")
         base_profile = os.path.join(
@@ -13226,6 +13654,16 @@ def _run_one_pipeline_impl(paths: DataPaths,
             base_profile,
             preferred_sheet=nutrition_profile_sheet,
         )
+        if nutrition_profile_choice == 'historical':
+            from commodity_reference import rebase_profile_history
+            from item_dictionary import load_item_dictionary
+            profile_frame=_read_nutrition_profile_table(base_profile,preferred_sheet=nutrition_profile_sheet)
+            profile_frame,profile_audit=rebase_profile_history(profile_frame,fbs_comp_hist,
+                load_item_dictionary(paths.dict_v3_path),pop_map,base_year=hist_end_year,
+                include_eat_only_accounts=str(scenario_profile_col or '').casefold().startswith('eat_lancet'))
+            base_profile=str(Path(log_dir)/'nutrition_profile_shared_reference.csv')
+            profile_frame.to_csv(base_profile,index=False)
+            profile_audit.to_csv(Path(log_dir)/'nutrition_profile_reference_reconciliation.csv',index=False)
         if scenario_profile_col is None and scenario_rumi_rate is not None:
             try:
                 base_profile_df = _read_nutrition_profile_table(base_profile, preferred_sheet=nutrition_profile_sheet)
@@ -13253,22 +13691,34 @@ def _run_one_pipeline_impl(paths: DataPaths,
                         "[NUT_PROFILE] no matching ruminant cap profile column "
                         f"{expected_col}; fallback to generated profile"
                     )
-                    if bool(CFG.get('ruminate_cap_profile_strict', False)) or _is_low_land_new_profile_sheet(nutrition_profile_sheet):
+                    if bool(effective_cfg.get('ruminate_cap_profile_strict', False)) or _is_low_land_new_profile_sheet(nutrition_profile_sheet):
                         raise ValueError(msg)
                     _log_step(msg)
-        if scenario_profile_col or scenario_rumi_rate is not None:
+        if scenario_profile_col or scenario_rumi_rate is not None or relative_food_rates is not None or historical_profiles or historical_ruminant_shares:
             nutrition_profile_xlsx = _build_scenario_nutrition_profile(
                 base_profile,
                 profile_column=scenario_profile_col,
+                eat_selected_countries=({c for effect in scen_effects for c in effect.countries
+                    if str(effect.value_2080).strip().casefold().startswith('eat_lancet')}
+                    if str(scenario_profile_col or '').casefold().startswith('eat_lancet') else None),
                 ruminant_rate=scenario_rumi_rate,
+                relative_rates_by_food=relative_food_rates,
+                historical_profiles_by_country=historical_profiles,
+                ruminant_share_by_country=historical_ruminant_shares,
                 ruminant_supplement=ruminate_supplement,
                 profile_sheet=nutrition_profile_sheet,
-                intake_indicator=CFG.get('intake_indicator', 'energy'),
+                intake_indicator=effective_cfg.get('intake_indicator', 'energy'),
                 intake_targets=intake_targets,
                 out_dir=log_dir,
                 scenario_id=scenario_id,
                 base_year=hist_end_year,
                 future_years=active_years,
+                regenerate_derived_cap=(nutrition_profile_choice == 'historical'),
+                low_land_plant_supplement_cap=float(response_options.low_land_plant_supplement_cap),
+                ruminant_share_target_mode=response_options.ruminant_share_target_mode,
+                profile_dictionary_path=paths.dict_v3_path,
+                profile_production_path=paths.production_faostat_csv,
+                profile_eat_path=str(Path(paths.base)/'Driver'/'Nutrition'/'EAT_Lancet_energy_share.xlsx'),
             )
             if nutrition_profile_xlsx:
                 _log_step(f"[NUT_PROFILE] scenario override -> {nutrition_profile_xlsx}")
@@ -13294,13 +13744,14 @@ def _run_one_pipeline_impl(paths: DataPaths,
                 for y in active_years
                 if int(y) > int(hist_end_year)
             }
-        if bool(CFG.get('add_profile_demand_nodes', True)):
+        if bool(effective_cfg.get('add_profile_demand_nodes', True)):
             profile_node_stats = _add_profile_demand_nodes_for_missing_pairs(
                 data.nodes,
                 universe,
                 nutrition_profile_xlsx=nutrition_profile_xlsx,
+                elasticity_xlsx=paths.elasticity_xlsx,
                 nutrition_profile_sheet=nutrition_profile_sheet,
-                nutrition_indicator=CFG.get('intake_indicator', 'energy'),
+                nutrition_indicator=effective_cfg.get('intake_indicator', 'energy'),
                 years=active_years,
                 population_by_country_year=pop_map,
                 dict_v3_path=str(paths.dict_v3_path),
@@ -13310,7 +13761,11 @@ def _run_one_pipeline_impl(paths: DataPaths,
                 use_regional_aggregation=use_regional,
                 latest_hist_demand=latest_hist_demand,
                 latest_hist_supply=latest_hist_supply,
+                base_price_by_commodity=resolved_base_price_map,
             )
+            pd.DataFrame(profile_node_stats['price_entries'], columns=[
+                'country','commodity','year','reference_year','reference_price','source']).to_csv(
+                    outdir/'profile_market_entry_price_audit.csv', index=False)
             if (
                 profile_node_stats.get('added_nodes', 0)
                 or profile_node_stats.get('updated_zero_demand_nodes', 0)
@@ -13338,14 +13793,16 @@ def _run_one_pipeline_impl(paths: DataPaths,
                 node.meta['seed_coefficient_unidentified']=True
             if feed_link_mode!='off' and str(node.commodity) in feed_link_livestock:
                 node.meta['livestock_feed_account']=True
-                node.meta['livestock_feed_unidentified']=pair not in feed_reference_keys
+                node.meta['livestock_feed_unidentified']=(pair not in feed_reference_keys
+                    and pair not in processing_reference)
                 node.meta['livestock_background_only']=pair in feed_background['stock']
                 r=(region_map or {}).get(pair[0],pair[0])
                 node.meta['grassland_coef']=product_pasture.get((r,pair[1],int(node.year)),0.)
         future_residual_mode = _normalize_future_residual_demand_mode(
-            CFG.get('future_residual_demand_mode', 'base')
+            effective_cfg.get('future_residual_demand_mode', 'base')
         )
         seed_residual_audit=[]
+        residual_loss_audit=[]
         nutrition_residual_demand_map_country = _build_future_residual_demand_map(
             data.nodes,
             fbs_comp_hist,
@@ -13358,8 +13815,9 @@ def _run_one_pipeline_impl(paths: DataPaths,
             losses_ratio_by=scenario_ctx.get('losses_ratio_by', {}) if scenario_ctx else {},
             waste_reduction_by=scenario_ctx.get('waste_reduction_rate_by', {}) if scenario_ctx else {},
             dict_v3_path=str(paths.dict_v3_path),
-            residual_base_ratio=CFG.get('residual_base_ratio', 1.0),
+            residual_base_ratio=effective_cfg.get('residual_base_ratio', 1.0),
             reference_audit=seed_residual_audit,
+            scenario_audit=residual_loss_audit,
             bioenergy_base_by_country_comm=(
                 bioenergy_bundle.historical_crop_base_by_country_comm
                 if bioenergy_enabled
@@ -13367,7 +13825,8 @@ def _run_one_pipeline_impl(paths: DataPaths,
             ),
         )
         pd.DataFrame(seed_residual_audit).to_csv(outdir/'seed_nonseed_reference_audit.csv',index=False)
-        residual_exclude_commodities = {str(c).strip() for c in (CFG.get('exclude_commodities') or []) if str(c).strip()}
+        pd.DataFrame(residual_loss_audit).to_csv(outdir/'residual_loss_scenario_audit.csv',index=False)
+        residual_exclude_commodities = {str(c).strip() for c in (effective_cfg.get('exclude_commodities') or []) if str(c).strip()}
         if residual_exclude_commodities and nutrition_residual_demand_map_country:
             before_n = len(nutrition_residual_demand_map_country)
             before_total = sum(nutrition_residual_demand_map_country.values())
@@ -13402,6 +13861,37 @@ def _run_one_pipeline_impl(paths: DataPaths,
                 f"solver_keys={len(nutrition_residual_demand_map_solver)} "
                 f"total={sum(nutrition_residual_demand_map_country.values()):,.0f} t"
             )
+    # Finalize observed-source coverage after nutrition profiles can add markets.
+    # Keep original observed sources across the shared-ledger calibration.
+    # Aggregate masses before deriving shares, using the solver's region keys.
+    origin_fields=['original_production','original_imports','original_exports']
+    trade_observed_reference=shared_trade[['region','commodity']+origin_fields].copy()
+    from trade_export_entry import complete_observed_market_reference
+    trade_observed_reference, late_trade_source_audit = complete_observed_market_reference(
+        trade_observed_reference, {(str(n.country),str(n.commodity)) for n in data.nodes
+            if int(n.year)>hist_end_year
+            and n.commodity not in (effective_cfg.get('exclude_commodities') or [])},
+        production=prod_lookup, imports=source_trade_imports, exports=source_trade_exports,
+        base_year=hist_end_year)
+    late_trade_source_audit.to_csv(outdir/'late_market_original_source_audit.csv',index=False)
+    historical_export_entry = response_options.trade_export_source_reference_mode == 'observed_historical_domestic_entry'
+    if historical_export_entry:
+        from trade_export_entry import historical_export_entry_reference
+        trade_observed_reference, historical_export_audit = historical_export_entry_reference(
+            trade_observed_reference, source_trade_exports, prod_lookup,
+            first_year=int(cfg.years_hist_start), base_year=hist_end_year)
+        historical_export_audit.to_csv(outdir/'historical_export_origin_observations.csv', index=False)
+        origin_fields += ['historical_export_reference_t', 'historical_export_production_t']
+    if use_regional:
+        trade_observed_reference['region']=trade_observed_reference['region'].map(
+            lambda country: get_region(country, dict_v3_path=str(paths.dict_v3_path)))
+    origin_aggregations = {field: 'sum' for field in origin_fields}
+    if historical_export_entry:
+        origin_aggregations['historical_export_reference_year'] = lambda values: ','.join(sorted(set(values)-{''}))
+    trade_observed_reference=trade_observed_reference.groupby(
+        ['region','commodity'],as_index=False,dropna=False).agg(origin_aggregations)
+    trade_observed_reference.to_csv(outdir/'observed_trade_source_reference.csv',index=False)
+
     # Income multipliers from SSPDB (relative to 2020)
     inc_mult = driver_bundle['inc_mult']
     land_limits = driver_bundle['land_limits']
@@ -13414,15 +13904,14 @@ def _run_one_pipeline_impl(paths: DataPaths,
             )
     except Exception as exc:
         _log_step(f"[LAND-SOURCE] land_limit_ha source check failed: {exc}")
-    _log_step("已加载人口/营养/土地/收入驱动")
+    _log_step("Loaded population/nutrition/land/income drivers")
 
-    # Read BASE scenario data for unit-cost calculations.
     baseline_emissions = {}  # {(country, commodity, year, process): tCO2e}
     baseline_emissions_by_ghg = {}  # {(country, commodity, year, process, ghg): tCO2e}
     baseline_production = {}  # {(country, commodity, year): production_t}
     baseline_prices = {}  # {(commodity, year): price}
     
-    base_case = str(CFG.get('base_case', 'BASE') or 'BASE').strip() or 'BASE'
+    base_case = str(effective_cfg.get('base_case', 'BASE') or 'BASE').strip() or 'BASE'
     scenario_id_key = str(scenario_id or '').strip().upper()
     base_case_key = base_case.upper()
     is_base_scenario = (scenario_id_key == base_case_key)
@@ -13431,12 +13920,12 @@ def _run_one_pipeline_impl(paths: DataPaths,
         or scenario_id_key == 'BASE'
         or scenario_id_key.startswith('BASE_')
     )
-    requested_cost_method = CFG.get('cost_calculation_method', 'MACC')
+    requested_cost_method = effective_cfg.get('cost_calculation_method', 'MACC')
     requested_cost_method_key = str(requested_cost_method).strip().lower()
     cost_method = requested_cost_method
     cost_method_key = requested_cost_method_key
     if is_base_like_scenario:
-        base_cost_method = CFG.get('base_cost_calculation_method', 'off')
+        base_cost_method = effective_cfg.get('base_cost_calculation_method', 'off')
         base_cost_method_key = str(base_cost_method).strip().lower()
         if base_cost_method_key in {'off', 'none', 'skip', 'disabled'}:
             if requested_cost_method_key in {'unit_cost', 'macc'}:
@@ -13451,7 +13940,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
             cost_method = base_cost_method
             cost_method_key = base_cost_method_key
 
-    attach_base_e0 = bool(CFG.get('attach_base_emission_intensities_from_base_case', False))
+    attach_base_e0 = bool(effective_cfg.get('attach_base_emission_intensities_from_base_case', False))
     need_base_reference = (
         (not is_base_scenario and cost_method_key in {'unit_cost', 'macc'})
         or attach_base_e0
@@ -13461,93 +13950,47 @@ def _run_one_pipeline_impl(paths: DataPaths,
         _log_step("="*80)
         ref_uses = []
         if not is_base_scenario and cost_method_key in {'unit_cost', 'macc'}:
-            ref_uses.append(f"{cost_method_key}成本基准")
+            ref_uses.append(f"{cost_method_key} cost baseline")
         if attach_base_e0:
-            ref_uses.append("e0排放强度挂载")
+            ref_uses.append("e0 emission intensity attachment")
         _log_step(
-            f"[BASE数据加载] 加载{base_case}参考数据用于"
-            f"{' + '.join(ref_uses) if ref_uses else '参考'}"
+            f"[BASE-LOAD] Loading {base_case} reference data for "
+            f"{' + '.join(ref_uses) if ref_uses else 'reference'}"
         )
         _log_step("="*80)
         
         # Prefer input/Emission/<base_case> as the stable BASE reference archive;
         # fall back to output/<base_case> if absent.
         base_reference_candidates: List[Path] = []
-        cfg_base_reference_dir = str(CFG.get('base_reference_dir', '') or '').strip()
+        cfg_base_reference_dir = str(effective_cfg.get('base_reference_dir', '') or '').strip()
         if cfg_base_reference_dir:
             base_reference_candidates.append(Path(cfg_base_reference_dir))
+        if is_base_like_scenario and effective_cfg.get('historical_market_reference'):
+            base_reference_candidates.append(Path(effective_cfg['historical_market_reference']))
+        elif not is_base_like_scenario:
+            base_reference_candidates.append(outdir.parent / base_case)
+            base_reference_candidates.append(_default_market_output_root(response_options) / base_case)
         base_reference_candidates.extend([
-            Path(get_input_base()) / 'Emission' / base_case,
+            Path(get_data_path('emission_reference_root')) / base_case,
             Path(get_results_base(base_case)),
         ])
-        # Strict singleton pricing needs proof that a sparse missing process is
-        # a genuine zero opportunity, not a truncated reference ledger. Legacy
-        # process-default/MACC paths retain their archived-reference behavior.
-        strict_base_integrity = (
-            cost_method_key == 'unit_cost' and bool(active_strategy_cost_keys)
+        historical_base_only = is_base_like_scenario
+        base_results_path, base_reference_validation = select_response_base_reference(
+            base_reference_candidates, response_options,
+            explicit_directory=cfg_base_reference_dir or None,
+            historical_calibration_only=historical_base_only,
+            expected_scenario_id=base_case,
+            expected_luc_identity=luc_accounting_identity,
+            expected_years=tuple(int(y) for y in cfg.years_future
+                                 if not future_last_only or int(y) == max(cfg.years_future)),
+            luc_policy=str(effective_cfg.get('base_reference_luc_policy', 'match_current')),
+            fixed_luc_identity=effective_cfg.get('base_reference_fixed_luc_identity'),
+            fixed_luc_reason=str(effective_cfg.get('base_reference_fixed_luc_reason', '')),
         )
-        integrity_by_candidate: Dict[str, Dict[str, Any]] = {}
-        integrity_rejections: List[str] = []
-
-        def _has_base_reference_files(path: Path) -> bool:
-            has_emissions = any(
-                [
-                    (path / 'Emis' / 'emissions_summary_By_Country_Process_Item.csv').exists(),
-                    (path / 'Emis' / 'emissions_summary.xlsx').exists(),
-                ]
-            )
-            # Unit-cost attribution and base-e0 attachment both require the
-            # emissions ledger specifically.  A directory containing only DS
-            # outputs is not a valid reference and must not shadow a later,
-            # complete candidate.
-            if cost_method_key == 'unit_cost' or attach_base_e0:
-                has_required_files = has_emissions
-            else:
-                has_required_files = any(
-                    [
-                        has_emissions,
-                        (path / 'DS' / 'production_summary.csv').exists(),
-                        (path / 'DS' / 'market_summary.csv').exists(),
-                        (path / 'DS' / 'detailed_node_summary.csv').exists(),
-                    ]
-                )
-            if not has_required_files:
-                return False
-            if not strict_base_integrity:
-                return True
-            integrity = _validate_base_emissions_reference(
-                path,
-                expected_scenario_id=base_case,
-            )
-            try:
-                candidate_key = str(path.resolve())
-            except (OSError, RuntimeError):
-                candidate_key = str(path)
-            if not bool(integrity.get('allowed', False)):
-                reason = str(integrity.get('reason', 'unknown') or 'unknown')
-                integrity_rejections.append(f"{path}: {reason}")
-                _log_step(
-                    "[BASE数据加载] 拒绝无完整性证明的单位成本参考: "
-                    f"{path} ({reason})"
-                )
-                return False
-            integrity_by_candidate[candidate_key] = integrity
-            return True
-
-        base_results_path = None
-        for candidate in base_reference_candidates:
-            if _has_base_reference_files(candidate):
-                base_results_path = candidate
-                break
-        if base_results_path is None:
-            if strict_base_integrity:
-                details = '; '.join(integrity_rejections) or 'no candidate ledger exists'
-                raise FileNotFoundError(
-                    "No integrity-validated BASE emissions ledger is available "
-                    f"for v2 singleton unit-cost pricing ({base_case}): {details}"
-                )
-            base_results_path = base_reference_candidates[-1]
-        _log_step(f"[BASE数据加载] reference_dir={base_results_path}")
+        _log_step(f"[BASE-LOAD] reference_dir={base_results_path}")
+        run_status_payload['base_response_identity'] = base_reference_validation
+        if not historical_base_only:
+            land_options['market_reference_log'] = str(base_results_path / 'Log')
         base_emis_csv_path = base_results_path / 'Emis' / 'emissions_summary_By_Country_Process_Item.csv'
         base_emis_xlsx_path = base_results_path / 'Emis' / 'emissions_summary.xlsx'
         base_prod_path = base_results_path / 'DS' / 'production_summary.csv'
@@ -13564,14 +14007,17 @@ def _run_one_pipeline_impl(paths: DataPaths,
             selected_candidate_key = str(base_results_path.resolve())
         except (OSError, RuntimeError):
             selected_candidate_key = str(base_results_path)
-        selected_integrity = integrity_by_candidate.get(selected_candidate_key, {})
+        selected_integrity = base_reference_validation
         cache_key = (
             selected_candidate_key,
+            response_options.signature,
+            FOOD_DEMAND_REFERENCE_VERSION,
             str(base_case),
             bool(use_regional),
             reference_emission_unit,
             str(selected_integrity.get('run_id', '') or ''),
-            str(selected_integrity.get('sha256', '') or ''),
+            str(selected_integrity.get('content_signature', '') or ''),
+            str(selected_integrity.get('usage', '') or ''),
         )
         cached_base = _BASE_REFERENCE_CACHE.get(cache_key)
         if cached_base is not None:
@@ -13581,19 +14027,19 @@ def _run_one_pipeline_impl(paths: DataPaths,
             )
             baseline_production = dict(cached_base.get('baseline_production', {}))
             baseline_prices = dict(cached_base.get('baseline_prices', {}))
-            _log_step(f"[BASE数据加载] 命中进程缓存: emis={len(baseline_emissions)}, prod={len(baseline_production)}, price={len(baseline_prices)}")
+            _log_step(f"[BASE-LOAD] Process cache hit: emis={len(baseline_emissions)}, prod={len(baseline_production)}, price={len(baseline_prices)}")
         else:
             try:
                 # 1. Read BASE emissions.
                 if base_emis_csv_path.exists():
-                    _log_step(f"  读取{base_case}排放数据(CSV): {base_emis_csv_path}")
-                    base_emis_df = read_csv_cached(str(base_emis_csv_path))
+                    _log_step(f"  Reading {base_case} emissions (CSV): {base_emis_csv_path}")
+                    base_emis_df = pd.read_csv(base_emis_csv_path)
                 elif base_emis_xlsx_path.exists():
-                    _log_step(f"  读取{base_case}排放数据(Excel): {base_emis_xlsx_path}")
-                    base_emis_df = read_tabular_cached(str(base_emis_xlsx_path), sheet_name='By_Country_Process_Item')
+                    _log_step(f"  Reading {base_case} emissions (Excel): {base_emis_xlsx_path}")
+                    base_emis_df = pd.read_excel(base_emis_xlsx_path, sheet_name='By_Country_Process_Item')
                 else:
                     base_emis_df = pd.DataFrame()
-                    _log_step(f"   {base_case}排放数据文件不存在: {base_emis_csv_path} / {base_emis_xlsx_path}")
+                    _log_step(f"   {base_case} emissions file does not exist: {base_emis_csv_path} / {base_emis_xlsx_path}")
 
                 if not base_emis_df.empty:
                     base_emis_gas_df = base_emis_df.copy()
@@ -13753,16 +14199,16 @@ def _run_one_pipeline_impl(paths: DataPaths,
                                     ): float(row.value)
                                     for row in gas_grouped.itertuples(index=False)
                                 }
-                    base_emis_unit_label = "tCO2e, kt转为t" if cost_method_key == 'unit_cost' else "ktCO2e"
+                    base_emis_unit_label = "tCO2e, converted from kt" if cost_method_key == 'unit_cost' else "ktCO2e"
                     _log_step(
-                        f"  成功加载 {len(baseline_emissions)} 条{base_case}过程排放记录"
-                        f"及 {len(baseline_emissions_by_ghg)} 条分气体记录（{base_emis_unit_label}）"
+                        f"  Loaded {len(baseline_emissions)} {base_case} process emission records "
+                        f"and {len(baseline_emissions_by_ghg)} gas-level records ({base_emis_unit_label})"
                     )
 
                 # 2. Read BASE production.
                 if base_prod_path.exists():
-                    _log_step(f"  读取{base_case}产量数据: {base_prod_path}")
-                    base_prod_df = read_csv_cached(str(base_prod_path))
+                    _log_step(f"  Reading {base_case} production data: {base_prod_path}")
+                    base_prod_df = pd.read_csv(base_prod_path)
                     prod_val_col = 'production_t' if 'production_t' in base_prod_df.columns else 'supply_t'
                     if prod_val_col in base_prod_df.columns:
                         base_prod_df = base_prod_df[['M49_Country_Code', 'commodity', 'year', prod_val_col]].copy()
@@ -13788,14 +14234,14 @@ def _run_one_pipeline_impl(paths: DataPaths,
                                 (str(row.M49_Country_Code), str(row.commodity), int(row.year)): float(getattr(row, prod_val_col))
                                 for row in prod_grouped.itertuples(index=False)
                             }
-                    _log_step(f"  成功加载 {len(baseline_production)} 条{base_case}产量记录")
+                    _log_step(f"  Loaded {len(baseline_production)} {base_case} production records")
                 else:
-                    _log_step(f"   {base_case}产量数据文件不存在: {base_prod_path}")
+                    _log_step(f"   {base_case} production file does not exist: {base_prod_path}")
 
                 # 3. Read BASE prices from market summaries or detailed nodes.
                 if base_market_path.exists():
-                    _log_step(f"  读取{base_case}价格数据: {base_market_path}")
-                    base_market_df = read_csv_cached(str(base_market_path))
+                    _log_step(f"  Reading {base_case} price data: {base_market_path}")
+                    base_market_df = pd.read_csv(base_market_path)
                     price_col = 'price_global' if 'price_global' in base_market_df.columns else 'price'
                     if price_col in base_market_df.columns:
                         base_market_df = base_market_df[['commodity', 'year', price_col]].copy()
@@ -13818,10 +14264,10 @@ def _run_one_pipeline_impl(paths: DataPaths,
                                 (str(row.commodity), int(row.year)): float(getattr(row, price_col))
                                 for row in price_grouped.itertuples(index=False)
                             }
-                    _log_step(f"  成功加载 {len(baseline_prices)} 条{base_case}价格记录")
+                    _log_step(f"  Loaded {len(baseline_prices)} {base_case} price records")
                 elif base_detail_path.exists():
-                    _log_step(f"  从详细节点数据读取{base_case}价格: {base_detail_path}")
-                    base_detail_df = read_csv_cached(str(base_detail_path))
+                    _log_step(f"  Reading {base_case} prices from detailed node data: {base_detail_path}")
+                    base_detail_df = pd.read_csv(base_detail_path)
                     price_col = 'price_global' if 'price_global' in base_detail_df.columns else 'price'
                     if price_col in base_detail_df.columns:
                         base_detail_df = base_detail_df[['commodity', 'year', price_col]].copy()
@@ -13845,10 +14291,12 @@ def _run_one_pipeline_impl(paths: DataPaths,
                                     (str(row.commodity), int(row.year)),
                                     float(getattr(row, price_col)),
                                 )
-                    _log_step(f"  成功加载 {len(baseline_prices)} 条{base_case}价格记录")
+                    _log_step(f"  Loaded {len(baseline_prices)} {base_case} price records")
                 else:
-                    _log_step(f"   {base_case}价格数据文件不存在")
+                    _log_step(f"   {base_case} price data file does not exist")
 
+                if reference_content_identity(base_results_path)['content_signature'] != base_reference_validation['content_signature']:
+                    raise ValueError('BASE reference changed while loading; rerun with a stable reference')
                 _BASE_REFERENCE_CACHE[cache_key] = {
                     'baseline_emissions': dict(baseline_emissions),
                     'baseline_emissions_by_ghg': dict(baseline_emissions_by_ghg),
@@ -13857,10 +14305,19 @@ def _run_one_pipeline_impl(paths: DataPaths,
                 }
                 _log_step("=" * 80)
             except Exception as e:
-                _log_step(f" 加载BASE情景数据时出错: {e}")
+                _log_step(f"Error loading BASE scenario data: {e}")
                 import traceback
                 traceback.print_exc()
-                _log_step("BASE 参考加载失败；单位成本法将在进入求解器前终止")
+                raise RuntimeError(f"BASE reference loading failed: {base_results_path}") from e
+
+    reference_history_only = run_status_payload.get('base_response_identity',{}).get('usage') == 'historical_calibration_only'
+    if reference_history_only:
+        from response_identity import historical_reference_values
+        baseline_emissions = historical_reference_values(baseline_emissions,year_index=2,base_year=base_year)
+        baseline_emissions_by_ghg = historical_reference_values(baseline_emissions_by_ghg,year_index=2,base_year=base_year)
+        baseline_production = historical_reference_values(baseline_production,year_index=2,base_year=base_year)
+        baseline_prices = historical_reference_values(baseline_prices,year_index=1,base_year=base_year)
+        run_status_payload['base_response_identity']['maximum_reference_year'] = int(base_year)
 
     if (
         cost_method_key == 'unit_cost'
@@ -13873,11 +14330,20 @@ def _run_one_pipeline_impl(paths: DataPaths,
             f"{[str(path) for path in base_reference_candidates]}"
         )
 
+    # Meat from a reviewed nonresident or parent-flock account has no separate
+    # domestic herd. Historical FAO measurements retain their original scope.
+    zero_herd_accounts = (set(scenario_ctx.get('resident_parent_stock_reference', {}))
+                          | set(scenario_ctx.get('nonresident_stock_reference', {})))
+    for n in data.nodes:
+        if n.year > base_year and (n.country, n.commodity) in zero_herd_accounts:
+            n.meta['no_independent_resident_herd'] = True
+            n.e0_by_proc = {p: v for p, v in (n.e0_by_proc or {}).items() if p not in _HERD_PROCESS_GASES}
+
     def _attach_base_emission_intensities_to_nodes() -> None:
         if not baseline_emissions or not baseline_production:
             if cost_method_key == 'unit_cost':
                 _log_step(
-                    "[BASE-E0] 跳过节点排放强度挂载: "
+                    "[BASE-E0] Skipping node emission intensity attachment: "
                     f"baseline_emissions={len(baseline_emissions)}, "
                     f"baseline_production={len(baseline_production)}"
                 )
@@ -13939,6 +14405,33 @@ def _run_one_pipeline_impl(paths: DataPaths,
                 continue
             prod_by_node[(country, commodity, year_i)] = prod_by_node.get((country, commodity, year_i), 0.0) + val_f
 
+        # A legacy BASE archive may contain a solver quantity floor where its
+        # original production mapping was missing. Historical calibration must
+        # pair its emissions with the same-year, same-account reviewed product
+        # mass already used by the current nodes, never that synthetic floor.
+        denominator_audit = []
+        if reference_history_only:
+            for row in product_scope_reference.itertuples(index=False):
+                year_i = int(row.year)
+                if year_i > base_year:
+                    continue
+                country = _infer_m49_code(row.M49_Country_Code) or str(row.M49_Country_Code).strip()
+                key = (country, str(row.commodity).strip(), year_i)
+                production_t = float(row.production_t)
+                if key not in emis_by_node or not np.isfinite(production_t) or production_t <= 0.0:
+                    continue
+                previous = prod_by_node.get(key)
+                if previous != production_t:
+                    denominator_audit.append(dict(country=country, commodity=key[1], year=year_i,
+                        archived_production_t=previous, reviewed_production_t=production_t,
+                        production_source=row.production_reconciliation_source,
+                        production_method=row.production_reconciliation_method,
+                        emissions_source=str(base_results_path),
+                        usage='same_account_same_year_historical_calibration_only'))
+                    prod_by_node[key] = production_t
+            if denominator_audit:
+                pd.DataFrame(denominator_audit).to_csv(outdir/'historical_emission_denominator_audit.csv', index=False)
+
         nodes_touched: set = set()
         processes_attached = 0
         missing_emis = 0
@@ -13951,7 +14444,8 @@ def _run_one_pipeline_impl(paths: DataPaths,
                 year_i = int(getattr(n, 'year', 0) or 0)
             except Exception:
                 continue
-            node_key = (country, commodity, year_i)
+            calibration_year = base_year if reference_history_only and year_i > base_year else year_i
+            node_key = (country, commodity, calibration_year)
             proc_emis = emis_by_node.get(node_key)
             if not proc_emis:
                 missing_emis += 1
@@ -13964,6 +14458,8 @@ def _run_one_pipeline_impl(paths: DataPaths,
             e0 = dict(getattr(n, 'e0_by_proc', {}) or {})
             changed = False
             for process, emissions_tco2e in proc_emis.items():
+                if (n.meta or {}).get('no_independent_resident_herd') and process in _HERD_PROCESS_GASES:
+                    continue
                 multiplier = _solver_process_emission_multiplier(
                     country=country,
                     commodity=commodity,
@@ -13974,7 +14470,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
                         'fertilizer_rate_multiplier', {}
                     ),
                     ghg_co2eq_by_gas=gas_by_node_process.get(
-                        (country, commodity, year_i, process), {}
+                        (country, commodity, calibration_year, process), {}
                     ),
                 )
                 if process in e0:
@@ -14003,7 +14499,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
                 nodes_touched.add(node_key)
 
         _log_step(
-            "[BASE-E0] 已用BASE参考排放/产量挂载节点排放强度: "
+            "[BASE-E0] Attached node emission intensities from BASE reference emissions/production: "
             f"nodes={len(nodes_touched)}, processes={processes_attached}, "
             f"existing_kept={existing_kept}, missing_emis_nodes={missing_emis}, "
             f"missing_prod_nodes={missing_prod}, e0_unit=ktCO2e/t"
@@ -14011,7 +14507,6 @@ def _run_one_pipeline_impl(paths: DataPaths,
 
     _attach_base_emission_intensities_to_nodes()
     
-    # Load costs when using unit_cost.
     unit_cost_data = None
     process_cost_mapping = None
     cost_database_metadata: Dict[str, Any] = {}
@@ -14019,7 +14514,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
     
     if cost_method_key == 'unit_cost':
         _log_step("="*80)
-        _log_step("成本计算方法: 【单位成本法】")
+        _log_step("Cost calculation method: [unit_cost]")
         _log_step("="*80)
         try:
             cost_database = load_cost_database_v2(
@@ -14041,7 +14536,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
                     'sha256': cost_database.sha256,
                     'source_sha256': cost_database.source_sha256,
                     'runtime_path': str(paths.mitigation_cost_database_path),
-                    'reference_scenario_id': str(CFG.get('base_case', 'BASE') or 'BASE'),
+                    'reference_scenario_id': str(effective_cfg.get('base_case', 'BASE') or 'BASE'),
                     'active_strategy_cost_keys': list(active_strategy_cost_keys or ()),
                     'attribution_method': (
                         'singleton_incremental_vs_reference'
@@ -14089,34 +14584,46 @@ def _run_one_pipeline_impl(paths: DataPaths,
             )
             _persist_run_status("running")
             _log_step(
-                f"成功加载成本数据库 {cost_database.version}: "
-                f"{len(cost_database.records)} 条九策略记录; sha256={cost_database.sha256}"
+                f"Loaded cost database {cost_database.version}: "
+                f"{len(cost_database.records)} nine-strategy records; sha256={cost_database.sha256}"
             )
-            _log_step(f"Process成本映射: {len(process_cost_mapping)} 个过程")
+            _log_step(f"Process cost mapping: {len(process_cost_mapping)} processes")
             
             # Show sample mappings.
             if process_cost_mapping:
                 sample_mappings = list(process_cost_mapping.items())[:5]
-                _log_step(f"Process映射示例: {sample_mappings}")
+                _log_step(f"Process mapping sample: {sample_mappings}")
             
         except Exception as e:
-            _log_step(f"加载 v2.0 成本数据库失败（fail-closed）: {e}")
+            _log_step(f"Failed to load v2.0 cost database (fail-closed): {e}")
             raise
     elif cost_method_key in {'macc', 'macc_curve'}:
         _log_step("="*80)
-        _log_step("成本计算方法: 【MACC曲线法】")
+        _log_step("Cost calculation method: [MACC]")
         _log_step("="*80)
     elif cost_method_key in {'off', 'none', 'skip', 'disabled'}:
         _log_step("="*80)
-        _log_step("成本计算方法: 【关闭】")
+        _log_step("Cost calculation method: [off]")
         _log_step("="*80)
     else:
         _log_step("="*80)
-        _log_step(f"成本计算方法: 【未识别 {cost_method!r}，线性求解器将按内部默认处理】")
+        _log_step(f"Cost calculation method: [unrecognized {cost_method!r}; linear solver will use internal default]")
         _log_step("="*80)
 
+    # Price-axis categories must be calibrated after all reference/profile
+    # accounts exist. Select whole categories before expanding their children.
+    from cross_price_categories import apply_reference_price_categories
+    category_food = fbs_comp_hist.loc[fbs_comp_hist.year.eq(hist_end_year)].groupby(
+        ['country', 'commodity']).food_t.sum().to_dict()
+    category_audit = apply_reference_price_categories(data.nodes, category_food,
+        base_year=hist_end_year, top_n=response_options.cross_terms_top_n,
+        mode=response_options.cross_price_category_mode)
+    category_audit.to_csv(outdir/'cross_price_category_expansion_audit.csv', index=False)
+    _log_step(f"[CROSS-PRICE] category mode={response_options.cross_price_category_mode}; "
+              f"reference year={hist_end_year}; audit rows={len(category_audit)}")
+
     # Select linear regional versus full PWL model.
-    use_linear = CFG.get('use_linear_model', False) and _LINEAR_MODEL_AVAILABLE
+    use_linear = effective_cfg.get('use_linear_model', False) and _LINEAR_MODEL_AVAILABLE
     if (
         cost_method_key == 'unit_cost'
         and active_strategy_cost_keys is not None
@@ -14126,29 +14633,33 @@ def _run_one_pipeline_impl(paths: DataPaths,
             "Explicit v2.0 strategy cost attribution requires the linear solver; "
             "the legacy PWL solver has no strategy-abatement ownership contract."
         )
-    luc_coupling_mode = _resolve_luc_coupling_mode(CFG)
+    luc_coupling_mode = _resolve_luc_coupling_mode(effective_cfg)
     luc_uses_solver_land_state = luc_coupling_mode in {'solver_luc', 'optimize_luc'}
     if not use_linear:
         if luc_coupling_mode in {'solver_luc', 'optimize_luc'}:
             _log_step(
-                f"[LUC] use_linear_model=False，luc_coupling_mode={luc_coupling_mode} "
-                "需要线性求解器的土地状态；将只能使用旧Qs_demand后处理口径"
+                f"[LUC] use_linear_model=False; luc_coupling_mode={luc_coupling_mode} "
+                "requires linear solver land states; falling back to legacy Qs_demand postprocessing"
             )
             luc_uses_solver_land_state = False
-        luc_mode = str(CFG.get('luc_opt_mode', 'explicit')).strip().lower()
+        luc_mode = str(effective_cfg.get('luc_opt_mode', 'explicit')).strip().lower()
         if luc_coupling_mode == 'optimize_luc' and luc_mode in {'explicit', 'iterative'}:
-            _log_step(f"[LUC] use_linear_model=False，LUC优化模式({luc_mode})当前仅在线性求解器中生效")
+            _log_step(f"[LUC] use_linear_model=False; LUC optimization mode ({luc_mode}) only applies to the linear solver")
     
-    # Initialize gurobi_log_path; update later.
     gurobi_log_path = log_dir / "gurobi.log"
     
     if use_linear:
         # Use the fast simplified linear regional model without PWL.
         _log_step("="*80)
-        _log_step("D-S 模型配置: 【线性模型】(Linear Regional Model)")
-        _log_step("  - 使用简化线性供需均衡优化")
-        _log_step("  - 求解器: Gurobi (线性优化)")
-        _log_step(f"  - Gurobi日志文件: {gurobi_log_path}")
+        _log_step(f"D-S main model response form: {response_options.main_model_response_form}")
+        _log_step(f"  - First-order food demand mode: {response_options.first_order_food_response} (not applied to constant elasticity)")
+        _log_step(f"  - First-order low-price supply mode: {response_options.first_order_supply_low_price_response} (not applied to constant elasticity)")
+        _log_step(f"  - Demand method: {response_options.demand_method}; income mode: {response_options.nutrition_anchor_income_mode}")
+        _log_step(f"  - Resource scarcity price feedback: {response_options.economic_price_feedback}; world price: {response_options.world_price_closure}")
+        _log_step(f"  - Historical trade volume cap: {effective_cfg.get('trade_cap_ratio')}; None=off")
+        _log_step(f"  - Forest nonnegativity check ratio: {effective_cfg.get('forest_nonneg_ratio', 1.0)}; conserved land model requires 1.0")
+        _log_step("  - Solver: Gurobi native nonlinear" if response_options.uses_native_solver else "  - Solver: Gurobi first-order compatibility branch")
+        _log_step(f"  - Gurobi log file: {gurobi_log_path}")
         _log_step("="*80)
         
         # Exclude non-commodities such as land/fire entries with Item_Cat2='no'.
@@ -14162,13 +14673,15 @@ def _run_one_pipeline_impl(paths: DataPaths,
             'Cropland organic soils', 'Grassland organic soils',
             # Add other Item_Cat2='no' entries.
         }
+        from luc_process_labels import ITEM_BY_PROCESS
+        non_tradable_items.update(ITEM_BY_PROCESS.values())
         commodities = [c for c in universe.commodities if c not in non_tradable_items]
-        _log_step(f"商品列表: {len(commodities)} 个 (已排除 {len(universe.commodities) - len(commodities)} 个非商品项目)")
+        _log_step(f"Commodity list: {len(commodities)} items (excluded {len(universe.commodities) - len(commodities)} non-commodity items)")
         
         # Optionally load historical maximum production.
         hist_max_production = None
-        if CFG.get('enable_hist_max_anchor', False):
-            hist_max_csv = Path(get_input_base()) / "Production_Trade" / "S0_19_historical_max_production.csv"
+        if effective_cfg.get('enable_hist_max_anchor', False):
+            hist_max_csv = Path(get_data_path('s0_19_historical_max_production_csv'))
             if hist_max_csv.exists():
                 try:
                     hist_max_production = load_historical_max_production(
@@ -14176,12 +14689,12 @@ def _run_one_pipeline_impl(paths: DataPaths,
                         dict_v3_path=str(paths.dict_v3_path),
                         use_regional_aggregation=use_regional,
                     )
-                    scope_label = "区域" if use_regional else "国家"
-                    _log_step(f"已加载历史最大产量锚定: {len(hist_max_production)} 个 ({scope_label}, 商品)")
+                    scope_label = "region" if use_regional else "country"
+                    _log_step(f"Loaded historical max production anchors: {len(hist_max_production)} ({scope_label}, commodity) entries")
                 except Exception as e:
-                    _log_step(f"警告: 无法加载历史最大产量数据: {e}")
+                    _log_step(f"Warning: failed to load historical max production data: {e}")
             else:
-                _log_step(f"警告: 历史最大产量文件不存在: {hist_max_csv}")
+                _log_step(f"Warning: historical max production file does not exist: {hist_max_csv}")
 
         def _norm_m49_key(val: Any) -> str:
             if val is None or pd.isna(val):
@@ -14230,8 +14743,8 @@ def _run_one_pipeline_impl(paths: DataPaths,
         # Convert {(country, year): land_area_ha} to {(region, year): sum_ha}.
         regional_land_limits: Dict[Tuple[str, int], float] = {}
         if land_limits:
-            scope_label = "区域" if use_regional else "国家"
-            _log_step(f"开始聚合土地限制: 从 {len(land_limits)} 个国家级记录聚合到{scope_label}级...")
+            scope_label = "region" if use_regional else "country"
+            _log_step(f"Aggregating land limits from {len(land_limits)} country records to {scope_label} level...")
             nan_count = 0
             invalid_m49 = set()
             for (country, year), area_ha in land_limits.items():
@@ -14255,14 +14768,13 @@ def _run_one_pipeline_impl(paths: DataPaths,
                     key = (region, year)
                     regional_land_limits[key] = regional_land_limits.get(key, 0.0) + float(area_ha)
             if nan_count > 0:
-                _log_step(f"   跳过 {nan_count} 个NaN值")
+                _log_step(f"   Skipped {nan_count} NaN values")
             if invalid_m49:
                 full_invalid = sorted(invalid_m49)
                 _log_step("  [LAND] drop non-country M49 count={}".format(len(full_invalid)))
                 _log_step("  [LAND] drop non-country M49 full={}".format(full_invalid))
-            _log_step(f"   聚合完成: {len(regional_land_limits)} 个 (区域, 年份) 组合")
-            _log_step(f"   注意: 数据单位为 1000 ha，模型中会转换为 ha；所有年份统一使用2020年土地约束")
-            # Print regional land-limit examples, preferring M49.
+            _log_step(f"   Aggregation complete: {len(regional_land_limits)} (region, year) pairs")
+            _log_step(f"   Note: data unit is 1000 ha, converted to ha in model; all years use 2020 land constraints")
             sample_m49 = ["'156", "'840", "'356", "'076", "'586"]
             for m49_code in sample_m49:
                 region_key, country_name, m49_norm = _diag_region_key(m49_code)
@@ -14277,8 +14789,8 @@ def _run_one_pipeline_impl(paths: DataPaths,
         regional_nut_rhs: Dict[Tuple[str, int], float] = {}
         if nut_rhs:
             from S3_0_ds_linear_regional import get_region
-            scope_label = "区域" if use_regional else "国家"
-            _log_step(f"开始聚合营养约束: 从 {len(nut_rhs)} 个国家级记录聚合到{scope_label}级...")
+            scope_label = "region" if use_regional else "country"
+            _log_step(f"Aggregating nutrition constraints from {len(nut_rhs)} country records to {scope_label} level...")
             nan_count = 0
             for (country, year), rhs in nut_rhs.items():
                 # Filter NaNs.
@@ -14293,8 +14805,8 @@ def _run_one_pipeline_impl(paths: DataPaths,
                     key = (region, year)
                     regional_nut_rhs[key] = regional_nut_rhs.get(key, 0.0) + float(rhs)
             if nan_count > 0:
-                _log_step(f"  ?? 跳过 {nan_count} 个NaN值")
-            _log_step(f"  ? 聚合完成: {len(regional_nut_rhs)} 个 ({scope_label}, 年份) 组合")
+                _log_step(f"  Skipped {nan_count} NaN values")
+            _log_step(f"  Aggregation complete: {len(regional_nut_rhs)} ({scope_label}, year) pairs")
         
         india_m49 = universe.m49_by_country.get('India', '356') or '356'
         # Build land inputs for linear model (base + delta)
@@ -14366,7 +14878,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
         if regional_land_limits:
             if not base_cropland_by_region or not base_grass_by_region:
                 raise ValueError(
-                    "LUH2基期cropland/grassland缺失：土地/森林约束必须使用LUH2基期面积，无法回退Q0推导"
+                    "Missing LUH2 base-year cropland/grassland: land/forest constraints require LUH2 base area; Q0 fallback is disabled"
                 )
             regions_in_limits = {r for (r, _) in regional_land_limits.keys()}
             if effective_m49 and not use_regional:
@@ -14375,9 +14887,51 @@ def _run_one_pipeline_impl(paths: DataPaths,
             missing_grass = sorted(r for r in regions_in_limits if r not in base_grass_by_region)
             if missing_crop or missing_grass:
                 raise ValueError(
-                    "LUH2基期cropland/grassland覆盖不足："
+                    "Insufficient LUH2 base-year cropland/grassland coverage: "
                     f"missing_crop_regions={missing_crop}, missing_grass_regions={missing_grass}"
                 )
+
+        if use_regional:
+            raise ValueError('Verified pasture/LUC accounts require country-level production and land allocation')
+        land_options['afforestation_caps_ha']={}
+        land_options['forest_target_additional_ha']={}
+        for row in verified_bundle.frames['afforestation.csv'].itertuples(index=False):
+            region,_,_=_resolve_region_key(row.M49_Country_Code,row.M49_Country_Code)
+            land_options['afforestation_caps_ha'][region,row.source_class]=float(row.eligible_area_ha)
+            if hasattr(row, 'additional_policy_cap_ha'):
+                land_options['forest_target_additional_ha'][region,row.source_class]=float(row.additional_policy_cap_ha)
+        dedicated_land_trade=(bioenergy_enabled and
+            effective_cfg.get('bioenergy_dedicated_crop_supply_mode','eligible_only')=='cropland_trade')
+        if land_options['other_natural_land_buffer_enabled'] or dedicated_land_trade or fixed_plantations:
+            land_options['national_land_area_ha'] = {}
+            for row in verified_bundle.frames['land.csv'].itertuples(index=False):
+                region,_,_ = _resolve_region_key(row.M49_Country_Code,row.M49_Country_Code)
+                land_options['national_land_area_ha'][region] = float(row.land_area_ha)
+        # The BIO contract consumes the same validated national land map.
+        # Build it only after that map exists, including when the optional
+        # other-natural-land buffer is disabled. It cannot create extra land.
+        if dedicated_land_trade or fixed_plantations:
+            from bioenergy_land_trade import prepare_land_trade_contract
+            detail=bioenergy_bundle.scenario_detail
+            if fixed_plantations:
+                detail=detail.loc[detail.feedstock.isin(WOODY) & (detail.year>hist_end_year) &
+                                  detail.feasible_feedstock_demand_tdm.gt(0)].copy()
+                detail['feedstock_demand_tdm']=detail.feasible_feedstock_demand_tdm
+            else:
+                detail=detail[detail.solver_supply_control.eq('cropland_trade')]
+            if not detail.empty:
+                sites=(plantation_sites(effective_cfg.get('bioenergy_existing_plantation_available_path'))
+                       if forest_management and sci_profile is None else None)
+                land_options['bioenergy_land_trade']=prepare_land_trade_contract(
+                    detail,countries=universe.countries,national_land=land_options['national_land_area_ha'],
+                    sci_profile=sci_profile,forest_sites=sites,domestic_only=fixed_plantations)
+        # The external cap uses the same mutually exclusive account; never the old overlapping pasture total.
+        for region in set(base_cropland_by_region)|set(base_grass_by_region)|set(base_forest_by_region):
+            if not all(region in d for d in [base_cropland_by_region,base_grass_by_region,base_forest_by_region]):
+                raise ValueError(f'Missing verified land class for {region}')
+            regional_land_limits[region,2020] = (land_options['national_land_area_ha'][region]
+                if land_options['other_natural_land_buffer_enabled'] else
+                base_cropland_by_region[region]+base_grass_by_region[region]+base_forest_by_region[region])
 
         # MC land feasibility precheck (before model build/solve)
         if mc_precheck:
@@ -14386,9 +14940,9 @@ def _run_one_pipeline_impl(paths: DataPaths,
             except Exception:
                 check_year = int(fast_emis_year or 2080)
             if check_year > hist_end_year:
-                land_soft_enabled = bool(CFG.get('land_soft_constraints_enabled', False))
+                land_soft_enabled = bool(effective_cfg.get('land_soft_constraints_enabled', False))
                 try:
-                    land_soft_rate = float(CFG.get('land_soft_constraints_max_over_cap_rate', 0.0) or 0.0)
+                    land_soft_rate = float(effective_cfg.get('land_soft_constraints_max_over_cap_rate', 0.0) or 0.0)
                 except Exception:
                     land_soft_rate = 0.0
                 if land_soft_rate < 0:
@@ -14398,7 +14952,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
                     _log_step(
                         f"[MC-PRECHECK] land soft constraint enabled: allow +{land_soft_rate:.2%} over land cap"
                     )
-                grassland_method = str(CFG.get('grassland_method', 'dynamic') or 'dynamic').lower()
+                grassland_method = str(effective_cfg.get('grassland_method', 'dynamic') or 'dynamic').lower()
                 need_by_region_year: Dict[Tuple[str, int], float] = {}
                 for n in data.nodes:
                     try:
@@ -14433,13 +14987,13 @@ def _run_one_pipeline_impl(paths: DataPaths,
                         continue
                     key = (region_key, check_year)
                     need_by_region_year[key] = need_by_region_year.get(key, 0.0) + q0 * land_coef
-                forest_ratio = float(CFG.get('forest_nonneg_ratio', 1.0) or 1.0)
+                forest_ratio = float(effective_cfg.get('forest_nonneg_ratio', 1.0) or 1.0)
                 try:
-                    crop_nonforest_ratio = float(CFG.get('cropland_nonforest_expand_ratio', 1.0) or 1.0)
+                    crop_nonforest_ratio = float(effective_cfg.get('cropland_nonforest_expand_ratio', 1.0) or 1.0)
                 except Exception:
                     crop_nonforest_ratio = 1.0
                 try:
-                    pasture_nonforest_ratio = float(CFG.get('pasture_nonforest_expand_ratio', 1.0) or 1.0)
+                    pasture_nonforest_ratio = float(effective_cfg.get('pasture_nonforest_expand_ratio', 1.0) or 1.0)
                 except Exception:
                     pasture_nonforest_ratio = 1.0
                 crop_nonforest_extra_ratio = max(0.0, crop_nonforest_ratio - 1.0) if np.isfinite(crop_nonforest_ratio) else 0.0
@@ -14463,7 +15017,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
                     land_allow = base_total_ha if land_limit is None else min(base_total_ha, land_limit)
                     if (
                         land_limit is not None
-                        and bool(CFG.get('future_last_only', True))
+                        and bool(effective_cfg.get('future_last_only', True))
                         and (forest_ratio > 1.0 or nonforest_extra > 0.0)
                         and calibrated_base_total_ha + nonforest_extra > land_allow + 1e-6
                     ):
@@ -14641,21 +15195,21 @@ def _run_one_pipeline_impl(paths: DataPaths,
             _log_step("  ?? base forest area missing; cannot build future forest area")
         # Final pre-solve land-constraint parameter check
         _log_step("\n" + "="*80)
-        _log_step("[土地约束参数诊断] solve_linear_regional 调用前参数检查")
+        _log_step("[LAND-PARAM DIAG] Pre-solve parameter check before solve_linear_regional")
         _log_step("="*80)
-        _log_step(f"  regional_land_limits: {len(regional_land_limits) if regional_land_limits else 0} 个 (区域, 年份)")
-        _log_step(f"  regional_grass_area: {len(regional_grass_area) if regional_grass_area else 0} 个 (区域, 年份)")
-        _log_step(f"  regional_forest_area: {len(regional_forest_area) if regional_forest_area else 0} 个 (区域, 年份)")
+        _log_step(f"  regional_land_limits: {len(regional_land_limits) if regional_land_limits else 0} (region, year) pairs")
+        _log_step(f"  regional_grass_area: {len(regional_grass_area) if regional_grass_area else 0} (region, year) pairs")
+        _log_step(f"  regional_forest_area: {len(regional_forest_area) if regional_forest_area else 0} (region, year) pairs")
         
         # List the first ten regional_forest_area keys.
         if regional_forest_area:
             sample_keys = list(regional_forest_area.items())[:10]
-            _log_step(f"  [DEBUG] regional_forest_area样例: {sample_keys}")
+            _log_step(f"  [DEBUG] regional_forest_area sample: {sample_keys}")
 
         forest_global_target_enabled = bool(
             scenario_ctx.get(
                 'forest_global_target_enabled',
-                CFG.get('forest_global_target_enabled', False),
+                effective_cfg.get('forest_global_target_enabled', False),
             )
         )
         forest_target_area_for_solver = (
@@ -14673,7 +15227,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
         # Print complete parameters for selected regions for validation.
         diagnostic_regions = ["'156", "'840", "'356", "'076", "'586"]
         diagnostic_years = [2020, 2080]
-        _log_step("\n  [关键区域参数示例]")
+        _log_step("\n  [Key region parameter samples]")
         for reg in diagnostic_regions:
             region_key, country_name, m49_norm = _diag_region_key(reg)
             for yr in diagnostic_years:
@@ -14695,41 +15249,41 @@ def _run_one_pipeline_impl(paths: DataPaths,
                         _log_step(f"      => available_for_cropland={available:,.0f} ha")
         _log_step("="*80 + "\n")
 
-        market_clearing_mode = str(CFG.get('market_clearing_mode', 'country_trade')).strip().lower()
+        market_clearing_mode = str(effective_cfg.get('market_clearing_mode', 'country_trade')).strip().lower()
         if market_clearing_mode in {'regional', 'region', 'armington', 'regional_armington'}:
             market_clearing_mode = 'regional_armington'
         elif market_clearing_mode in {'country', 'country_trade', 'national'}:
             market_clearing_mode = 'country_trade'
         else:
-            _log_step(f"[WARN] 未识别 market_clearing_mode={market_clearing_mode!r}; 回退为 'country_trade'")
+            _log_step(f"[WARN] Unrecognized market_clearing_mode={market_clearing_mode!r}; falling back to 'country_trade'")
             market_clearing_mode = 'country_trade'
         try:
-            armington_trade_scale = float(CFG.get('armington_trade_scale', 1.0) or 1.0)
+            armington_trade_scale = float(effective_cfg.get('armington_trade_scale', 1.0) or 1.0)
         except Exception:
             armington_trade_scale = 1.0
         if not np.isfinite(armington_trade_scale) or armington_trade_scale <= 0:
-            _log_step("[WARN] armington_trade_scale 无效，回退为 1.0")
+            _log_step("[WARN] Invalid armington_trade_scale; falling back to 1.0")
             armington_trade_scale = 1.0
         try:
-            armington_trade_base_scale = float(CFG.get('armington_trade_base_scale', 1.0) or 1.0)
+            armington_trade_base_scale = float(effective_cfg.get('armington_trade_base_scale', 1.0) or 1.0)
         except Exception:
             armington_trade_base_scale = 1.0
         if not np.isfinite(armington_trade_base_scale) or armington_trade_base_scale <= 0:
-            _log_step("[WARN] armington_trade_base_scale 无效，回退为 1.0")
+            _log_step("[WARN] Invalid armington_trade_base_scale; falling back to 1.0")
             armington_trade_base_scale = 1.0
-        trade_cap_raw = CFG.get('trade_cap_ratio', 1.0)
+        trade_cap_raw = effective_cfg.get('trade_cap_ratio', 1.0)
         if trade_cap_raw is None:
             trade_cap_ratio = None
         else:
             try:
                 trade_cap_ratio = float(trade_cap_raw)
             except Exception:
-                _log_step("[WARN] trade_cap_ratio 类型异常，回退为 1.0")
+                _log_step("[WARN] Invalid trade_cap_ratio type; falling back to 1.0")
                 trade_cap_ratio = 1.0
         if trade_cap_ratio is not None and (not np.isfinite(trade_cap_ratio) or trade_cap_ratio < 0):
-            _log_step("[WARN] trade_cap_ratio 无效，回退为 1.0")
+            _log_step("[WARN] Invalid trade_cap_ratio; falling back to 1.0")
             trade_cap_ratio = 1.0
-        trade_cap_cover_raw = str(CFG.get('trade_cap_cover', 'country') or 'country').strip().lower()
+        trade_cap_cover_raw = str(effective_cfg.get('trade_cap_cover', 'country') or 'country').strip().lower()
         if trade_cap_cover_raw in {'country', 'national', 'm49'}:
             trade_cap_cover = 'country'
         elif trade_cap_cover_raw in {'region', 'regional'}:
@@ -14739,11 +15293,14 @@ def _run_one_pipeline_impl(paths: DataPaths,
         elif trade_cap_cover_raw in {'mix', 'mixed', 'hybrid'}:
             trade_cap_cover = 'mix'
         else:
-            _log_step(f"[WARN] trade_cap_cover={trade_cap_cover_raw!r} 无效，回退为 'country'")
+            _log_step(f"[WARN] Invalid trade_cap_cover={trade_cap_cover_raw!r}; falling back to 'country'")
             trade_cap_cover = 'country'
-        trade_cap_dynamic_ratio_enabled = bool(CFG.get('trade_cap_dynamic_ratio_enabled', False))
+        trade_cap_dynamic_ratio_enabled = bool(effective_cfg.get('trade_cap_dynamic_ratio_enabled', False))
         trade_cap_ratio_for_solver: Any = trade_cap_ratio
         armington_sigma_by_comm = {}
+        armington_source_sigma_by_comm = {}
+        world_price_closure = effective_cfg.get('world_price_closure', 'source_ces_pool')
+        trade_export_source_reference_mode = effective_cfg.get('trade_export_source_reference_mode', 'calibrated_only')
         trade_base_net_import = {}
         trade_base_volume = {}
         trade_cap_region_volume = {}
@@ -14755,7 +15312,9 @@ def _run_one_pipeline_impl(paths: DataPaths,
                 universe,
                 use_regional_aggregation=use_regional,
             ) if armington_path else {}
-            base_year = int(CFG.get('armington_trade_base_year', cfg.years_hist_end) or cfg.years_hist_end)
+            if world_price_closure == 'source_ces_pool':
+                armington_source_sigma_by_comm = load_armington_source_elasticity(armington_path, universe)
+            base_year = int(effective_cfg.get('armington_trade_base_year', cfg.years_hist_end) or cfg.years_hist_end)
             trade_base_net_import, trade_base_volume = build_trade_base_by_region(
                 trade_imports,
                 trade_exports,
@@ -14793,7 +15352,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
                     use_regional_aggregation=use_regional,
                     trade_cap_cover=trade_cap_cover,
                     dynamic_ratio_enabled=trade_cap_dynamic_ratio_enabled,
-                    cfg_map=CFG,
+                    cfg_map=effective_cfg,
                 )
                 if trade_cap_ratio_by_key:
                     trade_cap_ratio_for_solver = trade_cap_ratio_by_key
@@ -14817,24 +15376,24 @@ def _run_one_pipeline_impl(paths: DataPaths,
 
         # Solve the linear model.
         # Pass all constraints consistently with PWL, using regionally aggregated data.
-        _log_step(f"[DEBUG-LINEAR] 准备调用线性求解器，传入ruminant_intake_cap: {len(scenario_ctx.get('ruminant_intake_cap', {}))} 条")
-        grassland_method = CFG.get('grassland_method', 'dynamic')
-        post_solve_violation_tol = CFG.get('post_solve_violation_tol')
-        post_solve_violation_top_n = CFG.get('post_solve_violation_top_n', 20)
-        max_slack_rate = CFG.get('max_slack_rate', 0.1)
-        slack_penalty = CFG.get('slack_penalty', 1e6)
+        _log_step(f"[DEBUG-LINEAR] Calling linear solver with {len(scenario_ctx.get('ruminant_intake_cap', {}))} ruminant_intake_cap entries")
+        grassland_method = effective_cfg.get('grassland_method', 'dynamic')
+        post_solve_violation_tol = effective_cfg.get('post_solve_violation_tol')
+        post_solve_violation_top_n = effective_cfg.get('post_solve_violation_top_n', 20)
+        max_slack_rate = effective_cfg.get('max_slack_rate', 0.1)
+        slack_penalty = effective_cfg.get('slack_penalty', 1e6)
         try:
             max_slack_rate = float(max_slack_rate) if max_slack_rate is not None else None
         except Exception:
-            _log_step(f"[WARN] max_slack_rate 类型异常: {type(max_slack_rate)}; 关闭slack限制")
+            _log_step(f"[WARN] Invalid max_slack_rate type: {type(max_slack_rate)}; disabling slack limit")
             max_slack_rate = None
         try:
             slack_penalty = float(slack_penalty) if slack_penalty is not None else None
         except Exception:
-            _log_step(f"[WARN] slack_penalty 类型异常: {type(slack_penalty)}; 回退为 1e6")
+            _log_step(f"[WARN] Invalid slack_penalty type: {type(slack_penalty)}; falling back to 1e6")
             slack_penalty = 1e6
         if max_slack_rate is not None and max_slack_rate <= 0:
-            _log_step(f"[WARN] max_slack_rate={max_slack_rate} <= 0; 回退为默认 0.1")
+            _log_step(f"[WARN] max_slack_rate={max_slack_rate} <= 0; falling back to default 0.1")
             max_slack_rate = 0.1
         def _parse_directional_slack_rate(raw_value, name):
             if isinstance(raw_value, str):
@@ -14848,18 +15407,18 @@ def _run_one_pipeline_impl(paths: DataPaths,
             try:
                 val = float(raw_value)
             except Exception:
-                _log_step(f"[WARN] {name} 类型异常: {type(raw_value)}; 继承 max_slack_rate")
+                _log_step(f"[WARN] Invalid {name} type: {type(raw_value)}; inheriting max_slack_rate")
                 return "inherit"
             if val <= 0:
-                _log_step(f"[INFO] {name}={val} <= 0; 关闭该方向slack硬约束")
+                _log_step(f"[INFO] {name}={val} <= 0; disabling hard slack cap for this direction")
                 return None
             return val
         max_shortage_slack_rate = _parse_directional_slack_rate(
-            CFG.get('max_shortage_slack_rate', 'inherit'),
+            effective_cfg.get('max_shortage_slack_rate', 'inherit'),
             'max_shortage_slack_rate',
         )
         max_excess_slack_rate = _parse_directional_slack_rate(
-            CFG.get('max_excess_slack_rate', 'inherit'),
+            effective_cfg.get('max_excess_slack_rate', 'inherit'),
             'max_excess_slack_rate',
         )
         _log_step(f"[DEBUG-LINEAR] max_slack_rate={max_slack_rate} ({(max_slack_rate or 0):.4%})")
@@ -14867,17 +15426,17 @@ def _run_one_pipeline_impl(paths: DataPaths,
         _log_step(f"[DEBUG-LINEAR] max_excess_slack_rate={max_excess_slack_rate}")
         _log_step(f"[DEBUG-LINEAR] slack_penalty={slack_penalty}")
         domestic_supply_mode, supply_curtailment_enabled_local, supply_curtailment_penalty_local = (
-            _resolve_domestic_supply_simulation_mode(CFG)
+            _resolve_domestic_supply_simulation_mode(effective_cfg)
         )
         _log_step(
             "[SUPPLY-MODE] domestic_supply_simulation_mode="
             f"{domestic_supply_mode} | supply_curtailment_enabled={supply_curtailment_enabled_local} "
             f"| supply_curtailment_penalty={supply_curtailment_penalty_local if supply_curtailment_enabled_local else 'n/a'} "
-            f"| zero_price_shutdown_enabled={bool(CFG.get('zero_price_shutdown_enabled', False))}"
+            f"| zero_price_shutdown_enabled={bool(effective_cfg.get('zero_price_shutdown_enabled', False))}"
         )
-        luc_opt_mode_cfg = str(CFG.get('luc_opt_mode', 'explicit')).strip().lower()
+        luc_opt_mode_cfg = str(effective_cfg.get('luc_opt_mode', 'explicit')).strip().lower()
         if luc_opt_mode_cfg not in {'explicit', 'iterative', 'none'}:
-            _log_step(f"[LUC] 未识别 luc_opt_mode={luc_opt_mode_cfg!r}，回退为 'explicit'")
+            _log_step(f"[LUC] Unrecognized luc_opt_mode={luc_opt_mode_cfg!r}; falling back to 'explicit'")
             luc_opt_mode_cfg = 'explicit'
         if luc_coupling_mode == 'optimize_luc' and luc_opt_mode_cfg == 'none':
             _log_step("[LUC] luc_coupling_mode=optimize_luc requires a solver LUC objective; force luc_opt_mode='explicit'")
@@ -14887,7 +15446,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
         # optimize_luc uses the existing linearized explicit/iterative LUC objective.
         luc_opt_mode = luc_opt_mode_cfg if luc_coupling_mode == 'optimize_luc' else 'none'
         luc_direct_carbon_price_effective = (
-            bool(CFG.get('luc_direct_carbon_price', False))
+            bool(effective_cfg.get('luc_direct_carbon_price', False))
             if luc_coupling_mode == 'optimize_luc'
             else False
         )
@@ -14899,15 +15458,31 @@ def _run_one_pipeline_impl(paths: DataPaths,
             f"luc_direct_carbon_price={luc_direct_carbon_price_effective}"
         )
         luc_params = None
-        luc_background_enabled = bool(CFG.get('luc_background_deforestation_enabled', True)) and luc_uses_solver_land_state
+        luc_background_enabled = bool(effective_cfg.get('luc_background_deforestation_enabled', True)) and luc_uses_solver_land_state
         if luc_opt_mode in {'explicit', 'iterative'} or luc_background_enabled:
             try:
                 luc_params = load_params_from_excel(paths.luc_param_xlsx)
                 luc_params['use_exponential_response'] = True
-                _log_step(f"[LUC] 加载 LUC 参数: {paths.luc_param_xlsx}")
+                _log_step(f"[LUC] Loaded LUC parameters: {paths.luc_param_xlsx}")
             except Exception as e:
-                _log_step(f"[LUC] 读取 LUC 参数失败: {e}")
+                _log_step(f"[LUC] Failed to read LUC parameters: {e}")
                 luc_params = None
+        if luc_response_engine=='cohort':
+            from luc_cost_coefficients import make_carbon_spec
+            if luc_params is None:luc_params=load_params_from_excel(paths.luc_param_xlsx)
+            land_options['carbon_spec']=make_carbon_spec(luc_params,str(paths.dict_v3_path),luc_response_cfg,
+                sorted(base_cropland_by_region),target_year=max(active_years),
+                path_mode=_resolve_luc_accounting_path_mode(effective_cfg),
+                path_shape_power=effective_cfg.get('luc_accounting_path_shape_power', 2.0),
+                other_natural_land_buffer_enabled=land_options['other_natural_land_buffer_enabled'],
+                afforestation_other_natural_enabled=land_options['afforestation_other_natural_enabled'])
+            land_options['carbon_spec'].update(metric=carbon_metric,
+                horizon=effective_cfg.get('land_carbon_planning_years', 50),
+                discount_rate=effective_cfg.get('land_carbon_real_discount_rate', 0.05),
+                establishment_cost=land_number(effective_cfg.get('afforestation_establishment_cost_per_ha', 2460.),
+                                               'forest establishment cost'),
+                recurring_cost=land_number(effective_cfg.get('afforestation_recurring_cost_per_ha_year', 615.),
+                                           'annual forest management cost'))
         background_forest_to_cropland_by_region_year: Dict[Tuple[str, int], float] = {}
         background_forest_to_grassland_by_region_year: Dict[Tuple[str, int], float] = {}
         background_cropland_to_forest_by_region_year: Dict[Tuple[str, int], float] = {}
@@ -14915,11 +15490,11 @@ def _run_one_pipeline_impl(paths: DataPaths,
         _luc_background_diag_df = pd.DataFrame()
         if luc_background_enabled:
             if luc_params is None:
-                _log_step("[LUC-BG] luc_params不可用，跳过历史背景毁林流")
+                _log_step("[LUC-BG] luc_params unavailable; skipping historical background deforestation flows")
             else:
-                luc_hist_path_for_bg = os.path.join(get_input_base(), 'Emission', 'Emission_LULUCF_Historical_updated.xlsx')
-                bg_hist_year = int(CFG.get('luc_background_deforestation_year', cfg.years_hist_end) or cfg.years_hist_end)
-                bg_reference_years_raw = CFG.get('luc_background_deforestation_reference_years', [bg_hist_year])
+                luc_hist_path_for_bg = get_data_path('history_land_emissions')
+                bg_hist_year = int(effective_cfg.get('luc_background_deforestation_year', cfg.years_hist_end) or cfg.years_hist_end)
+                bg_reference_years_raw = effective_cfg.get('luc_background_deforestation_reference_years', [bg_hist_year])
                 bg_reference_years: List[int] = []
                 if isinstance(bg_reference_years_raw, str):
                     bg_reference_year_iter = (
@@ -14937,13 +15512,13 @@ def _run_one_pipeline_impl(paths: DataPaths,
                         continue
                 if not bg_reference_years:
                     bg_reference_years = [bg_hist_year]
-                bg_scale = float(CFG.get('luc_background_deforestation_scale', 1.0) or 0.0)
+                bg_scale = float(effective_cfg.get('luc_background_deforestation_scale', 1.0) or 0.0)
                 bg_accounting_years = _luc_internal_future_years_for_active_years(
                     active_years,
-                    CFG,
+                    effective_cfg,
                     bg_hist_year,
                 )
-                bg_terminal_state_mode = _resolve_luc_background_terminal_state_mode(CFG)
+                bg_terminal_state_mode = _resolve_luc_background_terminal_state_mode(effective_cfg)
                 (
                     background_forest_to_cropland_by_region_year,
                     background_forest_to_grassland_by_region_year,
@@ -14960,28 +15535,34 @@ def _run_one_pipeline_impl(paths: DataPaths,
                     hist_year=bg_hist_year,
                     reference_years=bg_reference_years,
                     scale=bg_scale,
-                    projection_mode=CFG.get('luc_background_flow_projection_mode', 'constant'),
-                    projection_end_year=CFG.get('luc_background_flow_projection_end_year', 2080),
-                    projection_end_share=CFG.get('luc_background_flow_projection_end_share', 1.0),
-                    projection_half_life_years=CFG.get('luc_background_flow_projection_half_life_years', 30.0),
+                    projection_mode=effective_cfg.get('luc_background_flow_projection_mode', 'constant'),
+                    projection_end_year=effective_cfg.get('luc_background_flow_projection_end_year', 2080),
+                    projection_end_share=effective_cfg.get('luc_background_flow_projection_end_share', 1.0),
+                    projection_half_life_years=effective_cfg.get('luc_background_flow_projection_half_life_years', 30.0),
                     accounting_years=bg_accounting_years,
                     terminal_state_mode=bg_terminal_state_mode,
                     use_regional=use_regional,
                     base_cropland_by_region=base_cropland_by_region,
                     base_grassland_by_region=base_grass_by_region,
                     base_forest_by_region=base_forest_by_region,
-                    luc_shift_area_mode=CFG.get('luc_shift_area_mode', 'abs'),
+                    luc_shift_area_mode=effective_cfg.get('luc_shift_area_mode', 'abs'),
                     output_dir=outdir,
                     log_fn=_log_step,
                 )
         else:
             _log_step("[LUC-BG] disabled for this run")
         if feed_link_mode != 'off' and not feed_link_base_map:
-            _log_step("[FEED-LINK] base feed为空，关闭feed闭环")
+            _log_step("[FEED-LINK] Base feed is empty; disabling feed loop")
             feed_link_mode = 'off'
 
+        from solver_budget import SolveBudget
+        pipeline_linear_budget = (None if response_options.uses_native_solver else
+                                  SolveBudget(effective_cfg.get('linear_time_limit')))
+
         def _solve_linear_once(feed_override_map: Optional[Dict[Tuple[str, str, int], float]],
-                               nutrition_feed_t_map: Optional[Dict[Tuple[str, str, int], float]]) -> Dict[str, Any]:
+                               nutrition_feed_t_map: Optional[Dict[Tuple[str, str, int], float]],
+                               solver_log_dir=None) -> Dict[str, Any]:
+            solver_log_dir = Path(solver_log_dir) if solver_log_dir is not None else log_dir
             feed_mode = feed_link_mode if feed_link_mode != 'off' else None
             feed_base = feed_link_base_map if feed_link_mode != 'off' else None
             feed_coef = feed_link_coef_map if feed_link_mode == 'dynamic_constraints' else None
@@ -14999,40 +15580,47 @@ def _run_one_pipeline_impl(paths: DataPaths,
                     nodes=data.nodes,
                     commodities=commodities,
                     years=active_years,
-                    time_limit=300.0,
+                    time_limit=effective_cfg.get('linear_time_limit'),
+                    solver_budget=pipeline_linear_budget,
                     dict_v3_path=str(paths.dict_v3_path),
-                     output_dir=str(log_dir),  # Write IIS files to the Log directory.
-                     gurobi_log_path=str(gurobi_log_path) if gurobi_log_path else None,
-                     solver_method=CFG.get('linear_solver_method'),
-                     solver_threads=CFG.get('linear_solver_threads'),
-                     use_relative_price=CFG.get('use_relative_price', False),
-                    relative_price_bounds=CFG.get('relative_price_bounds', (0.1, 10.0)),
-                    price_bounds_mode=CFG.get('price_bounds_mode', 'absolute'),
-                    price_bounds_p0_mult=CFG.get('price_bounds_p0_mult', (0.1, 10.0)),
-                    price_wedge_by_region_comm_year=CFG.get('price_wedge_by_region_comm_year'),
-                    price_wedge_by_region_comm=CFG.get('price_wedge_by_region_comm'),
-                    price_wedge_by_region=CFG.get('price_wedge_by_region'),
+                     output_dir=str(solver_log_dir),  # Write IIS files to the Log directory.
+                     gurobi_log_path=str(solver_log_dir/Path(gurobi_log_path).name) if gurobi_log_path else None,
+                     solver_method=effective_cfg.get('linear_solver_method'),
+                     solver_threads=effective_cfg.get('linear_solver_threads'),
+                     use_relative_price=effective_cfg.get('use_relative_price', False),
+                    relative_price_bounds=effective_cfg.get('relative_price_bounds', (0.1, 10.0)),
+                    price_bounds_mode=effective_cfg.get('price_bounds_mode', 'absolute'),
+                    price_bounds_p0_mult=effective_cfg.get('price_bounds_p0_mult', (0.1, 10.0)),
+                    price_wedge_by_region_comm_year=effective_cfg.get('price_wedge_by_region_comm_year'),
+                    price_wedge_by_region_comm=effective_cfg.get('price_wedge_by_region_comm'),
+                    price_wedge_by_region=effective_cfg.get('price_wedge_by_region'),
                     market_clearing_mode=market_clearing_mode,
                     armington_sigma_by_comm=armington_sigma_by_comm,
+                    world_price_closure=world_price_closure,
+                    trade_export_source_reference_mode=trade_export_source_reference_mode,
+                    armington_source_sigma_by_comm=armington_source_sigma_by_comm,
                     trade_base_net_import=trade_base_net_import,
                     trade_base_volume=trade_base_volume,
+                    trade_observed_reference=trade_observed_reference,
+                    trade_future_import_share_floor=scenario_ctx.get("future_import_share_floor_by", {}),
+                    trade_export_capacity_additions=effective_cfg.get('trade_export_capacity_additions'),
                     trade_cap_region_volume=trade_cap_region_volume,
                     trade_cap_region_map=trade_cap_region_map,
                     armington_trade_scale=armington_trade_scale,
                     trade_cap_ratio=trade_cap_ratio_for_solver,
                     trade_cap_exempt_pairs=trade_cap_exempt_pairs,
-                    forest_nonneg_ratio=CFG.get('forest_nonneg_ratio', 1.0),
-                    cropland_nonforest_expand_ratio=CFG.get('cropland_nonforest_expand_ratio', 1.0),
-                    pasture_nonforest_expand_ratio=CFG.get('pasture_nonforest_expand_ratio', 1.0),
+                    forest_nonneg_ratio=effective_cfg.get('forest_nonneg_ratio', 1.0),
+                    cropland_nonforest_expand_ratio=effective_cfg.get('cropland_nonforest_expand_ratio', 1.0),
+                    pasture_nonforest_expand_ratio=effective_cfg.get('pasture_nonforest_expand_ratio', 1.0),
                     # Constraints using regional data
                     nutrition_rhs=regional_nut_rhs if regional_nut_rhs else None,  # Regional nutrition constraints
                     nutrient_per_unit_by_comm=nutrient_map if len(nutrient_map) else None,
                     land_area_limits=regional_land_limits if regional_land_limits else None,  # Regional land constraints
                     grass_area_by_region_year_initial=regional_grass_area if regional_grass_area else None,  # Initial grassland area
                     forest_area_by_region_year=forest_target_area_for_solver,
-                    forest_global_target_slack_enabled=bool(CFG.get('forest_global_target_slack_enabled', False)),
-                    forest_global_target_slack_penalty=CFG.get('forest_global_target_slack_penalty'),
-                    forest_global_target_slack_max_rate=CFG.get('forest_global_target_slack_max_rate'),
+                    forest_global_target_slack_enabled=bool(effective_cfg.get('forest_global_target_slack_enabled', False)),
+                    forest_global_target_slack_penalty=effective_cfg.get('forest_global_target_slack_penalty'),
+                    forest_global_target_slack_max_rate=effective_cfg.get('forest_global_target_slack_max_rate'),
                     base_cropland_by_region=base_cropland_by_region if base_cropland_by_region else None,
                     base_grassland_by_region=base_grass_by_region if base_grass_by_region else None,
                     base_forest_by_region=base_forest_by_region if base_forest_by_region else None,
@@ -15040,25 +15628,26 @@ def _run_one_pipeline_impl(paths: DataPaths,
                     background_forest_to_grassland_by_region_year=background_forest_to_grassland_by_region_year or None,
                     background_cropland_to_forest_by_region_year=background_cropland_to_forest_by_region_year or None,
                     background_grassland_to_forest_by_region_year=background_grassland_to_forest_by_region_year or None,
-                    land_demand_calibration_mode=CFG.get('land_demand_calibration_mode', 'none'),
+                    land_demand_calibration_mode=effective_cfg.get('land_demand_calibration_mode', 'none'),
                     yield_by_region_comm_year=solver_yield_by_region_comm_year if solver_yield_by_region_comm_year else None,
                     yield_t_per_ha_default=LUCConfig().yield_t_per_ha_default,
-                    grassland_conversion_penalty=CFG.get('grassland_conversion_penalty', 0.0),
-                    grassland_to_cropland_cost_mode=CFG.get(
+                    grassland_conversion_penalty=effective_cfg.get('grassland_conversion_penalty', 0.0),
+                    grassland_to_cropland_cost_mode=effective_cfg.get(
                         'pasture_to_cropland_cost_mode',
-                        CFG.get('grassland_to_cropland_cost_mode', 'per_ha_cost'),
+                        effective_cfg.get('grassland_to_cropland_cost_mode', 'per_ha_cost'),
                     ),
-                    cropland_to_grassland_penalty=CFG.get('cropland_to_grassland_penalty', 0.0),
+                    cropland_to_grassland_penalty=effective_cfg.get('cropland_to_grassland_penalty', 0.0),
                     luc_direct_carbon_price=luc_direct_carbon_price_effective,
-                    limit_reforestation_to_released_ag_land=CFG.get('limit_reforestation_to_released_ag_land', True),
-                    prevent_land_conversion_cycles=CFG.get('prevent_land_conversion_cycles', True),
-                    reforestation_physical_cap_enabled=CFG.get('reforestation_physical_cap_enabled', True),
-                    reforestation_max_forest_increase_ratio=CFG.get('reforestation_max_forest_increase_ratio', 0.30),
-                    land_conversion_allocation_mode=CFG.get('land_conversion_allocation_mode', 'priority_nonforest_pasture_forest'),
-                    land_conversion_priority_penalty_per_ha=CFG.get('land_conversion_priority_penalty_per_ha', 1e6),
-                    land_priority_weight_grassland_to_cropland=CFG.get('land_priority_weight_grassland_to_cropland', 1.0),
-                    land_priority_weight_forest_to_cropland=CFG.get('land_priority_weight_forest_to_cropland', 100.0),
-                    land_priority_weight_forest_to_grassland=CFG.get('land_priority_weight_forest_to_grassland', 100.0),
+                    limit_reforestation_to_released_ag_land=effective_cfg.get('limit_reforestation_to_released_ag_land', True),
+                    prevent_land_conversion_cycles=effective_cfg.get('prevent_land_conversion_cycles', True),
+                    reforestation_physical_cap_enabled=effective_cfg.get('reforestation_physical_cap_enabled', True),
+                    reforestation_max_forest_increase_ratio=effective_cfg.get('reforestation_max_forest_increase_ratio', 0.30),
+                    land_accounting_options=land_options,
+                    land_conversion_allocation_mode=effective_cfg.get('land_conversion_allocation_mode', 'priority_nonforest_pasture_forest'),
+                    land_conversion_priority_penalty_per_ha=effective_cfg.get('land_conversion_priority_penalty_per_ha', 1e6),
+                    land_priority_weight_grassland_to_cropland=effective_cfg.get('land_priority_weight_grassland_to_cropland', 1.0),
+                    land_priority_weight_forest_to_cropland=effective_cfg.get('land_priority_weight_forest_to_cropland', 100.0),
+                    land_priority_weight_forest_to_grassland=effective_cfg.get('land_priority_weight_forest_to_grassland', 100.0),
                     ruminant_intake_cap=scenario_ctx.get('ruminant_intake_cap', {}),  # Ruminant intake caps
                     # Population and income drivers
                     population_by_country_year=pop_map,
@@ -15069,28 +15658,28 @@ def _run_one_pipeline_impl(paths: DataPaths,
                     tax_unit_adder=tax_unit_adder if tax_unit_adder else None,
                     luc_opt_mode=luc_mode_local,
                     luc_params=luc_params,
-                    luc_shift_area_mode=CFG.get('luc_shift_area_mode', 'abs'),
+                    luc_shift_area_mode=effective_cfg.get('luc_shift_area_mode', 'abs'),
                     # Growth constraints
-                    max_growth_rate_per_period=CFG.get('max_growth_rate') if CFG.get('enable_growth_constraints', False) else None,
-                    max_decline_rate_per_period=CFG.get('max_decline_rate') if CFG.get('enable_growth_constraints', False) and CFG.get('enable_decline_constraint', False) else None,
+                    max_growth_rate_per_period=effective_cfg.get('max_growth_rate') if effective_cfg.get('enable_growth_constraints', False) else None,
+                    max_decline_rate_per_period=effective_cfg.get('max_decline_rate') if effective_cfg.get('enable_growth_constraints', False) and effective_cfg.get('enable_decline_constraint', False) else None,
                     hist_max_production=hist_max_production,
-                    max_iterations=CFG.get('grassland_max_iterations', 10),
-                    convergence_tolerance=CFG.get('grassland_convergence_tolerance', 0.01),
+                    max_iterations=effective_cfg.get('grassland_max_iterations', 10),
+                    convergence_tolerance=effective_cfg.get('grassland_convergence_tolerance', 0.01),
                     # Market imbalance limits
                     max_slack_rate=max_slack_rate,  # Shortage/surplus caps
                     max_shortage_slack_rate=max_shortage_slack_rate,
                     max_excess_slack_rate=max_excess_slack_rate,
                     slack_penalty=slack_penalty,
-                    land_soft_constraints_enabled=CFG.get('land_soft_constraints_enabled', False),
-                    land_slack_max_rate=CFG.get('land_soft_constraints_max_over_cap_rate', 0.0),
-                    land_slack_penalty=CFG.get('land_soft_constraints_penalty_per_ha', 0.0),
-                    land_delta_anchor_to_available_stock=CFG.get('land_delta_anchor_to_available_stock', False),
+                    land_soft_constraints_enabled=effective_cfg.get('land_soft_constraints_enabled', False),
+                    land_slack_max_rate=effective_cfg.get('land_soft_constraints_max_over_cap_rate', 0.0),
+                    land_slack_penalty=effective_cfg.get('land_soft_constraints_penalty_per_ha', 0.0),
+                    land_delta_anchor_to_available_stock=effective_cfg.get('land_delta_anchor_to_available_stock', False),
                     supply_curtailment_enabled=supply_curtailment_enabled_local,
                     supply_curtailment_penalty=supply_curtailment_penalty_local,
-                    zero_price_shutdown_enabled=bool(CFG.get('zero_price_shutdown_enabled', False)),
-                    zero_demand_production_shutdown=bool(CFG.get('zero_demand_production_shutdown', False)),
-                    cross_terms_top_n=CFG.get('cross_terms_top_n'),
-                    cross_terms_scale=CFG.get('cross_terms_scale'),
+                    zero_price_shutdown_enabled=bool(effective_cfg.get('zero_price_shutdown_enabled', False)),
+                    zero_demand_production_shutdown=bool(effective_cfg.get('zero_demand_production_shutdown', False)),
+                    cross_terms_top_n=effective_cfg.get('cross_terms_top_n'),
+                    cross_terms_scale=effective_cfg.get('cross_terms_scale'),
                     # Unit-cost method parameters
                     unit_cost_data=unit_cost_data,
                     baseline_scenario_result={'baseline_emissions': baseline_emissions} if baseline_emissions else None,
@@ -15100,13 +15689,13 @@ def _run_one_pipeline_impl(paths: DataPaths,
                     strategy_cost_regions=strategy_cost_regions,
                     cost_database_metadata=cost_database_metadata,
                     cost_strategy_metadata=cost_strategy_metadata,
-                    disable_production_cost_term=CFG.get('disable_production_cost_term', True),
-                    production_cost_weight=CFG.get('production_cost_weight', 1.0),
-                    demand_method=CFG.get('demand_method', 'elasticity'),
+                    disable_production_cost_term=effective_cfg.get('disable_production_cost_term', True),
+                    production_cost_weight=effective_cfg.get('production_cost_weight', 1.0),
+                    demand_method=effective_cfg.get('demand_method', 'elasticity'),
                     nutrition_profile_xlsx=nutrition_profile_xlsx,
                     nutrition_profile_sheet=nutrition_profile_sheet,
                     nutrition_use_baseyear_for_future=nutrition_use_baseyear_for_future,
-                    nutrition_band_epsilon=CFG.get('nutrition_band_epsilon', 0.1),
+                    nutrition_band_epsilon=effective_cfg.get('nutrition_band_epsilon', 0.1),
                     nutrition_feed_t_by_country_comm_year=nutrition_feed_for_profile,
                     nutrition_residual_demand_by_country_comm_year=nutrition_residual_demand_map_solver,
                     bioenergy_crop_demand_by_country_comm_year=bioenergy_crop_demand_map_solver,
@@ -15118,58 +15707,67 @@ def _run_one_pipeline_impl(paths: DataPaths,
                     feed_crop_link_mode=feed_mode,
                     feed_crop_link_base=feed_base,
                     feed_crop_link_coeff=feed_coef,
-                    feed_background_crop=(feed_background['crop'] if feed_link_mode=='dynamic_constraints' else None),
+                    feed_background_crop=feed_background['crop'],
                     feed_background_pasture=(feed_background['pasture'] if feed_link_mode!='off' else None),
                     feed_crop_link_livestock=feed_livestock,
                     feed_crop_link_override=feed_override,
                     feed_crop_link_credit=feed_credit,
-                    feed_requirement_scheme=CFG.get('feed_requirement_scheme'),
+                    feed_requirement_scheme=effective_cfg.get('feed_requirement_scheme'),
                     feed_conversion_multiplier=scenario_ctx.get(
                         'dm_conversion_multiplier', {}
                     ),
-                )
+                
+                response_options=response_options,
+            )
 
             if luc_opt_mode == 'iterative':
                 return solve_with_luc_iteration(
                     nodes=data.nodes,
                     commodities=commodities,
                     years=active_years,
-                    time_limit=300.0,
+                    time_limit=effective_cfg.get('linear_time_limit'),
+                    solver_budget=pipeline_linear_budget,
                     dict_v3_path=str(paths.dict_v3_path),
-                     output_dir=str(log_dir),
-                     gurobi_log_path=str(gurobi_log_path) if gurobi_log_path else None,
-                     solver_method=CFG.get('linear_solver_method'),
-                     solver_threads=CFG.get('linear_solver_threads'),
-                     use_relative_price=CFG.get('use_relative_price', False),
-                    relative_price_bounds=CFG.get('relative_price_bounds', (0.1, 10.0)),
-                    price_bounds_mode=CFG.get('price_bounds_mode', 'absolute'),
-                    price_bounds_p0_mult=CFG.get('price_bounds_p0_mult', (0.1, 10.0)),
-                    price_wedge_by_region_comm_year=CFG.get('price_wedge_by_region_comm_year'),
-                    price_wedge_by_region_comm=CFG.get('price_wedge_by_region_comm'),
-                    price_wedge_by_region=CFG.get('price_wedge_by_region'),
+                     output_dir=str(solver_log_dir),
+                     gurobi_log_path=str(solver_log_dir/Path(gurobi_log_path).name) if gurobi_log_path else None,
+                     solver_method=effective_cfg.get('linear_solver_method'),
+                     solver_threads=effective_cfg.get('linear_solver_threads'),
+                     use_relative_price=effective_cfg.get('use_relative_price', False),
+                    relative_price_bounds=effective_cfg.get('relative_price_bounds', (0.1, 10.0)),
+                    price_bounds_mode=effective_cfg.get('price_bounds_mode', 'absolute'),
+                    price_bounds_p0_mult=effective_cfg.get('price_bounds_p0_mult', (0.1, 10.0)),
+                    price_wedge_by_region_comm_year=effective_cfg.get('price_wedge_by_region_comm_year'),
+                    price_wedge_by_region_comm=effective_cfg.get('price_wedge_by_region_comm'),
+                    price_wedge_by_region=effective_cfg.get('price_wedge_by_region'),
                     market_clearing_mode=market_clearing_mode,
                     armington_sigma_by_comm=armington_sigma_by_comm,
+                    world_price_closure=world_price_closure,
+                    trade_export_source_reference_mode=trade_export_source_reference_mode,
+                    armington_source_sigma_by_comm=armington_source_sigma_by_comm,
                     trade_base_net_import=trade_base_net_import,
                     trade_base_volume=trade_base_volume,
+                    trade_observed_reference=trade_observed_reference,
+                    trade_future_import_share_floor=scenario_ctx.get("future_import_share_floor_by", {}),
+                    trade_export_capacity_additions=effective_cfg.get('trade_export_capacity_additions'),
                     trade_cap_region_volume=trade_cap_region_volume,
                     trade_cap_region_map=trade_cap_region_map,
                     armington_trade_scale=armington_trade_scale,
                     trade_cap_ratio=trade_cap_ratio_for_solver,
                     trade_cap_exempt_pairs=trade_cap_exempt_pairs,
-                    armington_trade_slack_penalty=CFG.get('armington_trade_slack_penalty'),
-                    qty_scale=CFG.get('qty_scale', 1.0),
-                    land_scale=CFG.get('land_scale', 1.0),
-                    forest_nonneg_ratio=CFG.get('forest_nonneg_ratio', 1.0),
-                    cropland_nonforest_expand_ratio=CFG.get('cropland_nonforest_expand_ratio', 1.0),
-                    pasture_nonforest_expand_ratio=CFG.get('pasture_nonforest_expand_ratio', 1.0),
+                    armington_trade_slack_penalty=effective_cfg.get('armington_trade_slack_penalty'),
+                    qty_scale=effective_cfg.get('qty_scale', 1.0),
+                    land_scale=effective_cfg.get('land_scale', 1.0),
+                    forest_nonneg_ratio=effective_cfg.get('forest_nonneg_ratio', 1.0),
+                    cropland_nonforest_expand_ratio=effective_cfg.get('cropland_nonforest_expand_ratio', 1.0),
+                    pasture_nonforest_expand_ratio=effective_cfg.get('pasture_nonforest_expand_ratio', 1.0),
                     nutrition_rhs=regional_nut_rhs if regional_nut_rhs else None,
                     nutrient_per_unit_by_comm=nutrient_map if len(nutrient_map) else None,
                     land_area_limits=regional_land_limits if regional_land_limits else None,
                     grass_area_by_region_year=regional_grass_area if regional_grass_area else None,
                     forest_area_by_region_year=forest_target_area_for_solver,
-                    forest_global_target_slack_enabled=bool(CFG.get('forest_global_target_slack_enabled', False)),
-                    forest_global_target_slack_penalty=CFG.get('forest_global_target_slack_penalty'),
-                    forest_global_target_slack_max_rate=CFG.get('forest_global_target_slack_max_rate'),
+                    forest_global_target_slack_enabled=bool(effective_cfg.get('forest_global_target_slack_enabled', False)),
+                    forest_global_target_slack_penalty=effective_cfg.get('forest_global_target_slack_penalty'),
+                    forest_global_target_slack_max_rate=effective_cfg.get('forest_global_target_slack_max_rate'),
                     base_cropland_by_region=base_cropland_by_region if base_cropland_by_region else None,
                     base_grassland_by_region=base_grass_by_region if base_grass_by_region else None,
                     base_forest_by_region=base_forest_by_region if base_forest_by_region else None,
@@ -15177,26 +15775,27 @@ def _run_one_pipeline_impl(paths: DataPaths,
                     background_forest_to_grassland_by_region_year=background_forest_to_grassland_by_region_year or None,
                     background_cropland_to_forest_by_region_year=background_cropland_to_forest_by_region_year or None,
                     background_grassland_to_forest_by_region_year=background_grassland_to_forest_by_region_year or None,
-                    land_demand_calibration_mode=CFG.get('land_demand_calibration_mode', 'none'),
+                    land_demand_calibration_mode=effective_cfg.get('land_demand_calibration_mode', 'none'),
                     yield_by_region_comm_year=solver_yield_by_region_comm_year if solver_yield_by_region_comm_year else None,
                     yield_t_per_ha_default=LUCConfig().yield_t_per_ha_default,
                     grassland_method=grassland_method,
-                    grassland_conversion_penalty=CFG.get('grassland_conversion_penalty', 0.0),
-                    grassland_to_cropland_cost_mode=CFG.get(
+                    grassland_conversion_penalty=effective_cfg.get('grassland_conversion_penalty', 0.0),
+                    grassland_to_cropland_cost_mode=effective_cfg.get(
                         'pasture_to_cropland_cost_mode',
-                        CFG.get('grassland_to_cropland_cost_mode', 'per_ha_cost'),
+                        effective_cfg.get('grassland_to_cropland_cost_mode', 'per_ha_cost'),
                     ),
-                    cropland_to_grassland_penalty=CFG.get('cropland_to_grassland_penalty', 0.0),
+                    cropland_to_grassland_penalty=effective_cfg.get('cropland_to_grassland_penalty', 0.0),
                     luc_direct_carbon_price=luc_direct_carbon_price_effective,
-                    limit_reforestation_to_released_ag_land=CFG.get('limit_reforestation_to_released_ag_land', True),
-                    prevent_land_conversion_cycles=CFG.get('prevent_land_conversion_cycles', True),
-                    reforestation_physical_cap_enabled=CFG.get('reforestation_physical_cap_enabled', True),
-                    reforestation_max_forest_increase_ratio=CFG.get('reforestation_max_forest_increase_ratio', 0.30),
-                    land_conversion_allocation_mode=CFG.get('land_conversion_allocation_mode', 'priority_nonforest_pasture_forest'),
-                    land_conversion_priority_penalty_per_ha=CFG.get('land_conversion_priority_penalty_per_ha', 1e6),
-                    land_priority_weight_grassland_to_cropland=CFG.get('land_priority_weight_grassland_to_cropland', 1.0),
-                    land_priority_weight_forest_to_cropland=CFG.get('land_priority_weight_forest_to_cropland', 100.0),
-                    land_priority_weight_forest_to_grassland=CFG.get('land_priority_weight_forest_to_grassland', 100.0),
+                    limit_reforestation_to_released_ag_land=effective_cfg.get('limit_reforestation_to_released_ag_land', True),
+                    prevent_land_conversion_cycles=effective_cfg.get('prevent_land_conversion_cycles', True),
+                    reforestation_physical_cap_enabled=effective_cfg.get('reforestation_physical_cap_enabled', True),
+                    reforestation_max_forest_increase_ratio=effective_cfg.get('reforestation_max_forest_increase_ratio', 0.30),
+                    land_accounting_options=land_options,
+                    land_conversion_allocation_mode=effective_cfg.get('land_conversion_allocation_mode', 'priority_nonforest_pasture_forest'),
+                    land_conversion_priority_penalty_per_ha=effective_cfg.get('land_conversion_priority_penalty_per_ha', 1e6),
+                    land_priority_weight_grassland_to_cropland=effective_cfg.get('land_priority_weight_grassland_to_cropland', 1.0),
+                    land_priority_weight_forest_to_cropland=effective_cfg.get('land_priority_weight_forest_to_cropland', 100.0),
+                    land_priority_weight_forest_to_grassland=effective_cfg.get('land_priority_weight_forest_to_grassland', 100.0),
                     ruminant_intake_cap=scenario_ctx.get('ruminant_intake_cap', {}),
                     # Population and income drivers
                     population_by_country_year=pop_map,
@@ -15206,29 +15805,29 @@ def _run_one_pipeline_impl(paths: DataPaths,
                     land_carbon_price_by_year=scenario_ctx.get('land_carbon_price_by_year', {}) if scenario_ctx else {},
                     tax_unit_adder=tax_unit_adder if tax_unit_adder else None,
                     # Growth constraints
-                    max_growth_rate_per_period=CFG.get('max_growth_rate') if CFG.get('enable_growth_constraints', False) else None,
-                    max_decline_rate_per_period=CFG.get('max_decline_rate') if CFG.get('enable_growth_constraints', False) and CFG.get('enable_decline_constraint', False) else None,
+                    max_growth_rate_per_period=effective_cfg.get('max_growth_rate') if effective_cfg.get('enable_growth_constraints', False) else None,
+                    max_decline_rate_per_period=effective_cfg.get('max_decline_rate') if effective_cfg.get('enable_growth_constraints', False) and effective_cfg.get('enable_decline_constraint', False) else None,
                     hist_max_production=hist_max_production,
-                    max_iterations=CFG.get('luc_iter_max', 5),
-                    convergence_tolerance=CFG.get('luc_iter_tol', 0.01),
+                    max_iterations=effective_cfg.get('luc_iter_max', 5),
+                    convergence_tolerance=effective_cfg.get('luc_iter_tol', 0.01),
                     luc_params=luc_params,
-                    luc_shift_area_mode=CFG.get('luc_shift_area_mode', 'abs'),
+                    luc_shift_area_mode=effective_cfg.get('luc_shift_area_mode', 'abs'),
                     # Market imbalance limits
                     max_slack_rate=max_slack_rate,
                     max_shortage_slack_rate=max_shortage_slack_rate,
                     max_excess_slack_rate=max_excess_slack_rate,
                     slack_penalty=slack_penalty,
-                    land_soft_constraints_enabled=CFG.get('land_soft_constraints_enabled', False),
-                    land_slack_max_rate=CFG.get('land_soft_constraints_max_over_cap_rate', 0.0),
-                    land_slack_penalty=CFG.get('land_soft_constraints_penalty_per_ha', 0.0),
-                    land_delta_anchor_to_available_stock=CFG.get('land_delta_anchor_to_available_stock', False),
+                    land_soft_constraints_enabled=effective_cfg.get('land_soft_constraints_enabled', False),
+                    land_slack_max_rate=effective_cfg.get('land_soft_constraints_max_over_cap_rate', 0.0),
+                    land_slack_penalty=effective_cfg.get('land_soft_constraints_penalty_per_ha', 0.0),
+                    land_delta_anchor_to_available_stock=effective_cfg.get('land_delta_anchor_to_available_stock', False),
                     supply_curtailment_enabled=supply_curtailment_enabled_local,
                     supply_curtailment_penalty=supply_curtailment_penalty_local,
-                    zero_price_shutdown_enabled=bool(CFG.get('zero_price_shutdown_enabled', False)),
-                    zero_demand_production_shutdown=bool(CFG.get('zero_demand_production_shutdown', False)),
-                    cross_terms_top_n=CFG.get('cross_terms_top_n'),
-                    cross_terms_scale=CFG.get('cross_terms_scale'),
-                    exclude_commodities=CFG.get('exclude_commodities'),
+                    zero_price_shutdown_enabled=bool(effective_cfg.get('zero_price_shutdown_enabled', False)),
+                    zero_demand_production_shutdown=bool(effective_cfg.get('zero_demand_production_shutdown', False)),
+                    cross_terms_top_n=effective_cfg.get('cross_terms_top_n'),
+                    cross_terms_scale=effective_cfg.get('cross_terms_scale'),
+                    exclude_commodities=effective_cfg.get('exclude_commodities'),
                     # Unit-cost method parameters
                     unit_cost_data=unit_cost_data,
                     baseline_scenario_result={'baseline_emissions': baseline_emissions} if baseline_emissions else None,
@@ -15238,13 +15837,13 @@ def _run_one_pipeline_impl(paths: DataPaths,
                     strategy_cost_regions=strategy_cost_regions,
                     cost_database_metadata=cost_database_metadata,
                     cost_strategy_metadata=cost_strategy_metadata,
-                    disable_production_cost_term=CFG.get('disable_production_cost_term', True),
-                    production_cost_weight=CFG.get('production_cost_weight', 1.0),
-                    demand_method=CFG.get('demand_method', 'elasticity'),
+                    disable_production_cost_term=effective_cfg.get('disable_production_cost_term', True),
+                    production_cost_weight=effective_cfg.get('production_cost_weight', 1.0),
+                    demand_method=effective_cfg.get('demand_method', 'elasticity'),
                     nutrition_profile_xlsx=nutrition_profile_xlsx,
                     nutrition_profile_sheet=nutrition_profile_sheet,
                     nutrition_use_baseyear_for_future=nutrition_use_baseyear_for_future,
-                    nutrition_band_epsilon=CFG.get('nutrition_band_epsilon', 0.1),
+                    nutrition_band_epsilon=effective_cfg.get('nutrition_band_epsilon', 0.1),
                     nutrition_feed_t_by_country_comm_year=nutrition_feed_for_profile,
                     nutrition_residual_demand_by_country_comm_year=nutrition_residual_demand_map_solver,
                     bioenergy_crop_demand_by_country_comm_year=bioenergy_crop_demand_map_solver,
@@ -15256,54 +15855,63 @@ def _run_one_pipeline_impl(paths: DataPaths,
                     feed_crop_link_mode=feed_mode,
                     feed_crop_link_base=feed_base,
                     feed_crop_link_coeff=feed_coef,
-                    feed_background_crop=(feed_background['crop'] if feed_link_mode=='dynamic_constraints' else None),
+                    feed_background_crop=feed_background['crop'],
                     feed_background_pasture=(feed_background['pasture'] if feed_link_mode!='off' else None),
                     feed_crop_link_livestock=feed_livestock,
                     feed_crop_link_override=feed_override,
                     feed_crop_link_credit=feed_credit,
-                )
+                
+                response_options=response_options,
+            )
 
             return solve_linear_regional(
                 nodes=data.nodes,
                 commodities=commodities,
                 years=active_years,
-                time_limit=300.0,
+                time_limit=effective_cfg.get('linear_time_limit'),
+                    solver_budget=pipeline_linear_budget,
                 dict_v3_path=str(paths.dict_v3_path),
-                output_dir=str(log_dir),  # Write IIS files to the Log directory.
-                gurobi_log_path=str(gurobi_log_path) if gurobi_log_path else None,
-                solver_method=CFG.get('linear_solver_method'),
-                solver_threads=CFG.get('linear_solver_threads'),
-                use_relative_price=CFG.get('use_relative_price', False),
-                relative_price_bounds=CFG.get('relative_price_bounds', (0.1, 10.0)),
-                price_bounds_mode=CFG.get('price_bounds_mode', 'absolute'),
-                price_bounds_p0_mult=CFG.get('price_bounds_p0_mult', (0.1, 10.0)),
-                price_wedge_by_region_comm_year=CFG.get('price_wedge_by_region_comm_year'),
-                price_wedge_by_region_comm=CFG.get('price_wedge_by_region_comm'),
-                price_wedge_by_region=CFG.get('price_wedge_by_region'),
+                output_dir=str(solver_log_dir),  # Write IIS files to the Log directory.
+                gurobi_log_path=str(solver_log_dir/Path(gurobi_log_path).name) if gurobi_log_path else None,
+                solver_method=effective_cfg.get('linear_solver_method'),
+                solver_threads=effective_cfg.get('linear_solver_threads'),
+                use_relative_price=effective_cfg.get('use_relative_price', False),
+                relative_price_bounds=effective_cfg.get('relative_price_bounds', (0.1, 10.0)),
+                price_bounds_mode=effective_cfg.get('price_bounds_mode', 'absolute'),
+                price_bounds_p0_mult=effective_cfg.get('price_bounds_p0_mult', (0.1, 10.0)),
+                price_wedge_by_region_comm_year=effective_cfg.get('price_wedge_by_region_comm_year'),
+                price_wedge_by_region_comm=effective_cfg.get('price_wedge_by_region_comm'),
+                price_wedge_by_region=effective_cfg.get('price_wedge_by_region'),
                 market_clearing_mode=market_clearing_mode,
                 armington_sigma_by_comm=armington_sigma_by_comm,
+                world_price_closure=world_price_closure,
+                trade_export_source_reference_mode=trade_export_source_reference_mode,
+                armington_source_sigma_by_comm=armington_source_sigma_by_comm,
                 trade_base_net_import=trade_base_net_import,
                 trade_base_volume=trade_base_volume,
+                trade_observed_reference=trade_observed_reference,
+                trade_future_import_share_floor=scenario_ctx.get("future_import_share_floor_by", {}),
+                trade_export_capacity_additions=effective_cfg.get('trade_export_capacity_additions'),
                 trade_cap_region_volume=trade_cap_region_volume,
                 trade_cap_region_map=trade_cap_region_map,
                 armington_trade_scale=armington_trade_scale,
                 trade_cap_ratio=trade_cap_ratio_for_solver,
                 trade_cap_exempt_pairs=trade_cap_exempt_pairs,
-                armington_trade_slack_penalty=CFG.get('armington_trade_slack_penalty'),
-                qty_scale=CFG.get('qty_scale', 1.0),
-                land_scale=CFG.get('land_scale', 1.0),
-                forest_nonneg_ratio=CFG.get('forest_nonneg_ratio', 1.0),
-                cropland_nonforest_expand_ratio=CFG.get('cropland_nonforest_expand_ratio', 1.0),
-                pasture_nonforest_expand_ratio=CFG.get('pasture_nonforest_expand_ratio', 1.0),
+                armington_trade_slack_penalty=effective_cfg.get('armington_trade_slack_penalty'),
+                qty_scale=effective_cfg.get('qty_scale', 1.0),
+                land_scale=effective_cfg.get('land_scale', 1.0),
+                forest_nonneg_ratio=effective_cfg.get('forest_nonneg_ratio', 1.0),
+                cropland_nonforest_expand_ratio=effective_cfg.get('cropland_nonforest_expand_ratio', 1.0),
+                pasture_nonforest_expand_ratio=effective_cfg.get('pasture_nonforest_expand_ratio', 1.0),
                 # Constraints using regional data
                 nutrition_rhs=regional_nut_rhs if regional_nut_rhs else None,  # Regional nutrition constraints
                 nutrient_per_unit_by_comm=nutrient_map if len(nutrient_map) else None,
                 land_area_limits=regional_land_limits if regional_land_limits else None,  # Regional land constraints
                 grass_area_by_region_year=regional_grass_area if regional_grass_area else None,  # Regional grassland area
                 forest_area_by_region_year=forest_target_area_for_solver,
-                forest_global_target_slack_enabled=bool(CFG.get('forest_global_target_slack_enabled', False)),
-                forest_global_target_slack_penalty=CFG.get('forest_global_target_slack_penalty'),
-                forest_global_target_slack_max_rate=CFG.get('forest_global_target_slack_max_rate'),
+                forest_global_target_slack_enabled=bool(effective_cfg.get('forest_global_target_slack_enabled', False)),
+                forest_global_target_slack_penalty=effective_cfg.get('forest_global_target_slack_penalty'),
+                forest_global_target_slack_max_rate=effective_cfg.get('forest_global_target_slack_max_rate'),
                 base_cropland_by_region=base_cropland_by_region if base_cropland_by_region else None,
                 base_grassland_by_region=base_grass_by_region if base_grass_by_region else None,
                 base_forest_by_region=base_forest_by_region if base_forest_by_region else None,
@@ -15311,26 +15919,27 @@ def _run_one_pipeline_impl(paths: DataPaths,
                 background_forest_to_grassland_by_region_year=background_forest_to_grassland_by_region_year or None,
                 background_cropland_to_forest_by_region_year=background_cropland_to_forest_by_region_year or None,
                 background_grassland_to_forest_by_region_year=background_grassland_to_forest_by_region_year or None,
-                land_demand_calibration_mode=CFG.get('land_demand_calibration_mode', 'none'),
+                land_demand_calibration_mode=effective_cfg.get('land_demand_calibration_mode', 'none'),
                 yield_by_region_comm_year=solver_yield_by_region_comm_year if solver_yield_by_region_comm_year else None,
                 yield_t_per_ha_default=LUCConfig().yield_t_per_ha_default,
                 grassland_method=grassland_method,  # Grassland method: dynamic or static
-                grassland_conversion_penalty=CFG.get('grassland_conversion_penalty', 0.0),
-                grassland_to_cropland_cost_mode=CFG.get(
+                grassland_conversion_penalty=effective_cfg.get('grassland_conversion_penalty', 0.0),
+                grassland_to_cropland_cost_mode=effective_cfg.get(
                     'pasture_to_cropland_cost_mode',
-                    CFG.get('grassland_to_cropland_cost_mode', 'per_ha_cost'),
+                    effective_cfg.get('grassland_to_cropland_cost_mode', 'per_ha_cost'),
                 ),
-                cropland_to_grassland_penalty=CFG.get('cropland_to_grassland_penalty', 0.0),
+                cropland_to_grassland_penalty=effective_cfg.get('cropland_to_grassland_penalty', 0.0),
                 luc_direct_carbon_price=luc_direct_carbon_price_effective,
-                limit_reforestation_to_released_ag_land=CFG.get('limit_reforestation_to_released_ag_land', True),
-                prevent_land_conversion_cycles=CFG.get('prevent_land_conversion_cycles', True),
-                reforestation_physical_cap_enabled=CFG.get('reforestation_physical_cap_enabled', True),
-                reforestation_max_forest_increase_ratio=CFG.get('reforestation_max_forest_increase_ratio', 0.30),
-                land_conversion_allocation_mode=CFG.get('land_conversion_allocation_mode', 'priority_nonforest_pasture_forest'),
-                land_conversion_priority_penalty_per_ha=CFG.get('land_conversion_priority_penalty_per_ha', 1e6),
-                land_priority_weight_grassland_to_cropland=CFG.get('land_priority_weight_grassland_to_cropland', 1.0),
-                land_priority_weight_forest_to_cropland=CFG.get('land_priority_weight_forest_to_cropland', 100.0),
-                land_priority_weight_forest_to_grassland=CFG.get('land_priority_weight_forest_to_grassland', 100.0),
+                limit_reforestation_to_released_ag_land=effective_cfg.get('limit_reforestation_to_released_ag_land', True),
+                prevent_land_conversion_cycles=effective_cfg.get('prevent_land_conversion_cycles', True),
+                reforestation_physical_cap_enabled=effective_cfg.get('reforestation_physical_cap_enabled', True),
+                reforestation_max_forest_increase_ratio=effective_cfg.get('reforestation_max_forest_increase_ratio', 0.30),
+                land_accounting_options=land_options,
+                land_conversion_allocation_mode=effective_cfg.get('land_conversion_allocation_mode', 'priority_nonforest_pasture_forest'),
+                land_conversion_priority_penalty_per_ha=effective_cfg.get('land_conversion_priority_penalty_per_ha', 1e6),
+                land_priority_weight_grassland_to_cropland=effective_cfg.get('land_priority_weight_grassland_to_cropland', 1.0),
+                land_priority_weight_forest_to_cropland=effective_cfg.get('land_priority_weight_forest_to_cropland', 100.0),
+                land_priority_weight_forest_to_grassland=effective_cfg.get('land_priority_weight_forest_to_grassland', 100.0),
                 ruminant_intake_cap=scenario_ctx.get('ruminant_intake_cap', {}),  # Ruminant intake caps
                 # Population and income drivers
                 population_by_country_year=pop_map,
@@ -15341,30 +15950,30 @@ def _run_one_pipeline_impl(paths: DataPaths,
                 tax_unit_adder=tax_unit_adder if tax_unit_adder else None,
                 luc_opt_mode=luc_opt_mode,
                 luc_params=luc_params,
-                luc_shift_area_mode=CFG.get('luc_shift_area_mode', 'abs'),
+                luc_shift_area_mode=effective_cfg.get('luc_shift_area_mode', 'abs'),
                 # Growth constraints
-                max_growth_rate_per_period=CFG.get('max_growth_rate') if CFG.get('enable_growth_constraints', False) else None,
-                max_decline_rate_per_period=CFG.get('max_decline_rate') if CFG.get('enable_growth_constraints', False) and CFG.get('enable_decline_constraint', False) else None,
+                max_growth_rate_per_period=effective_cfg.get('max_growth_rate') if effective_cfg.get('enable_growth_constraints', False) else None,
+                max_decline_rate_per_period=effective_cfg.get('max_decline_rate') if effective_cfg.get('enable_growth_constraints', False) and effective_cfg.get('enable_decline_constraint', False) else None,
                 hist_max_production=hist_max_production,
-                future_last_only=CFG.get('future_last_only', True),
-                hist_max_small_prod_exempt_t=CFG.get('hist_max_small_prod_exempt_t'),
-                hist_max_small_prod_floor_t=CFG.get('hist_max_small_prod_floor_t'),
+                future_last_only=effective_cfg.get('future_last_only', True),
+                hist_max_small_prod_exempt_t=effective_cfg.get('hist_max_small_prod_exempt_t'),
+                hist_max_small_prod_floor_t=effective_cfg.get('hist_max_small_prod_floor_t'),
                 # Market imbalance limits
                 max_slack_rate=max_slack_rate,  # Shortage/surplus caps
                 max_shortage_slack_rate=max_shortage_slack_rate,
                 max_excess_slack_rate=max_excess_slack_rate,
                 slack_penalty=slack_penalty,
-                land_soft_constraints_enabled=CFG.get('land_soft_constraints_enabled', False),
-                land_slack_max_rate=CFG.get('land_soft_constraints_max_over_cap_rate', 0.0),
-                land_slack_penalty=CFG.get('land_soft_constraints_penalty_per_ha', 0.0),
-                land_delta_anchor_to_available_stock=CFG.get('land_delta_anchor_to_available_stock', False),
+                land_soft_constraints_enabled=effective_cfg.get('land_soft_constraints_enabled', False),
+                land_slack_max_rate=effective_cfg.get('land_soft_constraints_max_over_cap_rate', 0.0),
+                land_slack_penalty=effective_cfg.get('land_soft_constraints_penalty_per_ha', 0.0),
+                land_delta_anchor_to_available_stock=effective_cfg.get('land_delta_anchor_to_available_stock', False),
                 supply_curtailment_enabled=supply_curtailment_enabled_local,
                 supply_curtailment_penalty=supply_curtailment_penalty_local,
-                zero_price_shutdown_enabled=bool(CFG.get('zero_price_shutdown_enabled', False)),
-                zero_demand_production_shutdown=bool(CFG.get('zero_demand_production_shutdown', False)),
-                cross_terms_top_n=CFG.get('cross_terms_top_n'),
-                cross_terms_scale=CFG.get('cross_terms_scale'),
-                exclude_commodities=CFG.get('exclude_commodities'),
+                zero_price_shutdown_enabled=bool(effective_cfg.get('zero_price_shutdown_enabled', False)),
+                zero_demand_production_shutdown=bool(effective_cfg.get('zero_demand_production_shutdown', False)),
+                cross_terms_top_n=effective_cfg.get('cross_terms_top_n'),
+                cross_terms_scale=effective_cfg.get('cross_terms_scale'),
+                exclude_commodities=effective_cfg.get('exclude_commodities'),
                 # Unit-cost method parameters
                 unit_cost_data=unit_cost_data,
                 baseline_scenario_result={'baseline_emissions': baseline_emissions} if baseline_emissions else None,
@@ -15374,13 +15983,13 @@ def _run_one_pipeline_impl(paths: DataPaths,
                 strategy_cost_regions=strategy_cost_regions,
                 cost_database_metadata=cost_database_metadata,
                 cost_strategy_metadata=cost_strategy_metadata,
-                disable_production_cost_term=CFG.get('disable_production_cost_term', True),
-                production_cost_weight=CFG.get('production_cost_weight', 1.0),
-                demand_method=CFG.get('demand_method', 'elasticity'),
+                disable_production_cost_term=effective_cfg.get('disable_production_cost_term', True),
+                production_cost_weight=effective_cfg.get('production_cost_weight', 1.0),
+                demand_method=effective_cfg.get('demand_method', 'elasticity'),
                 nutrition_profile_xlsx=nutrition_profile_xlsx,
                 nutrition_profile_sheet=nutrition_profile_sheet,
                 nutrition_use_baseyear_for_future=nutrition_use_baseyear_for_future,
-                nutrition_band_epsilon=CFG.get('nutrition_band_epsilon', 0.1),
+                nutrition_band_epsilon=effective_cfg.get('nutrition_band_epsilon', 0.1),
                 nutrition_feed_t_by_country_comm_year=nutrition_feed_for_profile,
                 nutrition_residual_demand_by_country_comm_year=nutrition_residual_demand_map_solver,
                 bioenergy_crop_demand_by_country_comm_year=bioenergy_crop_demand_map_solver,
@@ -15389,18 +15998,20 @@ def _run_one_pipeline_impl(paths: DataPaths,
                 losses_ratio_by=scenario_ctx.get('losses_ratio_by', {}) if scenario_ctx else {},
                 post_solve_violation_tol=post_solve_violation_tol,
                 post_solve_violation_top_n=post_solve_violation_top_n,
-                enable_infeasible_iis=CFG.get('linear_enable_infeasible_iis', True),
-                enable_violation_iis=CFG.get('linear_enable_violation_iis', True),
-                enable_output_diagnostics=CFG.get('linear_enable_output_diagnostics', False),
-                enable_verbose_logging=CFG.get('linear_enable_verbose_logging', True),
+                enable_infeasible_iis=effective_cfg.get('linear_enable_infeasible_iis', True),
+                enable_violation_iis=effective_cfg.get('linear_enable_violation_iis', True),
+                enable_output_diagnostics=effective_cfg.get('linear_enable_output_diagnostics', False),
+                enable_verbose_logging=effective_cfg.get('linear_enable_verbose_logging', True),
                 feed_crop_link_mode=feed_mode,
                 feed_crop_link_base=feed_base,
                 feed_crop_link_coeff=feed_coef,
-                    feed_background_crop=(feed_background['crop'] if feed_link_mode=='dynamic_constraints' else None),
+                    feed_background_crop=feed_background['crop'],
                     feed_background_pasture=(feed_background['pasture'] if feed_link_mode!='off' else None),
                 feed_crop_link_livestock=feed_livestock,
                 feed_crop_link_override=feed_override,
                 feed_crop_link_credit=feed_credit,
+            
+                response_options=response_options,
             )
 
         def _seed_feed_override(base_map: Dict[Tuple[str, str, int], float]) -> Dict[Tuple[str, str, int], float]:
@@ -15469,8 +16080,8 @@ def _run_one_pipeline_impl(paths: DataPaths,
             feed_override_map_country = _seed_feed_override(
                 scenario_seed_country or feed_link_base_map_country
             )
-            max_iter = int(CFG.get('feed_crop_link_max_iter', 5) or 5)
-            tol = float(CFG.get('feed_crop_link_tol', 0.01) or 0.01)
+            max_iter = int(effective_cfg.get('feed_crop_link_max_iter', 5) or 5)
+            tol = float(effective_cfg.get('feed_crop_link_tol', 0.01) or 0.01)
             for iter_idx in range(1, max_iter + 1):
                 _log_step(f"[FEED-LINK] iterative solve {iter_idx}/{max_iter}")
                 nutrition_feed_t_map_iter = _build_nutrition_feed_map_from_dict(
@@ -15495,6 +16106,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
                     scenario_params=scenario_ctx,
                     dict_v3_path=str(paths.dict_v3_path),
                     log_fn=_log_step,
+                    runtime_cfg=effective_cfg,
                 )
                 feed_override_new_country = {
                     k: v for k, v in feed_override_new_country.items()
@@ -15520,14 +16132,33 @@ def _run_one_pipeline_impl(paths: DataPaths,
                     break
             if linear_result.get('status') == 2:
                 linear_result['feed_iter_history'] = feed_iter_history
+        elif (response_options.residue_feed_policy=='domestic_first' and feed_link_mode=='dynamic_constraints'
+              and verified_bundle.future_recipe is None and not land_options['nonmarket_feed'].get('processing_feed')):
+            from residue_feed_matching import REFERENCE_SHA256, load_reference, solve_with_feed_matching
+            match_accounts=load_reference(REFERENCE_SHA256,verified_bundle.fingerprint['files']['feed_sources.csv'])
+            original_contract=land_options['nonmarket_feed']
+            original_contract['match_residues']=True
+            original_contract['residue_feed_price_basis'] = response_options.residue_feed_price_basis
+            original_contract['ration_purchase_candidates'] = sorted({
+                (country, crop) for (country, _), herd in match_accounts.items()
+                for crop, _, _ in herd['crops']
+            })
+            def solve_ration(contract, crop_coefficients, crop_background, directory):
+                nonlocal feed_link_coef_map
+                land_options['nonmarket_feed']=contract
+                feed_link_coef_map=crop_coefficients
+                feed_background['crop']=crop_background
+                return _solve_linear_once(None,nutrition_feed_t_map_base,directory)
+            linear_result,_,_,_=solve_with_feed_matching(solve_ration,original_contract,feed_link_coef_map,
+                feed_background['crop'],match_accounts,outdir/'residue_feed_matching',log_dir)
         else:
             linear_result = _solve_linear_once(None, nutrition_feed_t_map_base)
 
         solve_status = linear_result['status']
-        _log_step(f"线性模型求解完成，状态={solve_status}")
-        _log_step(f"[诊断] linear_result keys: {list(linear_result.keys())}")
-        _log_step(f"[诊断] solve_status == 2? {solve_status == 2}")
-        _log_step(f"[诊断] solve_status type: {type(solve_status)}")
+        _log_step(f"Linear model solve complete, status={solve_status}")
+        _log_step(f"[Diag] linear_result keys: {list(linear_result.keys())}")
+        _log_step(f"[Diag] solve_status == 2? {solve_status == 2}")
+        _log_step(f"[Diag] solve_status type: {type(solve_status)}")
         
         # Disaggregate regional results to countries and apply them to nodes.
         if solve_status == 2:  # OPTIMAL
@@ -15552,14 +16183,8 @@ def _run_one_pipeline_impl(paths: DataPaths,
             # Seed remains an 'other use' in reporting, but was removed from the
             # fixed residual before optimization. Add the solved seed exactly
             # once here so it cannot be reported as human food/calories.
-            country_seed={}
-            for node in data.nodes:
-                key=(str(node.country),str(node.commodity),int(node.year))
-                if key[2] <= int(cfg.years_hist_end):
-                    continue
-                coefficient=float((node.meta or {}).get('seed_coefficient',0.))
-                if coefficient>0:
-                    country_seed[key]=coefficient*float(country_result.get('Qs',{}).get(key,0.))
+            from human_food_reporting import country_seed_demand
+            country_seed=country_seed_demand(data.nodes,country_result,int(cfg.years_hist_end))
             country_result['seed_demand']=country_seed
             residual_with_seed=dict(nutrition_residual_demand_map_country or {})
             for key,value in country_seed.items():
@@ -15572,21 +16197,29 @@ def _run_one_pipeline_impl(paths: DataPaths,
                 # Report background shares using total DM before crop/grass split.
                 from feed_product_accounts import parameter_value, intensity_multiplier
                 dm_rows=[]
+                future_dm_totals = {int(year): frame.set_index(['country','livestock_commodity']).to_dict('index')
+                    for year, frame in feed_background.get('future_reference_totals', {}).items()}
                 for row in feed_background['reference_totals'].itertuples(index=False):
                     for year in active_years:
                         if int(year)<=int(cfg.years_hist_end):
                             continue
                         key=(str(row.country),str(row.livestock_commodity),int(year))
+                        future_dm = future_dm_totals.get(int(year), {}).get((row.country,row.livestock_commodity))
+                        simulated_dm = row.simulated_feed_dm_kg if future_dm is None else future_dm['simulated_feed_dm_kg']
                         intake=parameter_value(scenario_ctx.get('dm_conversion_multiplier',{}),*key)
                         productivity=parameter_value(scenario_ctx.get('yield_multiplier',{}),*key)
                         if row.background_herd:
                             mult=intake if scenario_ctx.get('feed_multiplier_basis','per_head')=='per_head' else 1.
-                            amount=row.dm_total_kg/1000.*mult/cfg.feed_efficiency
+                            amount=simulated_dm/1000.*mult/cfg.feed_efficiency
                         else:
                             mult=intensity_multiplier(intake,productivity,basis=scenario_ctx.get('feed_multiplier_basis','per_head'))
-                            amount=row.dm_total_kg/1000./row.production_t*float(country_result.get('Qs',{}).get(key,0.))*mult/cfg.feed_efficiency
+                            amount=simulated_dm/1000./row.production_t*float(country_result.get('Qs',{}).get(key,0.))*mult/cfg.feed_efficiency
+                        if linear_result.get('residue_feed_plan'):
+                            adjustment=linear_result['residue_feed_plan'].dm_change.get(key,0.)
+                            if adjustment:
+                                amount+=adjustment*(1. if row.background_herd else float(country_result['Qs'][key]))
                         dm_rows.append(dict(country=key[0],livestock_commodity=key[1],year=key[2],
-                                            total_dm_t=amount,background_herd=bool(row.background_herd)))
+                                            total_dm_t=amount,industrial_2020_reference_dm_t=row.industrial_reference_dm_kg/1000.,background_herd=bool(row.background_herd)))
                 dm_result=pd.DataFrame(dm_rows)
                 dm_result.to_csv(outdir/'feed_dm_by_livestock_result.csv',index=False)
                 feed_flow_rows=[]
@@ -15595,20 +16228,41 @@ def _run_one_pipeline_impl(paths: DataPaths,
                     output=float(solved_supply.get((r,l,t),0.))
                     feed_flow_rows.append(dict(region=r,feed_commodity=c,livestock_commodity=l,
                         year=t,production_t=output,feed_coefficient=coefficient,feed_t=coefficient*output,
-                        background_herd=False))
+                        background_herd=False,feed_scope='product_dmi'))
                 for (r,c,t),amount in feed_background['crop'].items():
+                    fixed=feed_background['fixed_reference_crop'].get((r,c,t),0.)
                     feed_flow_rows.append(dict(region=r,feed_commodity=c,livestock_commodity='BACKGROUND_TOTAL',
-                        year=t,production_t=0.,feed_coefficient=np.nan,feed_t=amount,background_herd=True))
+                        year=t,production_t=0.,feed_coefficient=np.nan,feed_t=amount-fixed,
+                        background_herd=True,feed_scope='background_herd_dmi'))
+                for (r,c,t),amount in feed_background['fixed_reference_crop'].items():
+                    feed_flow_rows.append(dict(region=r,feed_commodity=c,livestock_commodity='FIXED_FBS_OUTSIDE_DMI',
+                        year=t,production_t=0.,feed_coefficient=np.nan,feed_t=amount,
+                        background_herd=False,feed_scope='fixed_fbs_outside_dmi'))
+                if linear_result.get('processing_feed_allocation'):
+                    feed_flow_rows=[x for x in feed_flow_rows if x['feed_scope']=='fixed_fbs_outside_dmi']
+                    for x in linear_result['processing_feed_allocation']:
+                        if x['source_kind']!='commodity_feed':continue
+                        feed_flow_rows.append(dict(region=x['country'],feed_commodity=x['feed_commodity'],
+                            livestock_commodity=x['livestock_commodity'],year=x['year'],
+                            production_t=float(solved_supply.get((x['country'],x['livestock_commodity'],x['year']),0.)),
+                            feed_coefficient=np.nan,feed_t=x['feed_t'],background_herd=x['background_herd'],
+                            feed_scope='background_herd_dmi' if x['background_herd'] else 'product_dmi'))
                 pd.DataFrame(feed_flow_rows).to_csv(outdir/'feed_crop_by_livestock_result.csv',index=False)
 
                 share_rows=[]
                 for year,group in dm_result.groupby('year'):
                     total=float(group.total_dm_t.sum());bg=float(group.loc[group.background_herd,'total_dm_t'].sum())
                     crop_total=sum(float(v) for (r,c,t),v in country_result.get('feed_demand',{}).items() if t==year)
-                    crop_bg=sum(float(v) for (r,c,t),v in feed_background['crop'].items() if t==year)
+                    fixed_crop=sum(float(v) for (r,c,t),v in feed_background['fixed_reference_crop'].items() if t==year)
+                    crop_bg=sum(float(v) for (r,c,t),v in feed_background['crop'].items() if t==year)-fixed_crop
+                    if linear_result.get('processing_feed_allocation'):
+                        crop_bg=sum(x['feed_t'] for x in linear_result['processing_feed_allocation']
+                            if x['source_kind']=='commodity_feed' and x['background_herd'] and x['year']==year)
+                    linked_crop=crop_total-fixed_crop
                     share_rows.append(dict(year=year,background_total_dm_t=bg,all_herd_total_dm_t=total,
                         background_total_dm_share=bg/total if total>0 else 0.,background_crop_feed_t=crop_bg,
-                        all_herd_crop_feed_t=crop_total,background_crop_feed_share=crop_bg/crop_total if crop_total>0 else 0.))
+                        all_herd_crop_feed_t=linked_crop,background_crop_feed_share=crop_bg/linked_crop if linked_crop>0 else 0.,
+                        fixed_feed_outside_dmi_t=fixed_crop,all_market_feed_t=crop_total))
                 baseline_share=pd.read_csv(outdir/'background_herd_feed_share.csv')
                 pd.concat([baseline_share,pd.DataFrame(share_rows)],ignore_index=True).to_csv(
                     outdir/'background_herd_feed_share.csv',index=False)
@@ -15648,6 +16302,94 @@ def _run_one_pipeline_impl(paths: DataPaths,
                         encoding="utf-8-sig",
                     )
             if bioenergy_enabled:
+                if sci_profile is not None and "bioenergy_processing_tdm" in linear_result:
+                    from bioenergy_regional_processing import solved_crop_profile
+                    solved_profile = solved_crop_profile(sci_profile, linear_result["bioenergy_processing_tdm"])
+                    if "sci_residue_offer_rows" in linear_result:
+                        from bioenergy_sci_residues import solved_residue_profile
+                        solved_profile=solved_residue_profile(solved_profile,linear_result)
+                    bioenergy_bundle = build_bioenergy_bundle(**bioenergy_inputs, scenario_frame=solved_profile)
+                    crop_accounts = regional_crop_accounts(bioenergy_bundle.scenario_detail, sci_profile.regional,
+                                                          sci_profile.country_regions,demand_reference=sci_profile.detail)
+                    crop_accounts.assign(allocation_stage="solved_processing").to_csv(regional_path, index=False)
+                    keys = ["M49_Country_Code", "feedstock", "year"]
+                    crop_rows = solved_profile.year.gt(2023) & solved_profile.feedstock_category.isin(
+                        ["first_generation_crop", "dedicated_energy_crop"])
+                    country_processing = solved_profile.loc[crop_rows, keys+["feedstock_category","feedstock_demand_tdm"]].copy()
+                    reference = sci_profile.detail[keys+["feedstock_demand_tdm"]].rename(
+                        columns={"feedstock_demand_tdm": "reference_tdm"})
+                    country_processing = country_processing.merge(reference, on=keys, validate="one_to_one", how="left")
+                    if country_processing.reference_tdm.isna().any():
+                        raise ValueError("Solved SCI country processing lacks its original reference")
+                    country_processing["region"] = country_processing.M49_Country_Code.map(sci_profile.country_regions)
+                    country_processing["allocation_basis"] = np.where(
+                        country_processing.feedstock_category.eq("first_generation_crop"),
+                        "market_processing_at_origin", "regional_delivery_split_by_historical_consumer_weight")
+                    country_processing.rename(columns={"feedstock_demand_tdm":"processing_tdm"}).to_csv(
+                        outdir / "bioenergy_sci_country_processing.csv", index=False)
+                    available_credit, _, solved_credit = _build_bioenergy_feed_credit_solver_maps(
+                        bioenergy_bundle.coproduct_feed_handoff, **credit_options)
+                    for key, taken in linear_result.get("feed_credit", {}).items():
+                        available = available_credit.get(key, 0.)
+                        if taken > available + max(.01, abs(available)*1e-8):
+                            raise ValueError(f"Realized feed credit exceeds solved processing supply at {key}")
+                    solved_credit.to_csv(outdir / "bioenergy_feed_credit_solver_audit.csv", index=False, encoding="utf-8-sig")
+                    crop_market_df = _demand_map_to_df(bioenergy_bundle.crop_demand_by_country_comm_year,
+                                                       universe=universe, value_col="bioenergy_demand_t")
+                    bioenergy_crop_demand_df = pd.concat([historical_bioenergy_df, crop_market_df], ignore_index=True)
+                if response_options.bioenergy_noncrop_supply_mode=='activity_scaled_historical_use':
+                    from bioenergy_activity_supply import finalize_activity_bundle
+                    finalize_activity_bundle(bioenergy_bundle,linear_result,
+                        beccs_contract_path=effective_cfg.get('bioenergy_beccs_storage_contract_path'))
+                if response_options.bioenergy_wood_supply_mode=='physical_activity':
+                    from bioenergy_wood_supply import finalize_physical_wood_bundle
+                    finalize_physical_wood_bundle(bioenergy_bundle,linear_result,
+                        beccs_contract_path=effective_cfg.get('bioenergy_beccs_storage_contract_path'))
+                    write_bioenergy_bundle(bioenergy_bundle,str(outdir))
+                if not bioenergy_bundle.joint_residue_ledger.empty:
+                    from joint_residue_resources import finalize_joint_residue_bundle
+                    adjustment=finalize_joint_residue_bundle(bioenergy_bundle,linear_result.get('bioenergy_residue_joint_ledger',[]))
+                    _merge_crop_soil_management_multiplier(scenario_ctx,adjustment)
+                    bioenergy_bundle.residue_management_handoff.to_csv(outdir/'bioenergy_residue_management_handoff.csv',index=False)
+                    bioenergy_bundle.resource_balance.to_csv(outdir/'bioenergy_resource_balance.csv',index=False)
+                    bioenergy_bundle.target_feasibility.to_csv(outdir/'bioenergy_target_feasibility.csv',index=False)
+                    (outdir/'bioenergy_residue_validation.json').write_text(json.dumps(linear_result['bioenergy_residue_validation'],indent=2))
+                if sci_profile is not None and sci_profile.regional.year.ge(2025).any():
+                    from bioenergy_sci_residues import final_energy_accounts
+                    final_energy_accounts(sci_profile,bioenergy_bundle.scenario_detail,outdir)
+                    write_bioenergy_bundle(bioenergy_bundle,str(outdir))
+                if linear_result.get('bioenergy_land_trade_validation'):
+                    from bioenergy_land_trade import production_land_handoff
+                    original=bioenergy_bundle.land_handoff
+                    handoff=production_land_handoff(original,linear_result['bioenergy_land_trade'])
+                    if fixed_plantations:
+                        handoff=pd.concat([original[~original.feedstock.isin(WOODY)].assign(land_class='cropland'),handoff],ignore_index=True)
+                    bioenergy_bundle.land_handoff=handoff
+                    energy_crop_land_requirement_map_solver=linear_result['energy_crop_land_requirement']
+                    bioenergy_bundle.land_handoff.to_csv(outdir/'bioenergy_land_handoff.csv',index=False)
+                    pd.DataFrame(linear_result['bioenergy_land_trade']).to_csv(outdir/'bioenergy_land_trade.csv',index=False)
+                    land_validation = linear_result['bioenergy_land_trade_validation']
+                    plantation_sources=pd.DataFrame(land_validation.get('plantation_sources',[]))
+                    if not plantation_sources.empty:
+                        directions={'C':'cropland_to_forest','G':'grassland_to_forest','O':'nonforest_to_forest'}
+                        gross=[]
+                        for row in plantation_sources.itertuples(index=False):
+                            if row.source_class in directions:
+                                gross.append(linear_result[directions[row.source_class]].get((row.country,int(row.year)),0.))
+                            else:
+                                gross.append(np.nan)
+                        plantation_sources['solver_source_to_forest_ha']=gross
+                        by_source=plantation_sources[plantation_sources.source_class.ne('F')].groupby(
+                            ['country','year','source_class']).agg(planted=('area_ha','sum'),gross=('solver_source_to_forest_ha','first'))
+                        if (by_source.planted>by_source.gross+1e-4+1e-9*by_source.gross).any():
+                            raise ValueError('New energy forest hectares exceed gross source conversion')
+                        plantation_sources.to_csv(outdir/'bioenergy_plantation_land.csv',index=False)
+                    (outdir/'bioenergy_land_trade_validation.json').write_text(json.dumps(land_validation,indent=2))
+                    if sci_profile is not None:
+                        delivered = pd.DataFrame(land_validation['regional_deliveries'],
+                                                 columns=['year','origin_region','use_region','feedstock','tdm'])
+                        delivered['energy_ej'] = delivered.tdm * 18e-9
+                        delivered.to_csv(outdir/'bioenergy_sci_second_generation_deliveries.csv',index=False)
                 bioenergy_land_balance_audit = _build_bioenergy_land_balance_audit(
                     bioenergy_bundle.land_handoff,
                     linear_result=linear_result,
@@ -15674,9 +16416,9 @@ def _run_one_pipeline_impl(paths: DataPaths,
                         )
                     )
             
-            _log_step(f"已将区域结果分解到 {len(country_result.get('Qs', {}))} 个国家级供需量")
+            _log_step(f"Disaggregated regional results to {len(country_result.get('Qs', {}))} country-level supply/demand entries")
         else:
-            _log_step(f" 线性模型未达到OPTIMAL状态(status={solve_status})，使用空结果集")
+            _log_step(f"Linear model did not reach OPTIMAL (status={solve_status}); using empty result set")
             country_result = {'status': solve_status, 'Qs': {}, 'Qd': {}, 'Pc': {}}
         
         # Wrap linear results as Gurobi-like variable dictionaries, preserving abatement variables for cost summaries.
@@ -15720,10 +16462,10 @@ def _run_one_pipeline_impl(paths: DataPaths,
                     merged_block.setdefault(block_key, block_value)
         var = _build_var_wrappers_from_country_result(country_result, extra_blocks=linear_extra_blocks)
         _log_step(
-            f" 已从线性模型结果创建var字典: "
-            f"Pc={len(var.get('Pc', {}))}个, Qs={len(var.get('Qs', {}))}个, Qd={len(var.get('Qd', {}))}个, "
-            f"abatement_vars={len(var.get('abatement_vars', {}))}个, "
-            f"strategy_abatement={len(var.get('strategy_abatement_blocks', {}))}个"
+            f"Created var dict from linear model results: "
+            f"Pc={len(var.get('Pc', {}))}, Qs={len(var.get('Qs', {}))}, Qd={len(var.get('Qd', {}))}, "
+            f"abatement_vars={len(var.get('abatement_vars', {}))}, "
+            f"strategy_abatement={len(var.get('strategy_abatement_blocks', {}))}"
         )
         
         # Check livestock commodities and years in Qs.
@@ -15740,11 +16482,11 @@ def _run_one_pipeline_impl(paths: DataPaths,
                     val = var['Qs'][(i, j, t)].X
                     if val > 0 and len(qs_livestock_2080) < 10:
                         qs_livestock_2080.append((i, j, t, val))
-            _log_step(f"[诊断] var['Qs']年份分布: {qs_years}")
-            _log_step(f"[诊断] var['Qs']中2080年畜牧商品示例 ({len(qs_livestock_2080)}个): {qs_livestock_2080}")
+            _log_step(f"[Diag] var['Qs'] year distribution: {qs_years}")
+            _log_step(f"[Diag] Sample year 2080 livestock items in var['Qs'] ({len(qs_livestock_2080)}): {qs_livestock_2080}")
             # Check livestock commodities across all years.
             all_livestock_in_qs = set(j for (i, j, t) in qs_keys if any(kw in str(j).lower() for kw in livestock_keywords))
-            _log_step(f"[诊断] var['Qs']中的所有畜牧商品 ({len(all_livestock_in_qs)}个): {list(all_livestock_in_qs)[:15]}")
+            _log_step(f"[Diag] All livestock items in var['Qs'] ({len(all_livestock_in_qs)}): {list(all_livestock_in_qs)[:15]}")
         
         # Skip subsequent Gurobi model construction/solving.
         model = None
@@ -15755,9 +16497,9 @@ def _run_one_pipeline_impl(paths: DataPaths,
     else:
         # Use the full PWL model.
         _log_step("="*80)
-        _log_step("D-S 模型配置: 【PWL分段线性模型】(Piecewise Linear Model)")
-        _log_step("  - 使用完整供需均衡 + 分段线性替代函数")
-        _log_step("  - 求解器: Gurobi (非线性优化)")
+        _log_step("D-S model configuration: [Piecewise Linear Model (PWL)]")
+        _log_step("  - Full supply-demand equilibrium + piecewise linear surrogate functions")
+        _log_step("  - Solver: Gurobi (nonlinear optimization)")
         _log_step("="*80)
         pwl_solver_data = data
         regional_solver_maps: Optional[Dict[str, Dict[Tuple[str, int], float]]] = None
@@ -15771,9 +16513,9 @@ def _run_one_pipeline_impl(paths: DataPaths,
                     land_limits=land_limits,
                     dict_v3_path=str(paths.dict_v3_path),
                 )
-                _log_step(f"已将节点聚合为 {len(pwl_solver_data.universe.countries)} 个区域用于PWL求解")
+                _log_step(f"Aggregated nodes into {len(pwl_solver_data.universe.countries)} regions for PWL solve")
             except Exception as exc:
-                _log_step(f" 区域聚合失败，回退到国家级PWL：{exc}")
+                _log_step(f"Regional aggregation failed; falling back to country-level PWL: {exc}")
                 pwl_solver_data = data
                 regional_solver_maps = None
         nut_for_solver = regional_solver_maps.get('nut_rhs') if regional_solver_maps else nut_rhs
@@ -15785,22 +16527,22 @@ def _run_one_pipeline_impl(paths: DataPaths,
             nutrition_rhs=nut_for_solver if nut_for_solver else None,
             nutrient_per_unit_by_comm=nutrient_map if len(nutrient_map) else None,
             land_area_limits=land_for_solver if land_for_solver else None,
-            land_soft_constraints_enabled=CFG.get('land_soft_constraints_enabled', False),
-            land_slack_max_rate=CFG.get('land_soft_constraints_max_over_cap_rate', 0.0),
-            land_slack_penalty=CFG.get('land_soft_constraints_penalty_per_ha', 0.0),
+            land_soft_constraints_enabled=effective_cfg.get('land_soft_constraints_enabled', False),
+            land_slack_max_rate=effective_cfg.get('land_soft_constraints_max_over_cap_rate', 0.0),
+            land_slack_penalty=effective_cfg.get('land_soft_constraints_penalty_per_ha', 0.0),
             yield_t_per_ha_default=LUCConfig().yield_t_per_ha_default,
             land_carbon_price_by_year=scenario_ctx.get('land_carbon_price_by_year', {}) if scenario_ctx else {},
             population_by_country_year=pop_for_solver,
             income_mult_by_country_year=inc_for_solver,
             macc_path=paths.macc_pkl,
             cost_calculation_method=cost_method,
-            max_growth_rate_per_period=CFG.get('max_growth_rate') if CFG.get('enable_growth_constraints', False) else None,
-            max_decline_rate_per_period=CFG.get('max_decline_rate') if CFG.get('enable_growth_constraints', False) else None,
-            demand_method=CFG.get('demand_method', 'elasticity'),
+            max_growth_rate_per_period=effective_cfg.get('max_growth_rate') if effective_cfg.get('enable_growth_constraints', False) else None,
+            max_decline_rate_per_period=effective_cfg.get('max_decline_rate') if effective_cfg.get('enable_growth_constraints', False) else None,
+            demand_method=effective_cfg.get('demand_method', 'elasticity'),
             nutrition_profile_xlsx=nutrition_profile_xlsx,
             nutrition_profile_sheet=nutrition_profile_sheet,
             nutrition_use_baseyear_for_future=nutrition_use_baseyear_for_future,
-            nutrition_band_epsilon=CFG.get('nutrition_band_epsilon', 0.1),
+            nutrition_band_epsilon=effective_cfg.get('nutrition_band_epsilon', 0.1),
             waste_reduction_by=scenario_ctx.get('waste_reduction_rate_by', {}) if scenario_ctx else {},
             losses_ratio_by=scenario_ctx.get('losses_ratio_by', {}) if scenario_ctx else {},
         )
@@ -15829,19 +16571,19 @@ def _run_one_pipeline_impl(paths: DataPaths,
                 if err is None:
                     _log_step(label.format(path=candidate))
                     return candidate
-                _log_step(f"\u8bbe\u7f6e Gurobi \u65e5\u5fd7\u6587\u4ef6\u5931\u8d25\uff0c\u539f\u56e0: {err}\uff08\u5c1d\u8bd5\u8def\u5f84\uff1a{candidate}\uff09")
+                _log_step(f"Failed to configure Gurobi log file: {err} (attempted path: {candidate})")
             return None
-        candidate_paths: List[Tuple[str, Path]] = [("Gurobi \u65e5\u5fd7\u6587\u4ef6\uff1a{path}", gurobi_log_path)]
+        candidate_paths: List[Tuple[str, Path]] = [("Gurobi log file: {path}", gurobi_log_path)]
         if os.name == 'nt':
             short_full = _windows_short_path(gurobi_log_path)
             if short_full and short_full != gurobi_log_path:
-                candidate_paths.append(("Gurobi \u65e5\u5fd7\u6587\u4ef6\uff08\u77ed\u8def\u5f84\uff09\uff1a{path}", short_full))
+                candidate_paths.append(("Gurobi log file (short path): {path}", short_full))
             else:
                 short_parent = _windows_short_path(gurobi_log_path.parent)
                 if short_parent:
                     short_candidate = short_parent / gurobi_log_path.name
                     if short_candidate != gurobi_log_path:
-                        candidate_paths.append(("Gurobi \u65e5\u5fd7\u6587\u4ef6\uff08\u77ed\u8def\u5f84\uff09\uff1a{path}", short_candidate))
+                        candidate_paths.append(("Gurobi log file (short path): {path}", short_candidate))
         fallback_path = Path(tempfile.gettempdir()) / f"gurobi_{scenario_id}.log"
         # Also clear fallback path if present
         try:
@@ -15849,16 +16591,16 @@ def _run_one_pipeline_impl(paths: DataPaths,
                 fallback_path.unlink()
         except Exception:
             pass
-        candidate_paths.append(("Gurobi 日志文件（临时目录）：{path}", fallback_path))
+        candidate_paths.append(("Gurobi log file (temp dir): {path}", fallback_path))
         gurobi_log_actual = _try_paths(candidate_paths)
         if gurobi_log_actual is None:
-            _log_step("仍未成功写入 Gurobi 日志文件，请检查目录权限或 8.3 短路径设置")
+            _log_step("Still unable to write Gurobi log file; check directory permissions or Windows 8.3 short paths")
         else:
-            _log_step("已构建优化模型")
+            _log_step("Built optimization model")
             try:
                 model.write(os.path.join(log_dir, f"model_{scenario_id}.lp"))
             except Exception as exc:
-                _log_step(f"写 LP 文件失败：{exc}")
+                _log_step(f"Failed to write LP file: {exc}")
         # Ruminant hard cap: sum_j Qd[i,j,t] <= cap(i,t)
         RUMINANT_COMMS = [
             'Meat of cattle with the bone, fresh or chilled',
@@ -15870,7 +16612,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
             Qd = var['Qd']
             countries = sorted(set(n.country for n in data.nodes))
             
-            _log_step("[DEBUG-CONSTRAINT] 开始添加ruminant_cap约束")
+            _log_step("[DEBUG-CONSTRAINT] Adding ruminant_cap constraints")
             constraint_count = 0
             
             for i in countries:
@@ -15891,9 +16633,9 @@ def _run_one_pipeline_impl(paths: DataPaths,
                             except Exception:
                                 pass
             
-            _log_step(f"[DEBUG-CONSTRAINT]  已添加{constraint_count}个ruminant_cap约束")
+            _log_step(f"[DEBUG-CONSTRAINT] Added {constraint_count} ruminant_cap constraints")
         except Exception as e:
-            _log_step(f"[DEBUG-CONSTRAINT]  添加ruminant_cap约束失败: {e}")
+            _log_step(f"[DEBUG-CONSTRAINT] Failed to add ruminant_cap constraints: {e}")
         
         # Solve the full PWL model.
         if solve:  
@@ -15903,21 +16645,21 @@ def _run_one_pipeline_impl(paths: DataPaths,
                 pass
             model.optimize()
             solve_status = model.Status
-            _log_step(f"模型求解完成，状态={solve_status}")
+            _log_step(f"Model solve complete, status={solve_status}")
         if solve_status != gp.GRB.OPTIMAL:
             try:
                 model.write(os.path.join(log_dir, f"model_{scenario_id}_status{solve_status}.lp"))
             except Exception as exc:
-                _log_step(f"写 status LP 失败：{exc}")
+                _log_step(f"Failed to write status LP: {exc}")
             try:
                 model.setParam('InfUnbdInfo', 1)
             except Exception:
                 pass
             if solve_status in (gp.GRB.INFEASIBLE, gp.GRB.INF_OR_UNBD):
                 # Report model statistics and constraint/variable bounds.
-                _log_step("=== 模型不可行/无界，开始快速诊断 ===")
+                _log_step("=== Model infeasible/unbounded; starting quick diagnostics ===")
                 try:
-                    _log_step(f"模型统计: 变量数={model.NumVars}, 约束数={model.NumConstrs}, 非零元素={model.NumNZs}")
+                    _log_step(f"Model stats: vars={model.NumVars}, constrs={model.NumConstrs}, nonzeros={model.NumNZs}")
                 except Exception:
                     pass
                 
@@ -15930,13 +16672,13 @@ def _run_one_pipeline_impl(paths: DataPaths,
                         if len(bound_conflicts) >= 20:
                             break
                     if bound_conflicts:
-                        _log_step(f"发现 {len(bound_conflicts)} 个变量边界冲突（LB>UB）:")
+                        _log_step(f"Found {len(bound_conflicts)} variable bound conflicts (LB>UB):")
                         for bc in bound_conflicts[:10]:
                             _log_step(bc)
                         if len(bound_conflicts) > 10:
-                            _log_step(f"  ...还有 {len(bound_conflicts)-10} 个")
+                            _log_step(f"  ... and {len(bound_conflicts)-10} more")
                 except Exception as e:
-                    _log_step(f"检查变量边界时出错: {e}")
+                    _log_step(f"Error checking variable bounds: {e}")
                 
                 # Check overly tight or conflicting constraint RHS values.
                 tight_constrs = []
@@ -15946,61 +16688,61 @@ def _run_one_pipeline_impl(paths: DataPaths,
                         rhs = c.RHS
                         # Check extreme equality RHS values.
                         if sense == '=' and abs(rhs) > 1e15:
-                            tight_constrs.append(f"  {c.ConstrName}: RHS={rhs:.4g} (极大值)")
+                            tight_constrs.append(f"  {c.ConstrName}: RHS={rhs:.4g} (extreme value)")
                         if len(tight_constrs) >= 10:
                             break
                     if tight_constrs:
-                        _log_step(f"发现可疑约束RHS:")
+                        _log_step(f"Found suspicious constraint RHS values:")
                         for tc in tight_constrs:
                             _log_step(tc)
                 except Exception as e:
-                    _log_step(f"检查约束RHS时出错: {e}")
+                    _log_step(f"Error checking constraint RHS: {e}")
                 
                 # Write a simple constraint-name diagnostic file.
                 try:
                     diag_path = os.path.join(log_dir, f"model_{scenario_id}_diagnosis.txt")
                     with open(diag_path, 'w', encoding='utf-8') as f:
-                        f.write(f"模型状态: {solve_status}\n")
-                        f.write(f"变量数: {model.NumVars}\n")
-                        f.write(f"约束数: {model.NumConstrs}\n\n")
-                        f.write("=== 约束列表（前500个）===\n")
+                        f.write(f"Model status: {solve_status}\n")
+                        f.write(f"Variables: {model.NumVars}\n")
+                        f.write(f"Constraints: {model.NumConstrs}\n\n")
+                        f.write("=== Constraint list (first 500) ===\n")
                         for i, c in enumerate(model.getConstrs()):
                             if i >= 500:
-                                f.write(f"...还有 {model.NumConstrs - 500} 个约束\n")
+                                f.write(f"... and {model.NumConstrs - 500} more constraints\n")
                                 break
                             f.write(f"{c.ConstrName}: {c.Sense} {c.RHS}\n")
                         if bound_conflicts:
-                            f.write("\n=== 变量边界冲突 ===\n")
+                            f.write("\n=== Variable bound conflicts ===\n")
                             for bc in bound_conflicts:
                                 f.write(bc + "\n")
-                    _log_step(f"诊断信息已写入: {diag_path}")
+                    _log_step(f"Diagnostics written to: {diag_path}")
                 except Exception as e:
-                    _log_step(f"写诊断文件失败: {e}")
+                    _log_step(f"Failed to write diagnostic file: {e}")
                 
                 # Optional IIS calculation
-                iis_timeout = CFG.get('iis_timeout', 60)
+                iis_timeout = effective_cfg.get('iis_timeout', 60)
                 if iis_timeout <= 0:
-                    _log_step("IIS计算已禁用（iis_timeout<=0），使用上述快速诊断信息排查问题")
+                    _log_step("IIS computation disabled (iis_timeout<=0); use quick diagnostics above to investigate")
                 else:
                     try:
                         # Set an IIS timeout to prevent large-model stalls.
-                        _log_step(f"开始计算IIS（设置{iis_timeout}秒超时）...")
+                        _log_step(f"Computing IIS (timeout={iis_timeout}s)...")
                         model.setParam('IISMethod', 0)  # Use the fast IIS method.
                         model.setParam('TimeLimit', iis_timeout)  # IIS timeout
                         model.computeIIS()
                         iis_path = os.path.join(log_dir, f"model_{scenario_id}.ilp")
                         model.write(iis_path)
-                        _log_step(f"IIS 文件已写入: {iis_path}")
+                        _log_step(f"IIS file written to: {iis_path}")
                     except gp.GurobiError as ge:
-                        _log_step(f"IIS计算超时或失败（GurobiError）：{ge}")
-                        _log_step("请参考上述快速诊断信息或增大iis_timeout重试")
+                        _log_step(f"IIS computation timed out or failed (GurobiError): {ge}")
+                        _log_step("Refer to the quick diagnostics above or increase iis_timeout and retry")
                     except Exception as exc:
-                        _log_step(f"写 IIS 失败：{exc}")
+                        _log_step(f"Failed to write IIS: {exc}")
         else:
             solve_status = getattr(model, 'Status', None)
 
         if regional_solver_maps:
-            _log_step("开始将区域级PWL结果分解回国家级......")
+            _log_step("Disaggregating regional PWL results back to country level...")
             region_result = _extract_region_solution_from_var(var, solve_status)
             country_result = disaggregate_to_countries(
                 data.nodes,
@@ -16015,7 +16757,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
                     if isinstance(block, dict) and block:
                         pwl_extra_blocks[key] = block
             var = _build_var_wrappers_from_country_result(country_result, extra_blocks=pwl_extra_blocks)
-            _log_step(f" 已将区域结果映射到 {len(country_result.get('Qs', {}))} 个国家级供给量")
+            _log_step(f"Mapped regional results to {len(country_result.get('Qs', {}))} country-level supply entries")
     # END of PWL model section
     
     # Handle solve_status consistently; the linear model set it earlier.
@@ -16054,6 +16796,18 @@ def _run_one_pipeline_impl(paths: DataPaths,
         runtime_seconds=solver_runtime,
         max_violation=solver_source.get("max_violation"),
     )
+    if solver_model is not None:
+        from response_diagnostics import solver_quality_record
+        quality = solver_quality_record(solver_model)
+        solver_block.update({key: quality.get(key) for key in (
+            'response_form','variable_count','linear_constraint_count',
+            'general_constraint_count','native_nonlinear_constraint_count',
+            'objective_bound','gap','accepted','solver_version')})
+        run_status_payload['response_solver_quality'] = quality
+        response_cache = getattr(solver_model, '_nzf_cache', {}) or {}
+        run_status_payload['response_validation'] = response_cache.get('response_validation')
+        run_status_payload['land_selection'] = response_cache.get('land_source_selection_audit')
+
 
     if bioenergy_enabled:
         assessment_result = (
@@ -16121,16 +16875,16 @@ def _run_one_pipeline_impl(paths: DataPaths,
     )
     if not can_emit:
         _log_step(
-            f"模型状态={solve_status}，跳过全部 Emis/fast emissions 后处理；"
-            "不创建 Emis 输出"
+            f"Model status={solve_status}; skipping all Emis/fast emissions postprocessing; "
+            "no Emis output will be created"
         )
         stale_emis_dir = outdir / "Emis"
         if stale_emis_dir.exists():
             try:
                 shutil.rmtree(stale_emis_dir)
-                _log_step(f"[FAST-EMIS] 已移除当前情景目录中的旧 Emis 输出: {stale_emis_dir}")
+                _log_step(f"[FAST-EMIS] Removed stale Emis output from scenario directory: {stale_emis_dir}")
             except Exception as exc:
-                _log_step(f"[FAST-EMIS] 移除旧 Emis 输出失败: {exc}")
+                _log_step(f"[FAST-EMIS] Failed to remove old Emis outputs: {exc}")
         try:
             if isinstance(country_result, dict):
                 country_result.clear()
@@ -16160,8 +16914,8 @@ def _run_one_pipeline_impl(paths: DataPaths,
                                 if cost_name == 'Production value']
         
         if prod_value_processes and baseline_production and baseline_prices:
-            _log_step("[UNIT_COST] 开始计算 Production value 类型减排成本...")
-            _log_step(f"[UNIT_COST] 涉及 {len(prod_value_processes)} 个过程: {prod_value_processes[:5]}...")
+            _log_step("[UNIT_COST] Computing Production value abatement costs...")
+            _log_step(f"[UNIT_COST] Processes involved ({len(prod_value_processes)}): {prod_value_processes[:5]}...")
             
             try:
                 from unit_cost_calculation import calculate_production_value_cost
@@ -16189,7 +16943,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
                 # Use baseline prices if the model has no price variables.
                 if not market_prices and baseline_prices:
                     market_prices = baseline_prices.copy()
-                    _log_step("[UNIT_COST] 使用BASE情景价格进行Production value成本计算")
+                    _log_step("[UNIT_COST] Using BASE scenario prices for Production value cost calculation")
                 
                 # Identify LUC commodities; De/Reforestation mainly affects crop production.
                 # Simplification: allow all commodities to be affected by LUC and calculate from production changes.
@@ -16206,33 +16960,39 @@ def _run_one_pipeline_impl(paths: DataPaths,
                     
                     # Sum total costs.
                     production_value_cost = sum(prod_value_costs.values())
-                    _log_step(f"[UNIT_COST] Production value 总成本: {production_value_cost:.2e} USD")
+                    _log_step(f"[UNIT_COST] Total Production value cost: {production_value_cost:.2e} USD")
                     
                     # Report the ten largest detailed costs.
                     if prod_value_costs:
                         sorted_costs = sorted(prod_value_costs.items(), 
                                             key=lambda x: abs(x[1]), reverse=True)
-                        _log_step("[UNIT_COST] 前10个最大的Production value成本:")
+                        _log_step("[UNIT_COST] Top 10 largest Production value costs:")
                         for i, (key, cost) in enumerate(sorted_costs[:10], 1):
                             country, commodity, year = key
                             _log_step(f"  {i}. {country}, {commodity}, {year}: {cost:.2e} USD")
                 else:
-                    _log_step("[UNIT_COST]  缺少产量或价格数据，无法计算Production value成本")
+                    _log_step("[UNIT_COST] Missing production or price data; cannot compute Production value costs")
             
             except ImportError:
-                _log_step("[UNIT_COST]  无法导入 unit_cost_calculation 模块")
+                _log_step("[UNIT_COST] Failed to import unit_cost_calculation module")
             except Exception as e:
-                _log_step(f"[UNIT_COST]  计算 Production value 成本时出错: {e}")
+                _log_step(f"[UNIT_COST] Error calculating Production value cost: {e}")
                 import traceback
                 _log_step(traceback.format_exc())
+    realized_fertilizer_inputs = []
+    cotton_fields = crop_fields((linear_result or {}).get('cotton_joint_accounts', []), universe.country_by_m49)
+    if not cotton_fields.empty:
+        (outdir / 'Diagnostics').mkdir(parents=True, exist_ok=True)
+        cotton_fields.to_csv(outdir / 'Diagnostics' / 'cotton_oilcrop_farm_accounts.csv', index=False)
     emis_sum: Dict[str, pd.DataFrame] = {}
+    realized_manure_ratio = None
     if not can_emit:
-        _log_step(f"\u6a21\u578b\u72b6\u6001={solve_status}\uff0c\u8df3\u8fc7 Emis \u6c47\u603b\uff0c\u4f46\u4fdd\u7559 DS \u8f93\u51fa")
+        _log_step(f"Model status={solve_status}; skipping Emis summary while keeping DS outputs")
         fao_results = None
     else:
         # 9) Initialize empty fao_results for individual modules to populate.
         # The old fao.run_all() is deprecated; use run_crop_emissions and run_livestock_emissions.
-        _log_step("初始化FAO排放结果容器")
+        _log_step("Initializing FAO emissions result container")
         fao_results = {
             'GCE': {},      # Crop emissions dictionary populated by run_crop_emissions
             'GLE': [],      # Livestock emissions list populated by run_livestock_emissions
@@ -16241,12 +17001,12 @@ def _run_one_pipeline_impl(paths: DataPaths,
             'GFIRE': [],    # Fire emissions
             'GFISH': []     # Fish-farming emissions
         }
-        _log_step(f"FAO 排放数据容器初始化完成，GCE类型: {type(fao_results['GCE'])}, 内容: {fao_results['GCE']}")
+        _log_step(f"FAO emissions container initialized; GCE type={type(fao_results['GCE'])}, value={fao_results['GCE']}")
         
         # Recalculate LUC area changes from optimized Qs.
         # Previous luc_deltas_df used pre-solve Q0 and differed from production_summary.
         # Use optimized var['Qs'] to align LUC areas with production_summary.crop_area_ha.
-        _log_step("基于优化后的产量(Qs)重新计算LUC面积变化...")
+        _log_step("Recalculating LUC area changes from optimized production (Qs)...")
         try:
             dynamic_crop_feed_df = pd.DataFrame()
             feed_area_delta_by_cy = pd.DataFrame()
@@ -16277,41 +17037,19 @@ def _run_one_pipeline_impl(paths: DataPaths,
             if Qs_dict:
                 # 1. Extract optimized production from Qs.
                 # Retain 2020 and future years only, excluding historical years from period accumulation.
-                qs_rows = []
-                all_qs_years = set()
-                filtered_qs_years = set()
-                for (country, commodity, year), qs_var in Qs_dict.items():
-                    try:
-                        year_int = int(year)
-                        all_qs_years.add(year_int)
-                        # Keep years >=2020.
-                        if year_int < 2020:
-                            continue
-                        filtered_qs_years.add(year_int)
-                        qs_val = float(qs_var.X) if hasattr(qs_var, 'X') else float(qs_var)
-                        if qs_val > 0:
-                            country_name, m49_code = _resolve_country_and_m49(country, universe)
-                            qs_rows.append({
-                                'country': country_name,
-                                'M49_Country_Code': m49_code,
-                                'year': year_int,
-                                'commodity': commodity,
-                                'production_t': qs_val
-                            })
-                    except Exception:
-                        continue
-                
-                # Report year filtering results.
-                _log_step(f"[LUC年份过滤] Qs原始年份: {sorted(all_qs_years)}")
-                _log_step(f"[LUC年份过滤] 过滤后年份: {sorted(filtered_qs_years)}")
-                _log_step(f"[LUC年份过滤] 过滤掉: {sorted(all_qs_years - filtered_qs_years)}")
-                
-                if qs_rows:
-                    qs_prod_df_all = pd.DataFrame(qs_rows)
-                    _log_step(f"  从 Qs 提取产量数据: {len(qs_prod_df_all)} 行")
+                qs_prod_df_all = _solved_production_for_land_and_feed(Qs_dict, universe)
+                all_qs_years = {int(key[2]) for key in Qs_dict}
+                filtered_qs_years = set(qs_prod_df_all['year'])
+                _log_step(f"[LUC-YEAR-FILTER] Raw Qs years: {sorted(all_qs_years)}")
+                _log_step(f"[LUC-YEAR-FILTER] Filtered years: {sorted(filtered_qs_years)}")
+                _log_step(f"[LUC-YEAR-FILTER] Dropped years: {sorted(all_qs_years - filtered_qs_years)}")
+
+                if not qs_prod_df_all.empty:
+                    _log_step(f"  Extracted production data from Qs: {len(qs_prod_df_all)} rows")
                     
                     # Use crop commodities only for cropland areas, excluding livestock production.
-                    qs_crop_df = qs_prod_df_all
+                    # Only positive crop activities require a yield to calculate their area.
+                    qs_crop_df = qs_prod_df_all.loc[qs_prod_df_all.production_t.gt(0)].copy()
                     crop_items = []
                     try:
                         emis_item_df = _read_dict_v3_sheet(paths.dict_v3_path, 'Emis_item')
@@ -16323,14 +17061,15 @@ def _run_one_pipeline_impl(paths: DataPaths,
                             .tolist()
                         )
                         if crop_items:
-                            qs_crop_df = qs_prod_df_all[qs_prod_df_all['commodity'].isin(crop_items)].copy()
-                            _log_step(f"[LUC CROP FILTER] crop items: {len(qs_crop_df)}/{len(qs_prod_df_all)} 行")
+                            qs_crop_df = qs_crop_df.loc[qs_crop_df['commodity'].isin(crop_items)].copy()
+                            _log_step(f"[LUC CROP FILTER] crop items: {len(qs_crop_df)}/{len(qs_prod_df_all)} rows")
                         else:
-                            _log_step("[LUC CROP FILTER] 未找到作物Item_Cat2=Crop，使用全部商品")
+                            _log_step("[LUC CROP FILTER] No items with Item_Cat2=Crop found; using all commodities")
                     except Exception as e:
-                        _log_step(f"[LUC CROP FILTER] 读取dict_v3失败，使用全部商品: {e}")
+                        _log_step(f"[LUC CROP FILTER] Failed to read dict_v3; using all commodities: {e}")
                     
-                    qs_prod_df = qs_crop_df
+                    # The two joint market rows already have a country-specific physical area.
+                    qs_prod_df = qs_crop_df.loc[~covered_fields(qs_crop_df, cotton_fields)].copy()
                     
                     # 2. Join yields by M49_Country_Code to calculate areas.
                     if isinstance(yield_effective_df, pd.DataFrame) and not yield_effective_df.empty:
@@ -16338,7 +17077,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
                         required_cols = ['M49_Country_Code', 'country', 'year', 'commodity', 'yield_t_per_ha']
                         missing_cols = [c for c in required_cols if c not in yield_tmp.columns]
                         if missing_cols:
-                            _log_step(f"[LUC_YIELD_MERGE] yield_df缺少列: {missing_cols}")
+                            _log_step(f"[LUC_YIELD_MERGE] yield_df missing columns: {missing_cols}")
                             raise ValueError("LUC_YIELD_MERGE: yield_df missing required columns")
                         yield_tmp = yield_tmp[required_cols].copy()
                         yield_tmp['M49_Country_Code'] = yield_tmp['M49_Country_Code'].apply(_infer_m49_code)
@@ -16357,19 +17096,19 @@ def _run_one_pipeline_impl(paths: DataPaths,
                             try:
                                 missing_path = log_dir / "luc_yield_missing.csv"
                                 missing_rows.to_csv(missing_path, index=False, encoding='utf-8-sig')
-                                _log_step(f"[LUC_YIELD_MERGE] 缺失清单已保存: {missing_path}")
+                                _log_step(f"[LUC_YIELD_MERGE] Saved missing yield list: {missing_path}")
                             except Exception as err:
-                                _log_step(f"[LUC_YIELD_MERGE] 缺失清单保存失败: {err}")
+                                _log_step(f"[LUC_YIELD_MERGE] Failed to save missing list: {err}")
                             missing_list = [
                                 f"{r.M49_Country_Code}:{r.country}"
                                 for r in missing_rows[['M49_Country_Code', 'country']].drop_duplicates().itertuples(index=False)
                             ]
-                            _log_step(f"[LUC_YIELD_MERGE] 未匹配到单产数据的国家数: {len(missing_rows)}")
-                            _log_step(f"[LUC_YIELD_MERGE] 未匹配国家列表: {', '.join(missing_list)}")
+                            _log_step(f"[LUC_YIELD_MERGE] Countries without yield match: {len(missing_rows)}")
+                            _log_step(f"[LUC_YIELD_MERGE] Unmatched countries: {', '.join(missing_list)}")
                             raise ValueError("LUC_YIELD_MERGE: missing yield_t_per_ha after M49 merge")
                         qs_prod_df['yield_t_per_ha'] = qs_prod_df['yield_t_per_ha'].replace(0, np.nan)
                         if qs_prod_df['yield_t_per_ha'].isna().any():
-                            _log_step("[LUC_YIELD_MERGE] 存在yield_t_per_ha为0或NaN的记录，终止计算")
+                            _log_step("[LUC_YIELD_MERGE] Found zero or NaN yield_t_per_ha records; aborting calculation")
                             raise ValueError("LUC_YIELD_MERGE: yield_t_per_ha invalid (0/NaN)")
                         prod_for_land = pd.to_numeric(qs_prod_df['production_t'], errors='coerce')
                         neg_mask = prod_for_land < 0
@@ -16381,19 +17120,23 @@ def _run_one_pipeline_impl(paths: DataPaths,
                             negative_land_need_rows.extend(neg_df.to_dict('records'))
                         prod_for_land = prod_for_land.fillna(0.0).clip(lower=0.0)
                         qs_prod_df['crop_area_ha'] = prod_for_land / qs_prod_df['yield_t_per_ha']
+                        if not cotton_fields.empty:
+                            farms = cotton_fields.rename(columns={'field_production_t': 'production_t'}).copy()
+                            farms['yield_t_per_ha'] = farms.production_t / farms.crop_area_ha.where(farms.crop_area_ha > 0)
+                            qs_prod_df = pd.concat([qs_prod_df, farms[qs_prod_df.columns]], ignore_index=True)
                         luc_crop_area_future_df = qs_prod_df[
                             ['M49_Country_Code', 'year', 'commodity', 'crop_area_ha']
                         ].copy()
                         
                         # Check Qs and yield data.
-                        _log_step("\n[LAND DIAG]  土地需求计算诊断:")
+                        _log_step("\n[LAND DIAG] Land demand calculation diagnostics:")
                         for yr in [2020, 2030, 2050, 2080]:
                             yr_data = qs_prod_df[qs_prod_df['year'] == yr]
                             if not yr_data.empty:
                                 total_prod = yr_data['production_t'].sum()
                                 avg_yield = yr_data['yield_t_per_ha'].mean()
                                 total_area = yr_data['crop_area_ha'].sum()
-                                _log_step(f"  {yr}年: 总产量={total_prod:,.0f} t, 平均单产={avg_yield:.2f} t/ha, 总面积={total_area:,.0f} ha")
+                                _log_step(f"  Year {yr}: total_prod={total_prod:,.0f} t, mean_yield={avg_yield:.2f} t/ha, total_area={total_area:,.0f} ha")
                         
                         # 3. Sum cropland area by country-year, retaining M49 for alignment.
                         group_cols = ['country', 'year']
@@ -16402,18 +17145,18 @@ def _run_one_pipeline_impl(paths: DataPaths,
                             qs_prod_df['M49_Country_Code'] = qs_prod_df['M49_Country_Code'].apply(_infer_m49_code)
                         crop_area_by_cy = qs_prod_df.groupby(group_cols, as_index=False)['crop_area_ha'].sum()
                         crop_area_by_cy = crop_area_by_cy.rename(columns={'crop_area_ha': 'new_cropland_ha'})
-                        _log_step(f"[DIAG] crop_area_by_cy: {len(crop_area_by_cy)} 行")
+                        _log_step(f"[DIAG] crop_area_by_cy: {len(crop_area_by_cy)} rows")
                         for yr in [2020, 2080]:
                             yr_data = crop_area_by_cy[crop_area_by_cy['year'] == yr]
-                            _log_step(f"[DIAG]   {yr}年: {len(yr_data)} 个国家, 总面积={yr_data['new_cropland_ha'].sum():,.0f} ha")
+                            _log_step(f"[DIAG]   Year {yr}: {len(yr_data)} countries, total_area={yr_data['new_cropland_ha'].sum():,.0f} ha")
                         
                         # Check area summaries.
-                        _log_step("\n[LAND DIAG]  全球耕地面积汇总:")
+                        _log_step("\n[LAND DIAG] Global cropland area summary:")
                         for yr in [2020, 2030, 2050, 2080]:
                             yr_area = crop_area_by_cy[crop_area_by_cy['year'] == yr]
                             if not yr_area.empty:
                                 total = yr_area['new_cropland_ha'].sum()
-                                _log_step(f"  {yr}年: {total:,.0f} ha")
+                                _log_step(f"  Year {yr}: {total:,.0f} ha")
                         
                         # 4. Use the same model-calculated area source for the 2020 baseline.
                         base_year = 2020
@@ -16425,7 +17168,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
                                 missing_crop_years.append(yr)
                         if missing_crop_years:
                             raise ValueError(
-                                f"LUC: 缺少未来耕地需求面积年份 {missing_crop_years}，终止避免d_cropland=0"
+                                f"LUC: missing future cropland demand area for years {missing_crop_years}; aborting to avoid d_cropland=0"
                             )
                         base_areas = pd.DataFrame()
 
@@ -16497,15 +17240,14 @@ def _run_one_pipeline_impl(paths: DataPaths,
                             base_cols = ['M49_Country_Code', 'country', 'new_cropland_ha']
                         base_areas = crop_area_by_cy[crop_area_by_cy['year'] == base_year][base_cols].copy()
                         base_areas = base_areas.rename(columns={'new_cropland_ha': 'base_cropland_ha'})
-                        _log_step(f"[LUC BASE] 使用模型计算的2020年cropland面积作为基准: {len(base_areas)} 个国家")
+                        _log_step(f"[LUC BASE] Using model-computed 2020 cropland area as baseline: {len(base_areas)} countries")
                         
-                        # Print total baseline area in 2020.
                         base_total = base_areas['base_cropland_ha'].sum()
-                        _log_step(f"[LUC BASE] 2020年基准cropland总面积: {base_total:,.0f} ha")
+                        _log_step(f"[LUC BASE] Year 2020 baseline total cropland: {base_total:,.0f} ha")
                         
                         # 5. Calculate changes relative to the base year.
                         future_areas = crop_area_by_cy[crop_area_by_cy['year'] > base_year].copy()
-                        _log_step(f"[DIAG] future_areas初始化后: {len(future_areas)} 行, 年份={sorted(future_areas['year'].unique())}")
+                        _log_step(f"[DIAG] future_areas after init: {len(future_areas)} rows, years={sorted(future_areas['year'].unique())}")
                         if not future_areas.empty and not base_areas.empty:
                             merge_keys = ['country']
                             if 'M49_Country_Code' in future_areas.columns and 'M49_Country_Code' in base_areas.columns:
@@ -16532,10 +17274,10 @@ def _run_one_pipeline_impl(paths: DataPaths,
                                 - (crop_expansion_beyond_stock - crop_contraction_below_base)
                             )
                             future_areas['d_cropland_ha'] = crop_expansion_beyond_stock - crop_contraction_below_base
-                            _log_step(f"[DIAG] future_areas merge后: {len(future_areas)} 行")
+                            _log_step(f"[DIAG] future_areas after merge: {len(future_areas)} rows")
                             
                             # Check cropland changes.
-                            _log_step("\n[LAND DIAG]  全球耕地变化量 (d_cropland_ha):")
+                            _log_step("\n[LAND DIAG] Global cropland change (d_cropland_ha):")
                             for yr in [2030, 2050, 2080]:
                                 yr_data = future_areas[future_areas['year'] == yr]
                                 if not yr_data.empty:
@@ -16545,9 +17287,9 @@ def _run_one_pipeline_impl(paths: DataPaths,
                                     base_total = yr_data['base_cropland_ha'].sum()
                                     new_total = yr_data['new_cropland_ha'].sum()
                                     _log_step(
-                                        f"  {yr}年: 基准需求={base_total:,.0f} ha, 未来需求={new_total:,.0f} ha, "
-                                        f"原始变化={d_crop_raw_total:,.0f} ha, stock吸收={d_crop_absorbed:,.0f} ha, "
-                                        f"计入LUC={d_crop_total:,.0f} ha"
+                                        f"  Year {yr}: base_need={base_total:,.0f} ha, future_need={new_total:,.0f} ha, "
+                                        f"raw_delta={d_crop_raw_total:,.0f} ha, stock_absorbed={d_crop_absorbed:,.0f} ha, "
+                                        f"luc_delta={d_crop_total:,.0f} ha"
                                     )
                             
                             # Check for accumulation problems.
@@ -16557,12 +17299,12 @@ def _run_one_pipeline_impl(paths: DataPaths,
                             if yr_2030 > 0 and yr_2050 > 0 and yr_2080 > 0:
                                 ratio_50_30 = yr_2050 / yr_2030
                                 ratio_80_50 = yr_2080 / yr_2050
-                                _log_step(f"\n[LAND DIAG]  增长倍数检查:")
+                                _log_step(f"\n[LAND DIAG] Growth ratio check:")
                                 _log_step(f"  2050/2030 = {ratio_50_30:.2f}x")
                                 _log_step(f"  2080/2050 = {ratio_80_50:.2f}x")
                                 if ratio_80_50 > 3.0:
-                                    _log_step(f"    警告: 2080年变化量相对2050年异常增大 ({ratio_80_50:.1f}x)！")
-                                    _log_step(f"  可能原因: 需求累积、单产下降、或基准年数据有误")
+                                    _log_step(f"    Warning: 2080 change is abnormally large relative to 2050 ({ratio_80_50:.1f}x).")
+                                    _log_step(f"  Possible causes: demand accumulation, yield drop, or base-year data issue")
                             
                             # 6. Add iso3 and M49, preferring M49 alignment.
                             if 'M49_Country_Code' in future_areas.columns:
@@ -16579,7 +17321,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
                             if future_areas['iso3'].isna().any():
                                 fallback_iso3 = future_areas['country'].map(universe.iso3_by_country)
                                 future_areas['iso3'] = future_areas['iso3'].fillna(fallback_iso3)
-                            _log_step(f"[DIAG] future_areas添加iso3/M49后: {len(future_areas)} 行")
+                            _log_step(f"[DIAG] future_areas after adding iso3/M49: {len(future_areas)} rows")
                             if 'country' not in future_areas.columns:
                                 future_areas['country'] = future_areas['M49_Country_Code'].map(universe.country_by_m49)
                                 if future_areas['country'].isna().any():
@@ -16609,14 +17351,14 @@ def _run_one_pipeline_impl(paths: DataPaths,
                             # Calculate grassland demand dynamically from optimized production.
                             # Previously used static grass_requirement_df derived from historical stocks.
                             # Recalculate as optimized Qs -> stocks -> grassland demand.
-                            _log_step("[DYNAMIC GRASS] 开始从优化后产量动态计算草地需求...")
+                            _log_step("[DYNAMIC GRASS] Computing dynamic grassland demand from optimized production...")
                             dynamic_grass_requirement_df = pd.DataFrame()
                             try:
                                 # 6a. Select optimized livestock production.
                                 livestock_commodities = []
                                 if hasattr(item_maps, 'feed_item_to_comm') and item_maps.feed_item_to_comm:
                                     livestock_commodities = list(item_maps.feed_item_to_comm.values())
-                                _log_step(f"[DYNAMIC GRASS]   畜牧商品列表: {len(livestock_commodities)} 种")
+                                _log_step(f"[DYNAMIC GRASS]   Livestock commodities: {len(livestock_commodities)}")
                                 
                                 # Prepare livestock production with M49.
                                 livestock_prod_df = qs_prod_df_all.copy()
@@ -16643,21 +17385,21 @@ def _run_one_pipeline_impl(paths: DataPaths,
                                 livestock_prod_df['Commodity'] = livestock_prod_df['commodity'].map(emis_to_faostat)
                                 livestock_prod_df['Commodity'] = livestock_prod_df['Commodity'].fillna(livestock_prod_df['commodity'])
                                 
-                                _log_step(f"[DYNAMIC GRASS]   准备畜牧产量数据: {len(livestock_prod_df)} 行")
+                                _log_step(f"[DYNAMIC GRASS]   Prepared livestock production data: {len(livestock_prod_df)} rows")
                                 
                                 # Check livestock_prod_df quality.
                                 _log_step("\n" + "=" * 80)
-                                _log_step(" [GRASSLAND诊断] livestock_prod_df数据质量检查")
+                                _log_step(" [GRASSLAND diag] livestock_prod_df data quality check")
                                 _log_step("=" * 80)
-                                _log_step(f"数据形状: {livestock_prod_df.shape}")
-                                _log_step(f"列名: {list(livestock_prod_df.columns)}")
-                                _log_step(f"年份: {sorted(livestock_prod_df['year'].unique())}")
-                                _log_step(f"国家数: {livestock_prod_df['country'].nunique()}")
-                                _log_step(f"commodity数: {livestock_prod_df['commodity'].nunique()}")
-                                _log_step(f"Commodity数: {livestock_prod_df['Commodity'].nunique()}")
-                                _log_step(f"production_t非零行数: {(livestock_prod_df['production_t'] > 0).sum()}/{len(livestock_prod_df)}")
-                                _log_step(f"production_t总和: {livestock_prod_df['production_t'].sum():,.0f} t")
-                                _log_step(f"production_t范围: {livestock_prod_df['production_t'].min():.2e} ~ {livestock_prod_df['production_t'].max():.2e}")
+                                _log_step(f"Shape: {livestock_prod_df.shape}")
+                                _log_step(f"Columns: {list(livestock_prod_df.columns)}")
+                                _log_step(f"Years: {sorted(livestock_prod_df['year'].unique())}")
+                                _log_step(f"Countries: {livestock_prod_df['country'].nunique()}")
+                                _log_step(f"commodity count: {livestock_prod_df['commodity'].nunique()}")
+                                _log_step(f"Commodity count: {livestock_prod_df['Commodity'].nunique()}")
+                                _log_step(f"production_t non-zero rows: {(livestock_prod_df['production_t'] > 0).sum()}/{len(livestock_prod_df)}")
+                                _log_step(f"production_t sum: {livestock_prod_df['production_t'].sum():,.0f} t")
+                                _log_step(f"production_t range: {livestock_prod_df['production_t'].min():.2e} ~ {livestock_prod_df['production_t'].max():.2e}")
                                 
                                 # Check commodity mappings.
                                 unmapped_list = [
@@ -16665,15 +17407,15 @@ def _run_one_pipeline_impl(paths: DataPaths,
                                     if c not in emis_to_faostat
                                 ]
                                 if unmapped_list:
-                                    _log_step(f" 未成功映射的commodity: {unmapped_list[:10]}")
+                                    _log_step(f" Unmapped commodities: {unmapped_list[:10]}")
                                 
                                 # Check M49.
                                 if 'M49_Country_Code' in livestock_prod_df.columns:
                                     m49_null = livestock_prod_df['M49_Country_Code'].isna().sum()
-                                    _log_step(f"M49_Country_Code缺失: {m49_null}/{len(livestock_prod_df)}")
+                                    _log_step(f"Missing M49_Country_Code: {m49_null}/{len(livestock_prod_df)}")
                                 
                                 # First ten sample rows
-                                _log_step("\n样例数据（前10行）:")
+                                _log_step("\nSample data (first 10 rows):")
                                 sample = livestock_prod_df[['country', 'year', 'commodity', 'Commodity', 'production_t']].head(10)
                                 for idx, row in sample.iterrows():
                                     _log_step(f"  {row['country'][:20]:20s} | {row['year']} | {row['commodity'][:20]:20s} ?? {str(row['Commodity'])[:30]:30s} | {row['production_t']:>12,.0f} t")
@@ -16682,16 +17424,16 @@ def _run_one_pipeline_impl(paths: DataPaths,
                                 us_qs = livestock_prod_df[livestock_prod_df['country'] == 'United States of America']
                                 if not us_qs.empty:
                                     _log_step("\n" + "=" * 80)
-                                    _log_step(" [美国数据流] Step 1: 优化后畜牧产量 (Qs)")
+                                    _log_step(" [US data flow] Step 1: optimized livestock production (Qs)")
                                     _log_step("=" * 80)
-                                    _log_step(f"美国畜牧产量数据: {len(us_qs)} 行")
-                                    _log_step(f"美国年份: {sorted(us_qs['year'].unique())}")
-                                    _log_step(f"美国M49码: {us_qs['M49_Country_Code'].iloc[0] if 'M49_Country_Code' in us_qs.columns else 'N/A'}")
-                                    _log_step(f"美国畜牧商品: {us_qs['commodity'].unique().tolist()}")
+                                    _log_step(f"US livestock production rows: {len(us_qs)}")
+                                    _log_step(f"US years: {sorted(us_qs['year'].unique())}")
+                                    _log_step(f"US M49 code: {us_qs['M49_Country_Code'].iloc[0] if 'M49_Country_Code' in us_qs.columns else 'N/A'}")
+                                    _log_step(f"US livestock commodities: {us_qs['commodity'].unique().tolist()}")
                                     us_summary = us_qs.groupby(['commodity', 'year'])['production_t'].sum().reset_index()
-                                    _log_step("\n美国各商品产量汇总:")
+                                    _log_step("\nUS production summary by commodity:")
                                     for _, row in us_summary.head(15).iterrows():
-                                        _log_step(f"  {row['commodity']:20s}: {row['production_t']:>12,.0f} t ({row['year']}年)")
+                                        _log_step(f"  {row['commodity']:20s}: {row['production_t']:>12,.0f} t (year {row['year']})")
                                     _log_step("=" * 80 + "\n")
                                 
                                 # 6b. Calculate stocks with calculate_stock_from_optimized_production.
@@ -16699,9 +17441,9 @@ def _run_one_pipeline_impl(paths: DataPaths,
                                     optimized_stock_df = calculate_stock_from_optimized_production(
                                         production_df=livestock_prod_df,
                                         years=active_years,
-                                        gle_params_path=os.path.join(get_src_base(), 'GLE_parameters.xlsx'),
+                                        gle_params_path=get_data_path('gle_parameters_xlsx'),
                                         hist_production_path=paths.production_faostat_csv,
-                                        hist_emissions_path=os.path.join(get_input_base(), 'Emission', 'Emissions_livestock_dairy_split.csv'),  # Use the file with dairy/non-dairy already separated.
+                                        hist_emissions_path=get_data_path('emissions_livestock_dairy_split_csv'),  # Use the file with dairy/non-dairy already separated.
                                         hist_manure_stock_path=paths.livestock_patterns_csv,
                                         dict_v3_path=paths.dict_v3_path,
                                         universe=universe,
@@ -16711,28 +17453,28 @@ def _run_one_pipeline_impl(paths: DataPaths,
                                     
                                     # Check returned stocks.
                                     _log_step("\n" + "=" * 80)
-                                    _log_step(" [GRASSLAND诊断] calculate_stock返回结果检查")
+                                    _log_step(" [GRASSLAND diag] calculate_stock result check")
                                     _log_step("=" * 80)
-                                    _log_step(f"optimized_stock_df行数: {len(optimized_stock_df)}")
+                                    _log_step(f"optimized_stock_df rows: {len(optimized_stock_df)}")
                                     if not optimized_stock_df.empty:
-                                        _log_step(f"列名: {list(optimized_stock_df.columns)}")
-                                        _log_step(f"年份: {sorted(optimized_stock_df['year'].unique()) if 'year' in optimized_stock_df.columns else 'N/A'}")
-                                        _log_step(f"国家数: {optimized_stock_df['country'].nunique() if 'country' in optimized_stock_df.columns else 'N/A'}")
-                                        _log_step(f"commodity数: {optimized_stock_df['commodity'].nunique() if 'commodity' in optimized_stock_df.columns else 'N/A'}")
+                                        _log_step(f"Columns: {list(optimized_stock_df.columns)}")
+                                        _log_step(f"Years: {sorted(optimized_stock_df['year'].unique()) if 'year' in optimized_stock_df.columns else 'N/A'}")
+                                        _log_step(f"Countries: {optimized_stock_df['country'].nunique() if 'country' in optimized_stock_df.columns else 'N/A'}")
+                                        _log_step(f"commodity count: {optimized_stock_df['commodity'].nunique() if 'commodity' in optimized_stock_df.columns else 'N/A'}")
                                         
                                         # Check stock_head.
                                         if 'stock_head' in optimized_stock_df.columns:
                                             stock_sum = optimized_stock_df['stock_head'].sum()
                                             stock_nonzero = (optimized_stock_df['stock_head'] > 0).sum()
-                                            _log_step(f"stock_head列存在: ")
-                                            _log_step(f"  - 总存栏: {stock_sum:,.0f} head")
-                                            _log_step(f"  - 非零行数: {stock_nonzero}/{len(optimized_stock_df)}")
+                                            _log_step(f"stock_head column present: ")
+                                            _log_step(f"  - Total stock: {stock_sum:,.0f} head")
+                                            _log_step(f"  - Non-zero rows: {stock_nonzero}/{len(optimized_stock_df)}")
                                             if stock_sum > 0:
-                                                _log_step(f"  - 范围: {optimized_stock_df['stock_head'].min():.2e} ~ {optimized_stock_df['stock_head'].max():.2e}")
+                                                _log_step(f"  - Range: {optimized_stock_df['stock_head'].min():.2e} ~ {optimized_stock_df['stock_head'].max():.2e}")
                                             else:
-                                                _log_step(f"  -  所有stock_head都是0！")
+                                                _log_step(f"  - All stock_head values are 0.")
                                         else:
-                                            _log_step(f" stock_head列不存在！实际列名: {list(optimized_stock_df.columns)}")
+                                            _log_step(f"stock_head column missing. Actual columns: {list(optimized_stock_df.columns)}")
                                         
                                         # USA examples identified by M49
                                         if 'M49_Country_Code' in optimized_stock_df.columns:
@@ -16741,100 +17483,111 @@ def _run_one_pipeline_impl(paths: DataPaths,
                                             # calculate_stock_from_optimized_production returns M49 codes in country.
                                             us_stock = optimized_stock_df[optimized_stock_df['country'] == "'840"]
                                         if not us_stock.empty:
-                                            _log_step(f"\n美国存栏数据样例（{len(us_stock)}行）:")
+                                            _log_step(f"\nUS stock sample ({len(us_stock)} rows):")
                                             for idx, row in us_stock.head(10).iterrows():
                                                 comm = row.get('commodity', 'N/A')
                                                 yr = row.get('year', 'N/A')
                                                 stock = row.get('stock_head', 0)
                                                 _log_step(f"  {comm:20s} | {yr} | {stock:>15,.0f} head")
                                         else:
-                                            _log_step(f" 美国没有存栏数据")
+                                            _log_step(f" No US stock data")
                                     else:
-                                        _log_step(f" optimized_stock_df为空！")
+                                        _log_step(f" optimized_stock_df is empty.")
                                     _log_step("=" * 80 + "\n")
                                     
-                                    _log_step(f"[DYNAMIC GRASS]   优化后存栏计算完成: {len(optimized_stock_df)} 行")
+                                    _log_step(f"[DYNAMIC GRASS]   Optimized stock computed: {len(optimized_stock_df)} rows")
                                     
                                     # 6c. Calculate grassland demand from optimized stocks.
-                                    if not optimized_stock_df.empty:
+                                    if not livestock_prod_df.empty:
                                         _log_step("\n" + "=" * 80)
-                                        _log_step(" [GRASSLAND诊断] 准备调用build_feed_demand_from_stock")
+                                        _log_step(" [GRASSLAND diag] Calling build_feed_demand_from_stock")
                                         _log_step("=" * 80)
-                                        _log_step(f"输入参数:")
-                                        _log_step(f"  - stock_df行数: {len(optimized_stock_df)}")
-                                        _log_step(f"  - stock_df列名: {list(optimized_stock_df.columns) if not optimized_stock_df.empty else 'N/A'}")
+                                        _log_step(f"Input parameters:")
+                                        _log_step(f"  - stock_df rows: {len(optimized_stock_df)}")
+                                        _log_step(f"  - stock_df columns: {list(optimized_stock_df.columns) if not optimized_stock_df.empty else 'N/A'}")
                                         if not optimized_stock_df.empty and 'stock_head' in optimized_stock_df.columns:
-                                            _log_step(f"  - stock_head>0的行数: {(optimized_stock_df['stock_head'] > 0).sum()}")
-                                        _log_step(f"[DYNAMIC GRASS]   调用build_feed_demand_from_stock计算草地需求...")
+                                            _log_step(f"  - stock_head > 0 rows: {(optimized_stock_df['stock_head'] > 0).sum()}")
+                                        _log_step(f"[DYNAMIC GRASS]   Calling build_feed_demand_from_stock for grassland demand...")
                                         dynamic_feed_outputs = build_feed_demand_from_stock(
                                             stock_df=optimized_stock_df,
+                                            production_df=livestock_prod_df,
+                                            scenario_params=scenario_ctx,
+                                            feed_efficiency=cfg.feed_efficiency,
                                             universe=universe,
                                             maps=item_maps,
                                             paths=paths,
                                             years=active_years,
-                                            conversion_multiplier=stock_feed_multipliers(scenario_ctx, universe.countries, universe.commodities, active_years, base_year=int(cfg.years_hist_end), feed_efficiency=cfg.feed_efficiency),
-                                            feed_requirement_scheme=CFG.get('feed_requirement_scheme'),
+                                            conversion_multiplier=scenario_ctx.get('dm_conversion_multiplier',{}),
+                                            feed_requirement_scheme=effective_cfg.get('feed_requirement_scheme'),
                                         )
+                                        from dmi_reference import check_postprocessing, crop_feed_after_residue_matching
+                                        applied_plan = linear_result.get('residue_feed_plan')
+                                        dynamic_crop_feed_df = crop_feed_after_residue_matching(
+                                            dynamic_feed_outputs, applied_plan.purchases if applied_plan else {})
+                                        check_postprocessing(dynamic_feed_outputs,livestock_prod_df,
+                                            feed_link_coef_map,product_pasture,feed_background,
+                                            base_year=int(cfg.years_hist_end),crop_feed_demand=dynamic_crop_feed_df).to_csv(
+                                                outdir/'dmi_solver_postprocessing_checks.csv',index=False)
                                         # Check build_feed_demand results.
                                         _log_step("\n" + "=" * 80)
-                                        _log_step(" [GRASSLAND诊断] build_feed_demand_from_stock返回结果检查")
+                                        _log_step(" [GRASSLAND diag] build_feed_demand_from_stock result check")
                                         _log_step("=" * 80)
-                                        _log_step(f"返回类型: {type(dynamic_feed_outputs)}")
-                                        _log_step(f"是否有grass_requirement属性: {hasattr(dynamic_feed_outputs, 'grass_requirement')}")
+                                        _log_step(f"Return type: {type(dynamic_feed_outputs)}")
+                                        _log_step(f"Has grass_requirement attribute: {hasattr(dynamic_feed_outputs, 'grass_requirement')}")
                                         if hasattr(dynamic_feed_outputs, 'grass_requirement'):
-                                            _log_step(f"grass_requirement类型: {type(dynamic_feed_outputs.grass_requirement)}")
+                                            _log_step(f"grass_requirement type: {type(dynamic_feed_outputs.grass_requirement)}")
                                         
                                         if hasattr(dynamic_feed_outputs, 'grass_requirement'):
                                             grass_req = dynamic_feed_outputs.grass_requirement
                                             if isinstance(grass_req, pd.DataFrame):
-                                                _log_step(f"[DYNAMIC GRASS]   grass_requirement是DataFrame: 形状={grass_req.shape}, 为空={grass_req.empty}")
+                                                _log_step(f"[DYNAMIC GRASS]   grass_requirement is DataFrame: shape={grass_req.shape}, empty={grass_req.empty}")
                                                 if not grass_req.empty:
                                                     # Validate grass_area_need_ha.
                                                     if 'grass_area_need_ha' in grass_req.columns:
                                                         valid_area_count = grass_req['grass_area_need_ha'].notna().sum()
                                                         total_area = grass_req['grass_area_need_ha'].sum()
-                                                        _log_step(f"[DYNAMIC GRASS]   grass_area_need_ha列: {valid_area_count}/{len(grass_req)} 行非NaN, 总计={total_area:,.0f} ha")
+                                                        _log_step(f"[DYNAMIC GRASS]   grass_area_need_ha: {valid_area_count}/{len(grass_req)} non-NaN rows, total={total_area:,.0f} ha")
                                                         if valid_area_count == 0:
-                                                            _log_step(f"[DYNAMIC GRASS]    所有grass_area_need_ha都是NaN！数据不可用！")
-                                                            _log_step(f"[DYNAMIC GRASS]   可能原因：pasture_yield数据缺失或为0")
+                                                            _log_step(f"[DYNAMIC GRASS]   All grass_area_need_ha values are NaN; data unusable.")
+                                                            _log_step(f"[DYNAMIC GRASS]   Possible cause: pasture_yield missing or 0")
                                                     else:
-                                                        _log_step(f"[DYNAMIC GRASS]    grass_requirement缺少grass_area_need_ha列！")
-                                                        _log_step(f"[DYNAMIC GRASS]   可用列: {list(grass_req.columns)}")
+                                                        _log_step(f"[DYNAMIC GRASS]   grass_requirement missing grass_area_need_ha column.")
+                                                        _log_step(f"[DYNAMIC GRASS]   Available columns: {list(grass_req.columns)}")
                                                     
                                                     dynamic_grass_requirement_df = grass_req
-                                                    _log_step(f"[DYNAMIC GRASS]    动态草地需求计算完成: {len(dynamic_grass_requirement_df)} 行")
+                                                    _log_step(f"[DYNAMIC GRASS]   Dynamic grassland demand computed: {len(dynamic_grass_requirement_df)} rows")
                                                     if hasattr(dynamic_feed_outputs, 'crop_feed_demand'):
-                                                        dynamic_crop_feed_df = dynamic_feed_outputs.crop_feed_demand
                                                         if isinstance(dynamic_crop_feed_df, pd.DataFrame):
-                                                            _log_step(f"[DYNAMIC FEED] crop_feed_demand: {len(dynamic_crop_feed_df)} 行")
+                                                            _log_step(f"[DYNAMIC FEED] crop_feed_demand: {len(dynamic_crop_feed_df)} rows")
                                                         if isinstance(dynamic_crop_feed_df, pd.DataFrame) and not dynamic_crop_feed_df.empty:
                                                             if feed_link_mode == 'dynamic_constraints':
                                                                 _log_step(
-                                                                    "[DYNAMIC FEED] 保留线性模型硬约束中的feed_demand用于供需输出；"
-                                                                    "优化后存栏计算的crop_feed_demand仅用于草地/饲料诊断"
+                                                                    "[DYNAMIC FEED] Retaining linear-model hard-constraint feed_demand for supply/demand outputs; "
+                                                                    "stock-derived crop_feed_demand used only for pasture/feed diagnostics"
                                                                 )
                                                             else:
                                                                 feed_override_df = dynamic_crop_feed_df
-                                                                _log_step("[DYNAMIC FEED] 使用优化后存栏计算的crop_feed_demand替换feed_override_df")
+                                                                _log_step("[DYNAMIC FEED] Replacing feed_override_df with stock-derived crop_feed_demand")
                                                     if hasattr(dynamic_feed_outputs, 'species_dm_detail'):
                                                         dynamic_grass_alloc_df = _build_grass_alloc_df(dynamic_feed_outputs.species_dm_detail)
                                                         if not dynamic_grass_alloc_df.empty:
-                                                            _log_step(f"[DYNAMIC GRASS]   grass_dm_share: {len(dynamic_grass_alloc_df)} 行")
-                                                    # Print comparisons.
+                                                            _log_step(f"[DYNAMIC GRASS]   grass_dm_share: {len(dynamic_grass_alloc_df)} rows")
                                                     if 'year' in dynamic_grass_requirement_df.columns:
                                                         years_list = sorted(dynamic_grass_requirement_df['year'].unique())
-                                                        _log_step(f"[DYNAMIC GRASS]   年份范围: {years_list}")
+                                                        _log_step(f"[DYNAMIC GRASS]   Year range: {years_list}")
                                                         for yr in years_list[:3]:
                                                             yr_area = dynamic_grass_requirement_df[dynamic_grass_requirement_df['year'] == yr]['grass_area_need_ha'].sum()
-                                                            _log_step(f"[DYNAMIC GRASS]     {yr}年全球草地需求: {yr_area:,.0f} ha")
+                                                            _log_step(f"[DYNAMIC GRASS]     Year {yr} global grassland demand: {yr_area:,.0f} ha")
                                                 else:
-                                                    _log_step(f"[DYNAMIC GRASS]    grass_requirement是空DataFrame")
+                                                    _log_step(f"[DYNAMIC GRASS]   grass_requirement is an empty DataFrame")
                                             else:
-                                                _log_step(f"[DYNAMIC GRASS]    grass_requirement不是DataFrame: {type(grass_req)}")
+                                                _log_step(f"[DYNAMIC GRASS]   grass_requirement is not a DataFrame: {type(grass_req)}")
                                         else:
-                                            _log_step(f"[DYNAMIC GRASS]    dynamic_feed_outputs没有grass_requirement属性")
+                                            _log_step(f"[DYNAMIC GRASS]   dynamic_feed_outputs has no grass_requirement attribute")
                             except Exception as e:
-                                _log_step(f"[DYNAMIC GRASS]    动态草地计算失败: {e}")
+                                _log_step(f"[DYNAMIC GRASS] Dynamic grassland calculation failed: {e}")
+                                if paths.pasture_feed_input_mode == 'verified':
+                                    raise RuntimeError('Verified product DMI postprocessing failed') from e
                                 import traceback
                                 traceback.print_exc()
                             
@@ -16935,6 +17688,14 @@ def _run_one_pipeline_impl(paths: DataPaths,
                                             'country':country_name,'iso3':universe.iso3_by_country.get(country_name,''),
                                             'year':int(year),'commodity':'background_herd',
                                             'grass_area_need_ha':float(area)})
+                                    # Same-quality outside-G replacement consumes real pasture
+                                    # in the solver and must enter the identical LUC handoff.
+                                    for origin in linear_result.get('grazing_origin_allocation',[]):
+                                        country_name,m49_code=_resolve_country_and_m49(origin['country'],universe)
+                                        grass_rows.append(dict(M49_Country_Code=m49_code,country=country_name,
+                                            iso3=universe.iso3_by_country.get(country_name,''),year=origin['year'],
+                                            commodity='same_quality_grazing_origin_transfer',
+                                            grass_area_need_ha=origin['additional_pasture_ha']))
                                     if grass_rows:
                                         grass_qs_df = pd.DataFrame(grass_rows)
                                         grass_qs_df = (
@@ -16952,6 +17713,8 @@ def _run_one_pipeline_impl(paths: DataPaths,
                                         )
                                 except Exception as exc:
                                     _log_step(f"[DYNAMIC GRASS] Qs*grassland_coef LUC rebuild failed; keep stock-based grass: {exc}")
+                                    if paths.pasture_feed_input_mode == 'verified':
+                                        raise RuntimeError('Verified pasture handoff failed') from exc
 
                             # Use dynamically calculated grassland demand when available.
                             effective_grass_df = dynamic_grass_requirement_df if not dynamic_grass_requirement_df.empty else grass_requirement_df
@@ -16959,19 +17722,19 @@ def _run_one_pipeline_impl(paths: DataPaths,
                             # Confirm effective_grass_df year coverage.
                             if isinstance(effective_grass_df, pd.DataFrame) and not effective_grass_df.empty and 'year' in effective_grass_df.columns:
                                 eff_years = sorted(effective_grass_df['year'].unique())
-                                _log_step(f"[DYNAMIC GRASS] effective_grass_df年份范围: {eff_years[:5]}...{eff_years[-5:] if len(eff_years) > 5 else ''}")
-                                _log_step(f"[DYNAMIC GRASS] effective_grass_df总行数: {len(effective_grass_df)}")
-                                _log_step(f"[DYNAMIC GRASS] 2080年是否存在: {'是' if 2080 in eff_years else ' 不存在'}")
+                                _log_step(f"[DYNAMIC GRASS] effective_grass_df year range: {eff_years[:5]}...{eff_years[-5:] if len(eff_years) > 5 else ''}")
+                                _log_step(f"[DYNAMIC GRASS] effective_grass_df total rows: {len(effective_grass_df)}")
+                                _log_step(f"[DYNAMIC GRASS] Year 2080 present: {'yes' if 2080 in eff_years else 'no'}")
                                 if 2080 in eff_years:
                                     yr_2080 = effective_grass_df[effective_grass_df['year'] == 2080]
-                                    _log_step(f"[DYNAMIC GRASS] 2080年数据: {len(yr_2080)} 行, 总草地需求={yr_2080['grass_area_need_ha'].sum():,.0f} ha")
+                                    _log_step(f"[DYNAMIC GRASS] Year 2080 data: {len(yr_2080)} rows, total grassland demand={yr_2080['grass_area_need_ha'].sum():,.0f} ha")
                                 else:
-                                    _log_step(f"[DYNAMIC GRASS]  关键问题：effective_grass_df缺少2080年数据！")
-                                    _log_step(f"[DYNAMIC GRASS] 这将导致未来年份草地变化计算错误（fallback到基准年，d_grass=0）")
+                                    _log_step(f"[DYNAMIC GRASS] Key issue: effective_grass_df is missing year 2080 data.")
+                                    _log_step(f"[DYNAMIC GRASS] This will cause erroneous future grassland changes (falling back to base year, d_grass=0)")
                             else:
-                                _log_step(f"[DYNAMIC GRASS]  effective_grass_df为空或无year列")
-                                _log_step(f"[DYNAMIC GRASS]   effective_grass_df类型: {type(effective_grass_df)}")
-                                _log_step(f"[DYNAMIC GRASS]   dynamic_grass_requirement_df行数: {len(dynamic_grass_requirement_df) if isinstance(dynamic_grass_requirement_df, pd.DataFrame) else 'N/A'}")
+                                _log_step(f"[DYNAMIC GRASS] effective_grass_df is empty or missing year column")
+                                _log_step(f"[DYNAMIC GRASS]   effective_grass_df type: {type(effective_grass_df)}")
+                                _log_step(f"[DYNAMIC GRASS]   dynamic_grass_requirement_df rows: {len(dynamic_grass_requirement_df) if isinstance(dynamic_grass_requirement_df, pd.DataFrame) else 'N/A'}")
                             if isinstance(effective_grass_df, pd.DataFrame) and not effective_grass_df.empty and 'year' in effective_grass_df.columns:
                                 missing_grass_years = []
                                 for yr in future_years_needed:
@@ -16980,7 +17743,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
                                         missing_grass_years.append(yr)
                                 if missing_grass_years:
                                     raise ValueError(
-                                        f"LUC: 缺少未来草地需求面积年份 {missing_grass_years}，终止避免d_grass=0"
+                                        f"LUC: missing future grassland demand area for years {missing_grass_years}; aborting to avoid d_grass=0"
                                     )
                             _log_step(f"Aggregate grass demand: {len(grass_requirement_df)} rows")
                             # End dynamic grassland demand calculation.
@@ -17004,10 +17767,10 @@ def _run_one_pipeline_impl(paths: DataPaths,
                             if isinstance(dynamic_grass_requirement_df, pd.DataFrame) and not dynamic_grass_requirement_df.empty:
                                 if 'year' in dynamic_grass_requirement_df.columns and base_year in dynamic_grass_requirement_df['year'].unique():
                                     base_grass_source = dynamic_grass_requirement_df
-                                    base_source_label = '动态(优化后)'
+                                    base_source_label = 'dynamic (optimized)'
                             if base_grass_source is None and isinstance(grass_requirement_df, pd.DataFrame) and not grass_requirement_df.empty:
                                 base_grass_source = grass_requirement_df
-                                base_source_label = '静态(历史)'
+                                base_source_label = 'static (historical)'
                             if isinstance(base_grass_source, pd.DataFrame) and not base_grass_source.empty:
                                 grass_base = base_grass_source[base_grass_source['year'] == base_year].copy()
                                 if not grass_base.empty:
@@ -17017,19 +17780,19 @@ def _run_one_pipeline_impl(paths: DataPaths,
                                     grass_base = grass_base[grass_base['M49_Country_Code'] != '']
                                     grass_need_base_by_m49 = grass_base.groupby('M49_Country_Code')['grass_area_need_ha'].sum().to_dict()
                                     base_total = sum(grass_need_base_by_m49.values())
-                                    _log_step(f"[DEBUG PASTURE]   使用{base_source_label}草料需求基准年({base_year})作为比较基准: {len(grass_need_base_by_m49)} 个国家, 全球总计={base_total:,.0f} ha")
+                                    _log_step(f"[DEBUG PASTURE]   Using {base_source_label} forage demand base year ({base_year}) as benchmark: {len(grass_need_base_by_m49)} countries, global total={base_total:,.0f} ha")
                                     
                                     # Compare grassland demand in 2080.
                                     if isinstance(effective_grass_df, pd.DataFrame) and not effective_grass_df.empty:
                                         grass_2080 = effective_grass_df[effective_grass_df['year'] == 2080]
                                         if not grass_2080.empty:
                                             grass_2080_total = grass_2080['grass_area_need_ha'].sum()
-                                            _log_step(f"\n[LAND DIAG]  全球草地需求汇总:")
-                                            _log_step(f"  2020年（基准）: {base_total:,.0f} ha")
-                                            _log_step(f"  2080年（目标）: {grass_2080_total:,.0f} ha")
-                                            _log_step(f"  变化量:         {grass_2080_total - base_total:,.0f} ha")
+                                            _log_step(f"\n[LAND DIAG] Global grassland demand summary:")
+                                            _log_step(f"  Year 2020 (base):   {base_total:,.0f} ha")
+                                            _log_step(f"  Year 2080 (target): {grass_2080_total:,.0f} ha")
+                                            _log_step(f"  Delta:              {grass_2080_total - base_total:,.0f} ha")
                                         else:
-                                            _log_step(f"[DEBUG PASTURE]    effective_grass_df缺少2080年数据！")
+                                            _log_step(f"[DEBUG PASTURE]   effective_grass_df is missing year 2080 data.")
                             
                             if isinstance(effective_grass_df, pd.DataFrame) and not effective_grass_df.empty:
                                 if 'M49_Country_Code' not in effective_grass_df.columns:
@@ -17038,9 +17801,9 @@ def _run_one_pipeline_impl(paths: DataPaths,
                                 else:
                                     effective_grass_df = effective_grass_df.copy()
                                     effective_grass_df['M49_Country_Code'] = effective_grass_df['M49_Country_Code'].apply(_norm_m49_local)
-                                _log_step("[DEBUG PASTURE] 从草地需求计算草地面积变化...")
+                                _log_step("[DEBUG PASTURE] Computing grassland area changes from grassland demand...")
                                 is_dynamic = not dynamic_grass_requirement_df.empty
-                                _log_step(f"[DEBUG PASTURE]   目标年数据使用{'动态(优化后)' if is_dynamic else '静态(历史)'}草地需求")
+                                _log_step(f"[DEBUG PASTURE]   Target-year data using {'dynamic (optimized)' if is_dynamic else 'static (historical)'} grassland demand")
                                 
                                 if grass_need_base_by_m49:
                                     grass_work = effective_grass_df.copy()
@@ -17139,20 +17902,20 @@ def _run_one_pipeline_impl(paths: DataPaths,
                                         raw_d_grass = float(row.get('d_grassland_raw_need_ha', 0.0) or 0.0)
                                         d_grass = float(row.get('d_grassland_ha', 0.0) or 0.0)
                                         _log_step(f"\n{'=' * 80}")
-                                        _log_step(f" [美国数据流] Step 8: 草地变化量计算 ({yr}年)")
+                                        _log_step(f" [US data flow] Step 8: grassland change calculation (year {yr})")
                                         _log_step(f"{'=' * 80}")
-                                        _log_step(f"  基准年(2020)草地需求: {base_grass_need:>15,.0f} ha")
-                                        _log_step(f"  基准年(2020)草地stock: {base_grass_stock:>15,.0f} ha")
-                                        _log_step(f"  目标年({yr})草地需求:  {yr_grass_need:>15,.0f} ha")
-                                        _log_step(f"  草地需求原始变化量:    {raw_d_grass:>15,.0f} ha")
-                                        _log_step(f"  计入LUC的草地变化量:   {d_grass:>15,.0f} ha")
+                                        _log_step(f"  Base-year (2020) grassland demand: {base_grass_need:>15,.0f} ha")
+                                        _log_step(f"  Base-year (2020) grassland stock:  {base_grass_stock:>15,.0f} ha")
+                                        _log_step(f"  Target-year ({yr}) grassland demand: {yr_grass_need:>15,.0f} ha")
+                                        _log_step(f"  Raw grassland demand delta:        {raw_d_grass:>15,.0f} ha")
+                                        _log_step(f"  LUC-accounted grassland delta:     {d_grass:>15,.0f} ha")
                                         if d_grass == 0:
-                                            _log_step(f"   草地变化为0！检查yr_grass_need是否正确查询到{yr}年数据")
+                                            _log_step(f"   Grassland delta is 0; check whether yr_grass_need found year {yr} data")
                                         _log_step(f"{'=' * 80}\n")
                                 else:
-                                    _log_step("[DEBUG PASTURE]    草地需求数据中没有基准年数据，草地变化保持为0")
+                                    _log_step("[DEBUG PASTURE]   No base-year data in grassland demand; keeping grassland delta at 0")
                             else:
-                                _log_step("[DEBUG PASTURE]    草地需求数据为空，草地变化保持为0")
+                                _log_step("[DEBUG PASTURE]   Grassland demand data is empty; keeping grassland delta at 0")
                             
                             # Dynamic feed demand -> cropland demand correction
                             if isinstance(dynamic_crop_feed_df, pd.DataFrame) and not dynamic_crop_feed_df.empty:
@@ -17180,6 +17943,8 @@ def _run_one_pipeline_impl(paths: DataPaths,
                                         feed_df = feed_df.dropna(subset=['feed_t', 'yield_t_per_ha'])
                                         feed_df = feed_df[feed_df['yield_t_per_ha'] > 0]
                                         feed_df['feed_area_need_ha'] = feed_df['feed_t'] / feed_df['yield_t_per_ha']
+                                        # Domestic field hectares above already include oilcrops sent to feed.
+                                        feed_df.loc[covered_fields(feed_df, cotton_fields), 'feed_area_need_ha'] = 0.
                                         luc_feed_area_comm_df = (
                                             feed_df.groupby(
                                                 ['M49_Country_Code', 'year', 'commodity'],
@@ -17210,7 +17975,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
                                             )
                                             future_areas['feed_area_delta_ha'] = future_areas['feed_area_delta_ha'].fillna(0.0)
                                             feed_2080 = future_areas.loc[future_areas['year'] == 2080, 'feed_area_delta_ha'].sum()
-                                            demand_method_norm = str(CFG.get('demand_method', '') or '').strip().lower()
+                                            demand_method_norm = str(effective_cfg.get('demand_method', '') or '').strip().lower()
                                             feed_mode_norm = str(feed_link_mode or '').strip().lower()
                                             feed_already_in_qs = (
                                                 demand_method_norm.startswith('nutrition')
@@ -17242,9 +18007,9 @@ def _run_one_pipeline_impl(paths: DataPaths,
                                                     - (crop_expansion_beyond_stock - crop_contraction_below_base)
                                                 )
                                                 future_areas['d_cropland_ha'] = crop_expansion_beyond_stock - crop_contraction_below_base
-                                                _log_step(f"[LUC FEED] 2080年饲料驱动耕地增量: {feed_2080:,.0f} ha")
+                                                _log_step(f"[LUC FEED] Year 2080 feed-driven cropland increment: {feed_2080:,.0f} ha")
                                 except Exception as e:
-                                        _log_step(f"[LUC FEED] 动态饲料需求并入耕地失败: {e}")
+                                        _log_step(f"[LUC FEED] Failed to incorporate dynamic feed demand into cropland: {e}")
 
                             # Prefer land-delta variables derived from the same Qs in the S3 linear model.
                             # This aligns LUC postprocessing, forest-stock failure checks, and optimization constraints by country-year.
@@ -17420,22 +18185,22 @@ def _run_one_pipeline_impl(paths: DataPaths,
                                     min_conv_outputs[out_key] = tmp
                             else:
                                 future_areas['d_forest_ha'] = -(future_areas['d_cropland_ha'] + future_areas['d_grassland_ha'])
-                                _log_step(f"[DIAG] future_areas计算d_forest后: {len(future_areas)} 行")
+                                _log_step(f"[DIAG] future_areas after computing d_forest: {len(future_areas)} rows")
                             
                             # Check grassland changes.
                             d_grass_total = future_areas['d_grassland_ha'].sum()
                             d_grass_nonzero = (future_areas['d_grassland_ha'] != 0).sum()
-                            _log_step(f"[DEBUG PASTURE] 全球草地变化汇总: {d_grass_total:,.0f} ha, 非零国家数: {d_grass_nonzero}")
+                            _log_step(f"[DEBUG PASTURE] Global grassland delta total: {d_grass_total:,.0f} ha, non-zero countries: {d_grass_nonzero}")
                             if d_grass_nonzero == 0:
-                                _log_step(f"   警告：所有国家的d_grassland_ha都为0！检查草地需求数据")
+                                _log_step(f"   Warning: d_grassland_ha is 0 for all countries; check grassland demand data")
                                 # Report effective_grass_df demand data.
                                 if isinstance(effective_grass_df, pd.DataFrame):
-                                    _log_step(f"  目标年数据使用: {'dynamic' if not dynamic_grass_requirement_df.empty else 'static'} grass_requirement_df, {len(effective_grass_df)} 行")
+                                    _log_step(f"  Target-year data using: {'dynamic' if not dynamic_grass_requirement_df.empty else 'static'} grass_requirement_df, {len(effective_grass_df)} rows")
                                     if _get_debug_level() >= 1 and not effective_grass_df.empty:
                                         sample = effective_grass_df.head(3)
-                                        _log_step(f"  样本:\n{sample.to_string()}")
+                                        _log_step(f"  Sample:\n{sample.to_string()}")
                                 else:
-                                    _log_step(f"   effective_grass_df 为空或None！")
+                                    _log_step(f"   effective_grass_df is empty or None.")
                             
                             if 'country' not in future_areas.columns or future_areas['country'].isna().any():
                                 region_label_map = {}
@@ -17564,32 +18329,31 @@ def _run_one_pipeline_impl(paths: DataPaths,
                                     debug_log_dir = log_dir  # Use the scenario Log directory.
                                     debug_deltas_path = debug_log_dir / "luc_deltas_debug.csv"
                                     luc_deltas_df.to_csv(debug_deltas_path, index=False, encoding='utf-8-sig')
-                                    _log_step(f"   保存诊断数据: {debug_deltas_path}")
+                                    _log_step(f"   Saved diagnostic data: {debug_deltas_path}")
                                 except Exception as e:
-                                    _log_step(f"   保存deltas诊断数据失败: {e}")
+                                    _log_step(f"   Failed to save deltas diagnostic data: {e}")
                             
-                            # Print recalculated LUC deltas.
                             for yr in sorted(luc_deltas_df['year'].unique()):
                                 yr_data = luc_deltas_df[luc_deltas_df['year'] == yr]
                                 d_crop_sum = yr_data['d_cropland_ha'].sum()
                                 d_grass_sum = yr_data['d_grassland_ha'].sum()
                                 d_forest_sum = yr_data['d_forest_ha'].sum()
-                                print(f"[LUC RECALC] {yr}年全球: d_cropland={d_crop_sum:,.0f} ha, d_grassland={d_grass_sum:,.0f} ha, d_forest={d_forest_sum:,.0f} ha")
+                                print(f"[LUC RECALC] Year {yr} global: d_cropland={d_crop_sum:,.0f} ha, d_grassland={d_grass_sum:,.0f} ha, d_forest={d_forest_sum:,.0f} ha")
                             
                             # Rebuild coarse_transitions_df immediately, including grassland.
                             coarse_transitions_df = _build_coarse_transitions_from_deltas(luc_deltas_df, universe.iso3_by_country)
                             if not coarse_transitions_df.empty:
                                 coarse_transitions_df['iso3'] = coarse_transitions_df['iso3'].astype(str)
-                                _log_step(f"   重新构建 coarse_transitions_df: {len(coarse_transitions_df)} 行")
+                                _log_step(f"   Rebuilt coarse_transitions_df: {len(coarse_transitions_df)} rows")
                                 
                                 # Save constrained transitions.
                                 if _get_debug_level() >= 1:
                                     try:
                                         debug_coarse_path = os.path.join(log_dir, "coarse_transitions_debug.csv")
                                         coarse_transitions_df.to_csv(debug_coarse_path, index=False, encoding='utf-8-sig')
-                                        _log_step(f"   保存诊断数据: {debug_coarse_path}")
+                                        _log_step(f"   Saved diagnostic data: {debug_coarse_path}")
                                     except Exception as e:
-                                        _log_step(f"   保存coarse诊断数据失败: {e}")
+                                        _log_step(f"   Failed to save coarse diagnostic data: {e}")
                                 
                                 # Check pasture transitions.
                                 for yr in [2030, 2050, 2080]:
@@ -17597,13 +18361,12 @@ def _run_one_pipeline_impl(paths: DataPaths,
                                     if not yr_data.empty:
                                         f_to_p = yr_data['forest_to_pasture'].sum()
                                         p_to_f = yr_data['pasture_to_forest'].sum()
-                                        _log_step(f"  [PASTURE CHECK] {yr}年: forest_to_pasture={f_to_p:,.0f}, pasture_to_forest={p_to_f:,.0f} ha")
+                                        _log_step(f"  [PASTURE CHECK] Year {yr}: forest_to_pasture={f_to_p:,.0f}, pasture_to_forest={p_to_f:,.0f} ha")
                             else:
-                                _log_step(f"   coarse_transitions_df 重构后为空！")
+                                _log_step(f"   coarse_transitions_df is empty after rebuild.")
 
-                            # Solver land conversion variables are kept as diagnostics only.
-                            # LUC emissions below are rebuilt from solved Qs-derived land demand,
-                            # with forest stock caps, because that is the realized post-solve land use.
+                            # Final solved gross directions are the authoritative LUC activity account.
+                            # Demand-derived land changes below are comparisons, never replacement flows.
                             linear_coarse_df, linear_luc_deltas_df, linear_land_flows_df = (
                                 _build_land_transition_frames_from_linear_result(linear_result, universe)
                             )
@@ -17612,12 +18375,12 @@ def _run_one_pipeline_impl(paths: DataPaths,
                                 solver_luc_deltas_df = linear_luc_deltas_df.copy()
                                 solver_land_flows_df = linear_land_flows_df.copy()
                                 solver_flow_role = (
-                                    "将作为solver_luc/optimize_luc的LUC输入"
+                                    "will serve as LUC input for solver_luc/optimize_luc"
                                     if luc_uses_solver_land_state
-                                    else "仅作诊断，不覆盖Qs口径LUC输入"
+                                    else "diagnostic only; does not override Qs-based LUC input"
                                 )
                                 _log_step(
-                                    f"[LUC SOLVER-FLOWS DIAG] 线性求解器土地转换变量{solver_flow_role}: "
+                                    f"[LUC SOLVER-FLOWS DIAG] Linear solver land-transition variables ({solver_flow_role}): "
                                     f"rows={len(solver_coarse_transitions_df)}, "
                                     f"forest_to_cropland={solver_coarse_transitions_df['forest_to_cropland'].sum():,.0f} ha, "
                                     f"forest_to_pasture={solver_coarse_transitions_df['forest_to_pasture'].sum():,.0f} ha"
@@ -17628,11 +18391,11 @@ def _run_one_pipeline_impl(paths: DataPaths,
                                         solver_coarse_transitions_df.to_csv(debug_solver_coarse_path, index=False, encoding='utf-8-sig')
                                         debug_solver_delta_path = os.path.join(log_dir, "luc_deltas_solver_flows.csv")
                                         solver_luc_deltas_df.to_csv(debug_solver_delta_path, index=False, encoding='utf-8-sig')
-                                        _log_step(f"   保存求解器LUC转换诊断: {debug_solver_coarse_path}")
+                                        _log_step(f"   Saved solver LUC transition diagnostics: {debug_solver_coarse_path}")
                                     except Exception as e:
-                                        _log_step(f"   保存求解器LUC转换诊断失败: {e}")
+                                        _log_step(f"   Failed to save solver LUC transition diagnostics: {e}")
                             else:
-                                _log_step("[LUC SOLVER-FLOWS DIAG] 未找到线性求解器土地转换变量诊断")
+                                _log_step("[LUC SOLVER-FLOWS DIAG] No linear-solver land-transition variable diagnostics found")
                             
                             # Build LUC deltas and final LUH2 absolute land cover from demand differences.
                             # d_cropland_ha/d_grassland_ha come from demand differences, independent of LUH2 cover.
@@ -17640,9 +18403,9 @@ def _run_one_pipeline_impl(paths: DataPaths,
                             if not base_areas.empty:
                                 # Check base_area_df.
                                 if isinstance(base_area_df, pd.DataFrame) and not base_area_df.empty:
-                                    _log_step(f"[BASE AREA] base_area_df状态: {len(base_area_df)} 行, 列={list(base_area_df.columns)}")
+                                    _log_step(f"[BASE AREA] base_area_df status: {len(base_area_df)} rows, cols={list(base_area_df.columns)}")
                                 else:
-                                    _log_step(f"[BASE AREA]  base_area_df为空或不存在！")
+                                    _log_step(f"[BASE AREA] base_area_df is empty or missing.")
 
                                 # 1) Summarize DS demand-based areas.
                                 target_years = sorted(set([base_year] + future_areas['year'].unique().tolist()))
@@ -17661,7 +18424,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
                                             how='left'
                                         )
                                         crop_need_df['feed_area_delta_ha'] = crop_need_df['feed_area_delta_ha'].fillna(0.0)
-                                        demand_method_norm = str(CFG.get('demand_method', '') or '').strip().lower()
+                                        demand_method_norm = str(effective_cfg.get('demand_method', '') or '').strip().lower()
                                         feed_mode_norm = str(feed_link_mode or '').strip().lower()
                                         feed_already_in_qs = (
                                             demand_method_norm.startswith('nutrition')
@@ -17757,11 +18520,11 @@ def _run_one_pipeline_impl(paths: DataPaths,
                                             pak_ds['d_cropland_ha'] = pak_ds['crop_area_need_ha'] - base_crop
                                             pak_ds['d_grassland_ha'] = pak_ds['grass_area_need_ha'] - base_grass
                                             pak_ds = pak_ds.sort_values('year')
-                                            _log_step("[PAKISTAN DS] 2020/2080 需求面积与delta:")
+                                            _log_step("[PAKISTAN DS] 2020/2080 demand areas and deltas:")
                                             if _get_debug_level() >= 1:
                                                 _log_step(pak_ds[['year', 'crop_area_need_ha', 'grass_area_need_ha', 'd_cropland_ha', 'd_grassland_ha']].to_string(index=False))
                                     except Exception as _pak_exc:
-                                        _log_step(f"[PAKISTAN DS] 输出失败: {_pak_exc}")
+                                        _log_step(f"[PAKISTAN DS] Output failed: {_pak_exc}")
                                     try:
                                         share_frames = []
                                         if isinstance(grass_alloc_df, pd.DataFrame) and not grass_alloc_df.empty:
@@ -17834,8 +18597,8 @@ def _run_one_pipeline_impl(paths: DataPaths,
                                             'iso3': row.get('iso3', '')
                                         }
 
-                                _log_step(f"[PERIOD BUILD] future_areas行数: {len(future_areas)}, 年份: {sorted(future_areas['year'].unique())}")
-                                _log_step(f"[PERIOD BUILD] future_areas国家数: {future_areas['country'].nunique()}")
+                                _log_step(f"[PERIOD BUILD] future_areas rows: {len(future_areas)}, years: {sorted(future_areas['year'].unique())}")
+                                _log_step(f"[PERIOD BUILD] future_areas countries: {future_areas['country'].nunique()}")
                                 def _resolve_m49_for_base(row):
                                     m49_val = row.get('M49_Country_Code') or row.get('country')
                                     m49_norm = _infer_m49_code(m49_val)
@@ -17852,12 +18615,12 @@ def _run_one_pipeline_impl(paths: DataPaths,
                                     })[['M49_Country_Code', 'country', 'iso3', 'year', 'cropland_ha', 'forest_ha', 'grassland_ha']]
 
                                 try:
-                                    forest_tol_rate_for_qs = float(CFG.get('land_soft_constraints_max_over_cap_rate', 0.0) or 0.0)
+                                    forest_tol_rate_for_qs = float(effective_cfg.get('land_soft_constraints_max_over_cap_rate', 0.0) or 0.0)
                                 except Exception:
                                     forest_tol_rate_for_qs = 0.0
                                 forest_tol_rate_for_qs = max(0.0, forest_tol_rate_for_qs)
                                 try:
-                                    forest_ratio_for_qs = float(CFG.get('forest_nonneg_ratio', 1.0) or 1.0)
+                                    forest_ratio_for_qs = float(effective_cfg.get('forest_nonneg_ratio', 1.0) or 1.0)
                                 except Exception:
                                     forest_ratio_for_qs = 1.0
                                 if not np.isfinite(forest_ratio_for_qs) or forest_ratio_for_qs <= 0.0:
@@ -17938,6 +18701,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
                                         diag_maps = {
                                             'solver_nonforest_to_cropland_ha': _diag_result_area_by_m49_year('nonforest_to_cropland'),
                                             'solver_nonforest_to_grassland_ha': _diag_result_area_by_m49_year('nonforest_to_grassland'),
+                                            'solver_nonforest_to_forest_ha': _diag_result_area_by_m49_year('nonforest_to_forest'),
                                             'solver_forest_to_cropland_ha': _diag_result_area_by_m49_year('forest_to_cropland'),
                                             'solver_forest_to_grassland_ha': _diag_result_area_by_m49_year('forest_to_grassland'),
                                             'solver_cropland_to_forest_ha': _diag_result_area_by_m49_year('cropland_to_forest'),
@@ -18065,6 +18829,12 @@ def _run_one_pipeline_impl(paths: DataPaths,
                                                 })
                                             if s3_rows:
                                                 s3_df = pd.DataFrame(s3_rows)
+                                                joint_diag = cotton_fields.loc[
+                                                    cotton_fields.year.eq(base_year) |
+                                                    pd.MultiIndex.from_frame(cotton_fields[['M49_Country_Code', 'year']]).isin(violation_keys),
+                                                    ['M49_Country_Code', 'year', 'commodity', 'crop_area_ha']
+                                                ].rename(columns={'crop_area_ha': 's3_crop_area_ha'})
+                                                s3_df = pd.concat([s3_df.loc[~covered_fields(s3_df, joint_diag)], joint_diag], ignore_index=True)
                                                 s3_base = (
                                                     s3_df[s3_df['year'] == base_year]
                                                     .groupby(['M49_Country_Code', 'commodity'], as_index=False)['s3_crop_area_ha']
@@ -18135,7 +18905,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
                                     raw_fp = float(raw_qs_coarse_df.get('forest_to_pasture', pd.Series(dtype=float)).sum()) if not raw_qs_coarse_df.empty else 0.0
                                     capped_loss = float(qs_stock_luc_deltas_df.get('forest_loss_capped_ha', pd.Series(dtype=float)).sum()) if isinstance(qs_stock_luc_deltas_df, pd.DataFrame) else 0.0
                                     _log_step(
-                                        "[LUC QS-STOCK] 使用Qs反推面积重建LUC，且按forest_nonneg_ratio放宽后的基期森林stock校验: "
+                                        "[LUC QS-STOCK] Rebuilt LUC from Qs-implied areas and validated against forest_nonneg_ratio-scaled base forest stock: "
                                         f"rows={len(coarse_transitions_df)}, "
                                         f"forest_to_cropland={coarse_transitions_df['forest_to_cropland'].sum():,.0f} ha, "
                                         f"forest_to_pasture={coarse_transitions_df['forest_to_pasture'].sum():,.0f} ha, "
@@ -18145,7 +18915,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
                                     )
                                     if isinstance(solver_coarse_transitions_df, pd.DataFrame) and not solver_coarse_transitions_df.empty:
                                         _log_step(
-                                            "[LUC COMPARE] solver-flow诊断 vs Qs-stock LUC: "
+                                            "[LUC COMPARE] solver-flow diagnostics vs Qs-stock LUC: "
                                             f"solver forest_to_crop={solver_coarse_transitions_df['forest_to_cropland'].sum():,.0f} ha, "
                                             f"solver forest_to_pasture={solver_coarse_transitions_df['forest_to_pasture'].sum():,.0f} ha; "
                                             f"Qs forest_to_crop={coarse_transitions_df['forest_to_cropland'].sum():,.0f} ha, "
@@ -18154,7 +18924,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
                                 elif isinstance(qs_stock_luc_deltas_df, pd.DataFrame) and not qs_stock_luc_deltas_df.empty:
                                     luc_deltas_df = qs_stock_luc_deltas_df.copy()
                                     coarse_transitions_df = qs_stock_coarse_df.copy()
-                                    _log_step("[LUC QS-STOCK] Qs面积变化未产生森林gross LUC，使用空coarse transitions")
+                                    _log_step("[LUC QS-STOCK] Qs area changes produced no gross forest LUC; using empty coarse transitions")
 
                                 # Final state: LUH2 baseline + crop/grass deltas.
                                 future_end = future_areas.copy()
@@ -18263,12 +19033,12 @@ def _run_one_pipeline_impl(paths: DataPaths,
                                 luc_period_end_df = future_end[['M49_Country_Code', 'country', 'iso3', 'year', 'cropland_ha', 'forest_ha', 'grassland_ha']].copy()
                                 luc_landcover_future_df = luc_period_end_df.copy()
                                 try:
-                                    forest_tol_rate = float(CFG.get('land_soft_constraints_max_over_cap_rate', 0.0) or 0.0)
+                                    forest_tol_rate = float(effective_cfg.get('land_soft_constraints_max_over_cap_rate', 0.0) or 0.0)
                                 except Exception:
                                     forest_tol_rate = 0.0
                                 forest_tol_rate = max(0.0, forest_tol_rate)
                                 try:
-                                    forest_ratio_for_qs = float(CFG.get('forest_nonneg_ratio', 1.0) or 1.0)
+                                    forest_ratio_for_qs = float(effective_cfg.get('forest_nonneg_ratio', 1.0) or 1.0)
                                 except Exception:
                                     forest_ratio_for_qs = 1.0
                                 if not np.isfinite(forest_ratio_for_qs) or forest_ratio_for_qs <= 0.0:
@@ -18459,7 +19229,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
                                         solver_land_state_df,
                                         luc_land_area_ds_period_df,
                                         linear_result,
-                                        CFG,
+                                        effective_cfg,
                                         universe,
                                     )
                                     if isinstance(luc_solver_consistency_checks_df, pd.DataFrame) and not luc_solver_consistency_checks_df.empty:
@@ -18486,21 +19256,18 @@ def _run_one_pipeline_impl(paths: DataPaths,
                                                 f"{failed_checks[['check', 'violating_rows', 'max_violation_ha']].to_dict('records')}; "
                                                 f"report={check_path}"
                                             )
-                                        demand_fail = failed_checks[
-                                            failed_checks['check'] == 'solver_land_satisfies_effective_demand'
-                                        ]
-                                        if bool(CFG.get('luc_solver_luc_strict_checks', True)) and not demand_fail.empty:
+                                        if not failed_checks.empty:
                                             raise RuntimeError(
-                                                "LUC_SOLVER_DEMAND_VIOLATION: solver_luc land state does not "
-                                                f"cover solver effective crop/pasture demand; report={check_path}"
+                                                "LUC_SOLVER_CONSISTENCY_VIOLATION: "
+                                                f"failed_checks={failed_checks['check'].tolist()}; report={check_path}"
                                             )
 
                                     _log_step(
-                                        "[LUC SOLVER-LAND] 使用solver actual land state作为LUC主口径: "
+                                        "[LUC SOLVER-LAND] Using solver actual land state as primary LUC basis: "
                                         f"state_rows={len(solver_land_state_df)}, "
                                         f"deltas_rows={len(luc_deltas_df) if isinstance(luc_deltas_df, pd.DataFrame) else 0}, "
                                         f"gross_rows={len(coarse_transitions_df) if isinstance(coarse_transitions_df, pd.DataFrame) else 0}; "
-                                        f"保留Qs demand_delta诊断 rows={len(qs_luc_period_end_df)}"
+                                        f"retained Qs demand_delta diagnostics rows={len(qs_luc_period_end_df)}"
                                     )
                                 
                                 # luc_period_start_df/luc_period_end_df were constructed above:
@@ -18520,17 +19287,22 @@ def _run_one_pipeline_impl(paths: DataPaths,
                                     var_name='land_use_change',
                                     value_name='change_ha'
                                 )
-                                _log_step(f"   同步更新 luc_change_long: {len(luc_change_long)} 行")
+                                _log_step(f"   Synced luc_change_long: {len(luc_change_long)} rows")
                             
-                            _log_step(f"   基于Qs重新计算LUC deltas完成: {len(luc_deltas_df)} 行")
+                            _log_step(f"   Recalculated LUC deltas from Qs: {len(luc_deltas_df)} rows")
                         else:
-                            _log_step("   无法计算LUC deltas: 缺少未来年份数据或基准年数据")
+                            _log_step("   Cannot compute LUC deltas: missing future-year or base-year data")
                     else:
-                        _log_step("   无法计算LUC deltas: yield_df 为空")
+                        _log_step("   Cannot compute LUC deltas: yield_df is empty")
+            elif paths.pasture_feed_input_mode == 'verified':
+                raise ValueError("Missing solved production for verified land and feed accounting")
             else:
-                _log_step("   Qs 为空，保留原有 luc_deltas_df")
+                _log_step("   Qs is empty; retaining existing luc_deltas_df")
         except Exception as e:
-            _log_step(f"   基于Qs重新计算LUC失败: {e}")
+            _log_step(f"   Failed to recalculate LUC from Qs: {e}")
+            # The formal verified route cannot fall back to demand-derived or stale land flows.
+            if paths.pasture_feed_input_mode == 'verified':
+                raise
             if (
                 str(e).startswith("LUC_YIELD_MERGE")
                 or str(e).startswith("LUC_POSTPROCESS_NEGATIVE_FOREST")
@@ -18640,12 +19412,12 @@ def _run_one_pipeline_impl(paths: DataPaths,
                 f"pasture_alloc_rows={len(luc_pasture_alloc_df) if isinstance(luc_pasture_alloc_df, pd.DataFrame) else 0}"
             )
         except Exception as alloc_exc:
-            _log_step(f"[LUC ALLOC] 分配表构建失败: {alloc_exc}")
+            _log_step(f"[LUC ALLOC] Failed to build allocation table: {alloc_exc}")
         
         # 9.5) Read historical and calculate future LUC emissions.
-        _log_step("开始处理LUC排放（历史+未来）")
+        _log_step("Processing LUC emissions (historical + future)")
         try:
-            luc_hist_path = os.path.join(get_input_base(), 'Emission', 'Emission_LULUCF_Historical_updated.xlsx')
+            luc_hist_path = get_data_path('history_land_emissions')
             # Read historical LUC emissions.
             luc_hist_df = pd.DataFrame()
             if os.path.exists(luc_hist_path):
@@ -18653,11 +19425,11 @@ def _run_one_pipeline_impl(paths: DataPaths,
                     luc_hist_df = read_luc_historical_emissions(
                         hist_file=luc_hist_path,
                         dict_v3_path=paths.dict_v3_path,
-                        years=active_years
+                        years=emission_years
                     )
-                    _log_step(f"读取历史LUC排放: {len(luc_hist_df)} 行")
+                    _log_step(f"Loaded historical LUC emissions: {len(luc_hist_df)} rows")
                 except Exception as e:
-                    _log_step(f"[WARN] 读取历史LUC排放失败: {e}")
+                    _log_step(f"[WARN] Failed to read historical LUC emissions: {e}")
             # Calculate LUC emissions for years >2020.
             luc_future_dict = {}
             try:
@@ -18689,8 +19461,8 @@ def _run_one_pipeline_impl(paths: DataPaths,
                     not isinstance(coarse_transitions_df, pd.DataFrame) or coarse_transitions_df.empty
                 ):
                     _log_step(
-                        "  [INFO] solver_luc未产生gross forest conversion flows；"
-                        "De/Reforestation_crop/pasture驱动为0，Forest过程仍使用solver forest actual"
+                        "  [INFO] solver_luc produced no gross forest conversion flows; "
+                        "De/Reforestation_crop/pasture drivers are 0, Forest process still uses solver actual forest"
                     )
                     luc_area_for_future = pd.DataFrame(columns=[
                         'M49_Country_Code', 'country', 'iso3', 'year',
@@ -18701,7 +19473,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
                         'cropland_ha', 'grassland_ha', 'forest_ha',
                     ])
                 elif isinstance(coarse_transitions_df, pd.DataFrame) and not coarse_transitions_df.empty:
-                    _log_step("  [INFO] 使用 coarse_transitions_df 的 gross forest->crop/pasture 构建LUC排放输入")
+                    _log_step("  [INFO] Building LUC emissions input from coarse_transitions_df gross forest->crop/pasture")
                     luc_area_for_future = coarse_transitions_df.copy()
                     if 'M49_Country_Code' not in luc_area_for_future.columns:
                         luc_area_for_future['M49_Country_Code'] = np.nan
@@ -18727,8 +19499,8 @@ def _run_one_pipeline_impl(paths: DataPaths,
                                 .to_dict('records')
                             )
                         _log_step(
-                            f"  [WARN] gross coarse transitions 有 {missing_m49_count} 行无法映射M49，"
-                            f"将被剔除；样本={sample_missing}"
+                            f"  [WARN] {missing_m49_count} gross coarse transition rows could not be mapped to M49 "
+                            f"and will be dropped; sample={sample_missing}"
                         )
                     for col in [
                         'forest_to_cropland', 'forest_to_pasture',
@@ -18746,9 +19518,8 @@ def _run_one_pipeline_impl(paths: DataPaths,
                     luc_area_for_future['d_grassland_net_ha'] = (
                         luc_area_for_future['forest_to_pasture'] - luc_area_for_future['pasture_to_forest']
                     )
-                    luc_area_for_future['d_forest_net_ha'] = -(
-                        luc_area_for_future['d_cropland_net_ha'] + luc_area_for_future['d_grassland_net_ha']
-                    )
+                    luc_area_for_future['d_forest_net_ha'] = (luc_area_for_future.get('nonforest_to_forest', 0.)
+                        - luc_area_for_future['d_cropland_net_ha'] - luc_area_for_future['d_grassland_net_ha'])
                     # De/Reforestation process emissions use net area change:
                     # forest->crop/pasture is positive, crop/pasture->forest is negative.
                     # Gross flow columns remain available for diagnostics and source tracing.
@@ -18793,7 +19564,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
 
                 # Fallback: net-demand luc_deltas_df.
                 elif isinstance(luc_deltas_df, pd.DataFrame) and not luc_deltas_df.empty:
-                    _log_step("  [INFO]  【优先级1】使用 luc_deltas_df（需求差值）构建LUC排放输入")
+                    _log_step("  [INFO] [Priority 1] Building LUC emissions input from luc_deltas_df (demand deltas)")
                     luc_area_for_future = luc_deltas_df.copy()
                     if 'iso3' not in luc_area_for_future.columns:
                         luc_area_for_future['iso3'] = luc_area_for_future['country'].map(universe.iso3_by_country)
@@ -18833,11 +19604,11 @@ def _run_one_pipeline_impl(paths: DataPaths,
                         luc_area_for_future = luc_area_for_future[luc_area_for_future['year'] > 2020]
                     if 'd_grassland_ha' in luc_area_for_future.columns:
                         grass_2080 = luc_area_for_future.loc[luc_area_for_future['year'] == 2080, 'd_grassland_ha'].sum()
-                        _log_step(f"  [INFO] 2080年grassland delta总计: {grass_2080:,.0f} ha")
+                        _log_step(f"  [INFO] Year 2080 total grassland delta: {grass_2080:,.0f} ha")
                 
                 # Priority 2: forest-constrained coarse_transitions_df.
                 elif isinstance(coarse_transitions_df, pd.DataFrame) and not coarse_transitions_df.empty:
-                    _log_step("  [INFO]  使用 coarse_transitions_df（经森林约束）计算LUC排放")
+                    _log_step("  [INFO] Computing LUC emissions from coarse_transitions_df (forest-constrained)")
                     
                     # Build luc_area_for_future from coarse_transitions.
                     luc_area_for_future = coarse_transitions_df.copy()
@@ -18856,11 +19627,8 @@ def _run_one_pipeline_impl(paths: DataPaths,
                         luc_area_for_future.get('forest_to_pasture', 0) - 
                         luc_area_for_future.get('pasture_to_forest', 0)
                     )
-                    # Forest change = -(cropland change + grassland change), preserving total area.
-                    luc_area_for_future['forest_ha'] = -(
-                        luc_area_for_future['cropland_ha'] + 
-                        luc_area_for_future['grassland_ha']
-                    )
+                    luc_area_for_future['forest_ha'] = (luc_area_for_future.get('nonforest_to_forest', 0.)
+                        - luc_area_for_future['cropland_ha'] - luc_area_for_future['grassland_ha'])
                     
                     if 'year' in luc_area_for_future.columns:
                         luc_area_for_future['year'] = luc_area_for_future['year'].astype(int)
@@ -18877,20 +19645,20 @@ def _run_one_pipeline_impl(paths: DataPaths,
                         data_2080 = luc_area_for_future[luc_area_for_future['year'] == 2080]
                         crop_2080 = data_2080['cropland_ha'].sum()
                         forest_2080 = data_2080['forest_ha'].sum()
-                        _log_step(f"  [INFO]  2080年净变化（经森林约束）: cropland={crop_2080:,.0f} ha, forest={forest_2080:,.0f} ha")
+                        _log_step(f"  [INFO] Year 2080 net change (forest-constrained): cropland={crop_2080:,.0f} ha, forest={forest_2080:,.0f} ha")
                     
-                    _log_step(f"  [INFO] 准备LUC排放计算数据（coarse_transitions）: {len(luc_area_for_future)} 行, 非零={non_zero_count}")
+                    _log_step(f"  [INFO] Prepared LUC emissions input (coarse_transitions): {len(luc_area_for_future)} rows, non-zero={non_zero_count}")
                     
                     # Validate grassland_ha.
                     if 'grassland_ha' in luc_area_for_future.columns:
                         grass_count = (luc_area_for_future['grassland_ha'] != 0).sum()
-                        _log_step(f"  [INFO] grassland_ha非零行数: {grass_count}")
+                        _log_step(f"  [INFO] Non-zero grassland_ha rows: {grass_count}")
                     else:
-                        _log_step(f"  [WARN]  coarse_transitions未包含grassland_ha，将导致排放缺失！")
+                        _log_step(f"  [WARN] coarse_transitions does not contain grassland_ha; emissions will be missing.")
                     
                 elif isinstance(luc_area_df, pd.DataFrame) and not luc_area_df.empty:
                     # Priority 4, final fallback: luc_area_df.
-                    _log_step("  [WARN]  【优先级4】所有优先数据源不可用，最终回退使用luc_area_df")
+                    _log_step("  [WARN] [Priority 4] All preferred data sources unavailable; falling back to luc_area_df")
                     if 'iso3' in luc_area_df.columns:
                         luc_area_for_future = luc_area_df.copy()
                         luc_area_for_future['M49_Country_Code'] = luc_area_for_future['iso3'].map(iso3_to_m49_map)
@@ -19033,9 +19801,9 @@ def _run_one_pipeline_impl(paths: DataPaths,
                     if {'forest_to_pasture', 'pasture_to_forest'}.issubset(out.columns):
                         out['d_grassland_net_ha'] = out['forest_to_pasture'] - out['pasture_to_forest']
                     if {'d_cropland_net_ha', 'd_grassland_net_ha'}.issubset(out.columns):
-                        out['d_forest_net_ha'] = -(out['d_cropland_net_ha'] + out['d_grassland_net_ha'])
+                        out['d_forest_net_ha'] = out.get('nonforest_to_forest', 0.) - out['d_cropland_net_ha'] - out['d_grassland_net_ha']
                     if {'cropland_ha', 'grassland_ha'}.issubset(out.columns):
-                        out['forest_ha'] = -(out['cropland_ha'] + out['grassland_ha'])
+                        out['forest_ha'] = out.get('nonforest_to_forest', 0.) - out['cropland_ha'] - out['grassland_ha']
 
                     out = out.drop(columns=['_anchor_clip_year'])
                     _log_step(
@@ -19082,7 +19850,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
                                     pass
                         if rw_rows:
                             roundwood_for_future = pd.DataFrame(rw_rows)
-                            _log_step(f" 从模型结果提取 Roundwood 产量: {len(roundwood_for_future)} 行")
+                            _log_step(f" Extracted Roundwood production from model results: {len(roundwood_for_future)} rows")
                             if 'M49_Country_Code' in roundwood_for_future.columns:
                                 m49_series = roundwood_for_future['M49_Country_Code']
                                 missing_m49 = int(m49_series.isna().sum() + m49_series.astype(str).str.strip().eq('').sum())
@@ -19093,7 +19861,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
                             # Check future data.
                             future_rw = roundwood_for_future[roundwood_for_future['year'] > 2020]
                             if len(future_rw) > 0:
-                                _log_step(f"  未来年份 Roundwood: {len(future_rw)} 行，年份 {sorted(future_rw['year'].unique())}")
+                                _log_step(f"  Future-year Roundwood: {len(future_rw)} rows, years {sorted(future_rw['year'].unique())}")
                             # Check Roundwood changes across years.
                             us_rw = roundwood_for_future[roundwood_for_future['country'] == 'United States of America']
                             if not us_rw.empty:
@@ -19101,15 +19869,15 @@ def _run_one_pipeline_impl(paths: DataPaths,
                                     year_data = us_rw[us_rw['year'] == year]
                                     if not year_data.empty:
                                         prod = year_data['roundwood_m3'].iloc[0]
-                                        _log_step(f"  [诊断] U.S. Roundwood {year}: {prod:,.0f} m³")
+                                        _log_step(f"  [Diag] U.S. Roundwood {year}: {prod:,.0f} m3")
                         else:
-                            _log_step(f" 模型中 Qs 无 Roundwood 数据（Qs_dict keys 数量: {len(Qs_dict)}）")
+                            _log_step(f" No Roundwood data in model Qs (Qs_dict keys: {len(Qs_dict)})")
                 except Exception as e:
-                    _log_step(f" 从模型结果提取 Roundwood 失败: {e}")
+                    _log_step(f"Failed to extract Roundwood from model results: {e}")
                 
                 # Fall back to historical data if Roundwood is absent from the model/universe.commodities.
                 if roundwood_for_future.empty and isinstance(roundwood_supply_df, pd.DataFrame) and not roundwood_supply_df.empty:
-                    _log_step(" 模型中无 Roundwood 产量，使用历史数据（仅历史年份有效）")
+                    _log_step(" No Roundwood production in model; using historical data (historical years only)")
                     roundwood_for_future = roundwood_supply_df.copy()
                     if 'iso3' in roundwood_for_future.columns:
                         iso3_to_country = {v: k for k, v in universe.iso3_by_country.items()}
@@ -19147,6 +19915,8 @@ def _run_one_pipeline_impl(paths: DataPaths,
                 # Use luc_hist_df emissions and historical roundwood_supply_df production.
                 # Calculate country factors to align future projections with historical data.
                 historical_wood_harvest_ef: Dict[str, float] = {}
+                historical_wood_harvest_ef_basis = luc_hist_df.attrs.get(
+                    'wood_harvest_ef_basis', 'gross_emissions')
                 try:
                     if not luc_hist_df.empty and isinstance(roundwood_supply_df, pd.DataFrame) and not roundwood_supply_df.empty:
                         # Extract 2020 Wood harvest emissions from historical LUC.
@@ -19234,7 +20004,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
                                     rw_hist.loc[still_missing_mask, 'M49_norm'] = country_name_m49.loc[still_missing_mask]
                             missing_rw = (rw_hist['M49_norm'] == '').sum()
                             if missing_rw:
-                                _log_step(f" Roundwood 2020缺少M49匹配: {missing_rw}/{len(rw_hist)}")
+                                _log_step(f" Roundwood 2020 missing M49 match: {missing_rw}/{len(rw_hist)}")
                             rw_hist = rw_hist[rw_hist['M49_norm'] != '']
                             
                             # Aggregate historical emissions (kt CO2) and production (m3).
@@ -19247,17 +20017,29 @@ def _run_one_pipeline_impl(paths: DataPaths,
                                     ef = emis_kt / rw_agg[m49]  # kt CO2 per m³
                                     historical_wood_harvest_ef[m49] = ef
                             
-                            _log_step(f" 计算历史Wood harvest排放因子: {len(historical_wood_harvest_ef)} 个国家")
+                            _log_step(f" Computed historical Wood harvest EF: {len(historical_wood_harvest_ef)} countries")
+                            wood_ef_audit = pd.DataFrame([
+                                dict(M49_Country_Code=m49, reference_year=2020,
+                                     historical_flux_kt_co2=wood_agg[m49],
+                                     roundwood_m3=rw_agg[m49], ef_kt_co2_per_m3=ef,
+                                     ef_basis=historical_wood_harvest_ef_basis,
+                                     source_models=';'.join(luc_hist_df.attrs.get('wood_harvest_source_models', [])),
+                                     source_file=luc_hist_path,
+                                     interpretation='historical Q * EF proxy; not marginal harvest CDR')
+                                for m49, ef in sorted(historical_wood_harvest_ef.items())])
+                            (outdir / 'Diagnostics').mkdir(parents=True, exist_ok=True)
+                            wood_ef_audit.to_csv(outdir / 'Diagnostics' / 'historical_wood_ef.csv',
+                                                 index=False, encoding='utf-8-sig')
                             # Check EFs for selected countries.
                             for test_m49 in ["'840", "'004"]:  # U.S., Afghanistan
                                 if test_m49 in historical_wood_harvest_ef:
-                                    _log_step(f"  [诊断] {test_m49} Wood harvest EF: {historical_wood_harvest_ef[test_m49]:.6f} kt/m³")
+                                    _log_step(f"  [Diag] {test_m49} Wood harvest EF: {historical_wood_harvest_ef[test_m49]:.6f} kt/m3")
                         else:
-                            _log_step(f" 无法计算历史Wood harvest EF: wood_hist={len(wood_hist)}, rw_hist={len(rw_hist)}")
+                            _log_step(f" Cannot compute historical Wood harvest EF: wood_hist={len(wood_hist)}, rw_hist={len(rw_hist)}")
                     else:
-                        _log_step(f" 无法计算历史Wood harvest EF: luc_hist_df={len(luc_hist_df) if not luc_hist_df.empty else 0}, roundwood_supply_df存在={isinstance(roundwood_supply_df, pd.DataFrame)}")
+                        _log_step(f" Cannot compute historical Wood harvest EF: luc_hist_df={len(luc_hist_df) if not luc_hist_df.empty else 0}, roundwood_supply_df_present={isinstance(roundwood_supply_df, pd.DataFrame)}")
                 except Exception as ef_err:
-                    _log_step(f" 计算历史Wood harvest EF失败: {ef_err}")
+                    raise ValueError(f"Failed to compute historical Wood harvest EF: {ef_err}") from ef_err
                 
                 # Prepare forest areas for sink calculations.
                 forest_area_for_future = pd.DataFrame()
@@ -19279,18 +20061,18 @@ def _run_one_pipeline_impl(paths: DataPaths,
                     if not forest_area_for_future.empty:
                         # Retain future years only.
                         forest_area_for_future = forest_area_for_future[forest_area_for_future['year'] > 2020]
-                        _log_step(f" 准备Forest碳汇面积数据: {len(forest_area_for_future)} 行")
+                        _log_step(f" Prepared Forest sink area data: {len(forest_area_for_future)} rows")
                         # Check global forest areas in selected years.
                         for yr in [2030, 2050, 2080]:
                             yr_data = forest_area_for_future[forest_area_for_future['year'] == yr]
                             if not yr_data.empty:
                                 total_forest = yr_data['forest_ha'].sum()
-                                _log_step(f"  [诊断] {yr}年全球森林面积: {total_forest:,.0f} ha")
+                                _log_step(f"  [Diag] Year {yr} global forest area: {total_forest:,.0f} ha")
                 else:
-                    _log_step(" luc_period_end_df 为空，无法计算Forest碳汇")
+                    _log_step(" luc_period_end_df is empty; cannot compute Forest sink")
 
                 if (
-                    bool(CFG.get('forest_sink_existing_only', True))
+                    bool(effective_cfg.get('forest_sink_existing_only', True))
                     and isinstance(forest_area_for_future, pd.DataFrame)
                     and not forest_area_for_future.empty
                     and 'forest_ha' in forest_area_for_future.columns
@@ -19325,28 +20107,9 @@ def _run_one_pipeline_impl(paths: DataPaths,
                                     )
 
                         if base_forest_by_m49:
-                            forest_area_for_future = forest_area_for_future.copy()
-                            forest_area_for_future['M49_Country_Code'] = forest_area_for_future['M49_Country_Code'].apply(_infer_m49_code)
-                            forest_area_for_future['forest_total_ha'] = pd.to_numeric(
-                                forest_area_for_future['forest_ha'], errors='coerce'
-                            ).fillna(0.0).clip(lower=0.0)
-                            forest_area_for_future['forest_base_ha'] = (
-                                forest_area_for_future['M49_Country_Code']
-                                .map(base_forest_by_m49)
-                                .fillna(forest_area_for_future['forest_total_ha'])
-                            )
-                            forest_area_for_future['forest_existing_ha'] = np.minimum(
-                                forest_area_for_future['forest_total_ha'],
-                                forest_area_for_future['forest_base_ha'].clip(lower=0.0),
-                            )
-                            forest_area_for_future['forest_restored_ha'] = (
-                                forest_area_for_future['forest_total_ha']
-                                - forest_area_for_future['forest_existing_ha']
-                            ).clip(lower=0.0)
-                            # Forest process now receives only continuing/existing
-                            # forest. New restored land remains accounted through
-                            # Ag land abandonment_* carbon pools.
-                            forest_area_for_future['forest_ha'] = forest_area_for_future['forest_existing_ha']
+                            from pasture_luc_accounts import split_existing_forest
+                            forest_area_for_future = split_existing_forest(
+                                forest_area_for_future,base_forest_by_m49,solver_land_flows_df,base_year=base_year)
                             if 'year' in forest_area_for_future.columns:
                                 for yr in [2030, 2050, 2080]:
                                     yr_mask = pd.to_numeric(
@@ -19360,9 +20123,9 @@ def _run_one_pipeline_impl(paths: DataPaths,
                                             f"restored_excluded_from_Forest_sink={forest_area_for_future.loc[yr_mask, 'forest_restored_ha'].sum():,.0f} ha"
                                         )
                         else:
-                            _log_step("[FOREST-SPLIT] skipped: no base forest area by M49")
+                            raise ValueError('Missing baseline forest account')
                     except Exception as forest_split_err:
-                        _log_step(f"[FOREST-SPLIT] failed, Forest sink will use total forest area: {forest_split_err}")
+                        raise RuntimeError('Existing/restored forest separation failed; total-area fallback is prohibited') from forest_split_err
                 
                 # Calculate historical forest sink EF (kt CO2/ha).
                 # Forest EF loading controlled by a switch
@@ -19371,7 +20134,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
                 
                 if paths.use_precomputed_forest_ef:
                     # Read precomputed Forest EFs directly from LUCE_parameter.xlsx.
-                    _log_step("[FOREST_EF] 使用预计算的Forest排放因子")
+                    _log_step("[FOREST_EF] Using precomputed Forest emission factors")
                     precomputed_ef = load_forest_ef_from_excel(paths.luce_forest_ef_xlsx, universe, sheet_name='Forest_EF')
                     if precomputed_ef:
                         # Standardize precomputed_ef: Dict[M49, Dict[year, EF]].
@@ -19389,17 +20152,17 @@ def _run_one_pipeline_impl(paths: DataPaths,
                             # Convert tCO2/ha/year to kt CO2/ha/year by dividing by 1000.
                             historical_forest_sink_ef[m49] = ef_val / 1000.0
                         
-                        _log_step(f" 从Excel加载Forest EF: {len(historical_forest_sink_ef)} 个国家")
+                        _log_step(f" Loaded Forest EF from Excel: {len(historical_forest_sink_ef)} countries")
                         if historical_forest_sink_ef:
                             sample_efs = list(historical_forest_sink_ef.items())[:5]
-                            _log_step(f"  [DEBUG] Forest EF样本: {sample_efs}")
+                            _log_step(f"  [DEBUG] Forest EF sample: {sample_efs}")
                     else:
-                        _log_step(" 预计算Forest EF为空，将回退到反算模式")
+                        _log_step(" Precomputed Forest EF is empty; falling back to back-calculation")
                         paths.use_precomputed_forest_ef = False  # Fallback
                 
                 if not paths.use_precomputed_forest_ef:
                     # Derive Forest EF from historical data.
-                    _log_step("[FOREST_EF] 从历史数据反算Forest排放因子")
+                    _log_step("[FOREST_EF] Back-calculating Forest emission factors from historical data")
                     try:
                         if not luc_hist_df.empty and isinstance(base_area_df, pd.DataFrame) and not base_area_df.empty:
                             # Use only 2020 Forest process emissions for EF calculation.
@@ -19439,7 +20202,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
                                 forest_col_name = 'forest_area_ha'
                             
                             if not forest_hist.empty and forest_col_name:
-                                _log_step(f"  [DEBUG] 使用森林面积列: {forest_col_name}, Forest历史数据: {len(forest_hist)} 国家")
+                                _log_step(f"  [DEBUG] Using forest area column: {forest_col_name}, historical Forest data: {len(forest_hist)} countries")
                                 # Standardize M49.
                                 forest_hist['M49_norm'] = forest_hist['M49_Country_Code'].apply(_norm_m49_str)
                                 
@@ -19459,9 +20222,8 @@ def _run_one_pipeline_impl(paths: DataPaths,
                                 forest_emis_agg = forest_hist.groupby('M49_norm')['value'].sum().to_dict()
                                 forest_area_agg = base_area_df_norm.groupby('M49_norm')[forest_col_name].mean().to_dict()
                                 
-                                # Print aggregate examples.
-                                _log_step(f"  [DEBUG] 历史Forest排放聚合: {len(forest_emis_agg)} 国家")
-                                _log_step(f"  [DEBUG] 基准森林面积聚合: {len(forest_area_agg)} 国家")
+                                _log_step(f"  [DEBUG] Historical Forest emissions aggregated: {len(forest_emis_agg)} countries")
+                                _log_step(f"  [DEBUG] Base forest area aggregated: {len(forest_area_agg)} countries")
                                 
                                 # EF = (kt CO2/year) / ha = kt CO2/(ha*year).
                                 for m49, emis_kt in forest_emis_agg.items():
@@ -19469,40 +20231,39 @@ def _run_one_pipeline_impl(paths: DataPaths,
                                         ef = emis_kt / forest_area_agg[m49]  # kt CO2 per ha per year, expected negative
                                         historical_forest_sink_ef[m49] = ef
                                 
-                                _log_step(f" 计算历史Forest碳汇排放因子: {len(historical_forest_sink_ef)} 个国家 (基于2020年数据)")
+                                _log_step(f" Computed historical Forest sink EF: {len(historical_forest_sink_ef)} countries (from 2020 data)")
                                 
-                                # Print EF examples.
                                 if historical_forest_sink_ef:
                                     sample_efs = list(historical_forest_sink_ef.items())[:5]
-                                    _log_step(f"  [DEBUG] Forest EF样本: {sample_efs}")
+                                    _log_step(f"  [DEBUG] Forest EF sample: {sample_efs}")
                             else:
-                                _log_step(f" 无法计算历史Forest EF: forest_hist={len(forest_hist)}, forest_col={forest_col_name}, base_area列={list(base_area_df.columns)}")
+                                _log_step(f" Cannot compute historical Forest EF: forest_hist={len(forest_hist)}, forest_col={forest_col_name}, base_area cols={list(base_area_df.columns)}")
                     except Exception as forest_ef_err:
-                        _log_step(f" 计算历史Forest碳汇EF失败: {forest_ef_err}")
+                        _log_step(f"Failed to compute historical Forest carbon sink EF: {forest_ef_err}")
                 
                 # Final input-completeness check before LUC calculation
                 _log_step("\n" + "="*100)
-                _log_step("[LUC INPUT 最终验证] 传入run_luc_emissions_future的数据:")
+                _log_step("[LUC INPUT FINAL CHECK] Data passed to run_luc_emissions_future:")
                 _log_step("="*100)
                 if not luc_area_for_future.empty:
-                    _log_step(f"  行数: {len(luc_area_for_future)}")
-                    _log_step(f"  列: {list(luc_area_for_future.columns)}")
+                    _log_step(f"  Rows: {len(luc_area_for_future)}")
+                    _log_step(f"  Columns: {list(luc_area_for_future.columns)}")
                     
                     # Check required columns.
                     required_cols = ['M49_Country_Code', 'year', 'cropland_ha', 'grassland_ha', 'forest_ha']
                     missing_cols = [c for c in required_cols if c not in luc_area_for_future.columns]
                     if missing_cols:
-                        _log_step(f"   [CRITICAL] 缺少必需列: {missing_cols}")
+                        _log_step(f"   [CRITICAL] Missing required columns: {missing_cols}")
                     else:
-                        _log_step(f"   所有必需列存在")
+                        _log_step(f"   All required columns present")
                     
                     # Detailed grassland_ha statistics
                     if 'grassland_ha' in luc_area_for_future.columns:
                         grass_nonzero = (luc_area_for_future['grassland_ha'] != 0).sum()
                         grass_total = luc_area_for_future['grassland_ha'].sum()
-                        _log_step(f"  grassland_ha统计:")
-                        _log_step(f"    非零行: {grass_nonzero}/{len(luc_area_for_future)}")
-                        _log_step(f"    总计: {grass_total:,.0f} ha")
+                        _log_step(f"  grassland_ha stats:")
+                        _log_step(f"    Non-zero rows: {grass_nonzero}/{len(luc_area_for_future)}")
+                        _log_step(f"    Total: {grass_total:,.0f} ha")
                         
                         # Key-year 2080 data
                         if 'year' in luc_area_for_future.columns and 2080 in luc_area_for_future['year'].values:
@@ -19510,30 +20271,30 @@ def _run_one_pipeline_impl(paths: DataPaths,
                             grass_2080 = data_2080['grassland_ha'].sum()
                             crop_2080 = data_2080['cropland_ha'].sum() if 'cropland_ha' in data_2080.columns else 0
                             forest_2080 = data_2080['forest_ha'].sum() if 'forest_ha' in data_2080.columns else 0
-                            _log_step(f"  2080年数据汇总:")
+                            _log_step(f"  Year 2080 summary:")
                             _log_step(f"    grassland: {grass_2080:>15,.0f} ha")
                             _log_step(f"    cropland:  {crop_2080:>15,.0f} ha")
                             _log_step(f"    forest:    {forest_2080:>15,.0f} ha")
                             
                             if grass_2080 == 0:
-                                _log_step(f"   [CRITICAL] 2080年grassland=0，De/Reforestation_pasture排放将为0！")
+                                _log_step(f"   [CRITICAL] 2080 grassland=0; De/Reforestation_pasture emissions will be 0.")
                             else:
-                                _log_step(f"   2080年grassland数据正常")
+                                _log_step(f"   Year 2080 grassland data valid")
                     else:
-                        _log_step(f"   [CRITICAL] 缺少grassland_ha列，将导致De/Reforestation_pasture排放计算失败！")
+                        _log_step(f"   [CRITICAL] Missing grassland_ha column; De/Reforestation_pasture emissions calculation will fail.")
                 else:
                     if luc_uses_solver_land_state:
                         _log_step(
-                            "  [INFO] luc_area_for_future为空：solver_luc没有gross deforestation驱动；"
-                            "Forest碳汇仍使用solver actual forest_area_for_future"
+                            "  [INFO] luc_area_for_future is empty: solver_luc has no gross deforestation drivers; "
+                            "Forest sink still uses solver actual forest_area_for_future"
                         )
                     else:
-                        _log_step(f"   [CRITICAL] luc_area_for_future为空，LUC排放计算将失败！")
+                        _log_step(f"   [CRITICAL] luc_area_for_future is empty; LUC emissions calculation will fail.")
                 _log_step("="*100 + "\n")
                 
                 luc_background_direct_df = pd.DataFrame()
                 try:
-                    bg_accounting_mode = _resolve_luc_background_flow_accounting_mode(CFG)
+                    bg_accounting_mode = _resolve_luc_background_flow_accounting_mode(effective_cfg)
                     if luc_uses_solver_land_state and bg_accounting_mode == 'annual_projection':
                         luc_background_direct_df = _build_luc_background_direct_emissions(
                             _luc_background_diag_df if '_luc_background_diag_df' in locals() else pd.DataFrame()
@@ -19563,6 +20324,8 @@ def _run_one_pipeline_impl(paths: DataPaths,
                             f"mode={bg_accounting_mode}; keep background in endpoint LUC input"
                         )
                 except Exception as bg_accounting_exc:
+                    if luc_response_engine == 'cohort':
+                        raise RuntimeError('Historical-background LUC preparation failed') from bg_accounting_exc
                     luc_background_direct_df = pd.DataFrame()
                     _log_step(f"[LUC-BG ACCOUNTING] failed to prepare direct annual background emissions: {bg_accounting_exc}")
 
@@ -19576,16 +20339,20 @@ def _run_one_pipeline_impl(paths: DataPaths,
                             forest_area_df=forest_area_for_future,
                             base_cover_by_m49=base_cover_by_m49 if 'base_cover_by_m49' in locals() else {},
                             active_years=active_years,
-                            cfg=CFG,
+                            cfg=effective_cfg,
                             base_year=int(getattr(cfg, 'years_hist_end', 2020) or 2020),
                             log_fn=_log_step,
                         )
                     )
                 except Exception as path_exc:
-                    _log_step(f"[LUC ACCOUNTING PATH] failed to build internal path; use endpoint input: {path_exc}")
-                    luc_accounting_years = list(active_years)
-                    luc_accounting_report_years = list(active_years)
-                    luc_path_expanded = False
+                    raise RuntimeError('LUC annual schedule construction failed; no endpoint fallback') from path_exc
+                # Carbon cohorts retain every intervening accounting year.
+                # Only report selection narrows in the fast path.
+                if fast_emis_only:
+                    luc_accounting_report_years = list(emission_years)
+                from pasture_luc_accounts import check_schedule
+                check_schedule(solver_coarse_transitions_df,luc_area_for_future,
+                    output_dir=outdir,atol=land_options['atol_ha'],rtol=land_options['rtol'])
 
                 # LUC module expects each row to represent the current-year flow.
                 # If the input already has several model future years, convert
@@ -19642,91 +20409,127 @@ def _run_one_pipeline_impl(paths: DataPaths,
                             f"d_forest={target_input['forest_ha'].sum():,.0f} ha"
                         )
                 
-                # Run future LUC emissions calculations.
-                try:
-                    import math
-                    luc_params_debug = load_params_from_excel(paths.luc_param_xlsx)
-                    use_exp = True
-                    tau_veg = float(luc_params_debug.get('tau_veg', 20.0) or 20.0)
-                    tau_soil = float(luc_params_debug.get('tau_soil', 20.0) or 20.0)
-                    a_veg = 1.0 - math.exp(-1.0 / max(tau_veg, 1e-6)) if use_exp else 1.0
-                    a_soil = 1.0 - math.exp(-1.0 / max(tau_soil, 1e-6)) if use_exp else 1.0
-                    cveg = luc_params_debug.get('cveg', {}) or {}
-                    csoil = luc_params_debug.get('csoil', {}) or {}
-                    forest_c_ha = float(cveg.get('forest', 150.0) or 150.0)
-                    cropland_c_ha = float(cveg.get('cropland', 5.0) or 5.0)
-                    pasture_c_ha = float(cveg.get('pasture', 10.0) or 10.0)
-                    forest_soil_c_ha = float(csoil.get('forest', 80.0) or 80.0)
-                    cropland_soil_c_ha = float(csoil.get('cropland', 50.0) or 50.0)
-                    pasture_soil_c_ha = float(csoil.get('pasture', 70.0) or 70.0)
-                    enable_shift = int(luc_params_debug.get('enable_shift', 1) or 0) == 1
-                    tau_shift = float(luc_params_debug.get('tau_shift', 15.0) or 15.0)
-                    harvest_intensity = float(luc_params_debug.get('harvest_intensity', 1.0) or 1.0)
-                    shift_area_mode = str(CFG.get('luc_shift_area_mode', 'abs')).strip().lower()
-                    if shift_area_mode not in {'abs', 'delta_pos'}:
-                        shift_area_mode = 'abs'
-                    if use_exp and tau_shift > 0:
-                        shift_veg_frac = 1.0 - math.exp(-tau_shift / max(tau_veg, 1e-6))
-                        shift_soil_frac = 1.0 - math.exp(-tau_shift / max(tau_soil, 1e-6))
-                    else:
-                        shift_veg_frac = 1.0
-                        shift_soil_frac = 1.0
-                    _log_step(
-                        "[DEBUG-LUC] De/Reforestation_crop: "
-                        "ΔC_veg=(forest_c_ha-cropland_c_ha)*d_cropland_ha; "
-                        "ΔC_soil=(forest_soil_c_ha-cropland_soil_c_ha)*d_cropland_ha; "
-                        "pool+=ΔC; emit_year=(pool_veg*a_veg+pool_soil*a_soil)*44/12/1000 (kt CO2)"
-                    )
-                    _log_step(
-                        "[DEBUG-LUC] De/Reforestation_pasture: "
-                        "ΔC_veg=(forest_c_ha-pasture_c_ha)*d_grassland_ha; "
-                        "ΔC_soil=(forest_soil_c_ha-pasture_soil_c_ha)*d_grassland_ha; "
-                        "pool+=ΔC; emit_year=(pool_veg*a_veg+pool_soil*a_soil)*44/12/1000 (kt CO2)"
-                    )
-                    _log_step(
-                        "[DEBUG-LUC] Params source: "
-                        f"{paths.luc_param_xlsx} (constants/cveg/csoil); "
-                        f"tau_veg={tau_veg:.3g}, tau_soil={tau_soil:.3g}, "
-                        f"a_veg={a_veg:.6g}, a_soil={a_soil:.6g}; "
-                        f"forest_c_ha={forest_c_ha:.3g}, cropland_c_ha={cropland_c_ha:.3g}, pasture_c_ha={pasture_c_ha:.3g}; "
-                        f"forest_soil_c_ha={forest_soil_c_ha:.3g}, cropland_soil_c_ha={cropland_soil_c_ha:.3g}, pasture_soil_c_ha={pasture_soil_c_ha:.3g}; "
-                        f"enable_shift={int(enable_shift)}, tau_shift={tau_shift:.3g}, harvest_intensity={harvest_intensity:.3g}, "
-                        f"shift_area_mode={shift_area_mode}, shift_veg_frac={shift_veg_frac:.6g}, shift_soil_frac={shift_soil_frac:.6g}"
-                    )
-                    sample_m49 = [("China", "'156"), ("U.S.", "'840"), ("Brazil", "'076"), ("India", "'356")]
-                    luc_debug_source = (
-                        "solver gross forest conversion flows"
-                        if luc_uses_solver_land_state
-                        else "Qs需求差值"
-                    )
-                    for label, m49_code in sample_m49:
-                        _log_step(
-                            f"[DEBUG-LUC] sample={label} M49={m49_code}: "
-                            "d_cropland_ha/d_grassland_ha 来自 luc_area_for_future "
-                            f"({luc_debug_source}, 单位ha)，公式同上"
-                        )
-                        if isinstance(luc_area_for_future, pd.DataFrame) and not luc_area_for_future.empty:
-                            df_dbg = luc_area_for_future.copy()
-                            if 'M49_Country_Code' in df_dbg.columns:
-                                df_dbg['M49_Country_Code'] = df_dbg['M49_Country_Code'].apply(_norm_m49_key)
-                                df_dbg = df_dbg[df_dbg['M49_Country_Code'] == _norm_m49_key(m49_code)]
-                            elif 'country' in df_dbg.columns:
-                                df_dbg = df_dbg[df_dbg['country'].astype(str).str.contains(label, case=False, na=False)]
-                            if not df_dbg.empty and 'year' in df_dbg.columns:
-                                for yr in sorted(df_dbg['year'].unique()):
-                                    yr_data = df_dbg[df_dbg['year'] == yr]
-                                    d_crop = yr_data['cropland_ha'].sum() if 'cropland_ha' in yr_data.columns else 0.0
-                                    d_grass = yr_data['grassland_ha'].sum() if 'grassland_ha' in yr_data.columns else 0.0
-                                    _log_step(
-                                        f"[DEBUG-LUC] sample={label} M49={m49_code} year={int(yr)} "
-                                        f"d_cropland_ha={d_crop:,.0f} d_grassland_ha={d_grass:,.0f}"
-                                    )
-                            else:
-                                _log_step(f"[DEBUG-LUC] sample={label} M49={m49_code}: 无LUC面积行")
+                # Legacy-formula debug messages apply only to the legacy engine.
+                if luc_response_engine == 'legacy':
+                    try:
+                        import math
+                        luc_params_debug = load_params_from_excel(paths.luc_param_xlsx)
+                        use_exp = True
+                        tau_veg = float(luc_params_debug.get('tau_veg', 20.0) or 20.0)
+                        tau_soil = float(luc_params_debug.get('tau_soil', 20.0) or 20.0)
+                        a_veg = 1.0 - math.exp(-1.0 / max(tau_veg, 1e-6)) if use_exp else 1.0
+                        a_soil = 1.0 - math.exp(-1.0 / max(tau_soil, 1e-6)) if use_exp else 1.0
+                        cveg = luc_params_debug.get('cveg', {}) or {}
+                        csoil = luc_params_debug.get('csoil', {}) or {}
+                        forest_c_ha = float(cveg.get('forest', 150.0) or 150.0)
+                        cropland_c_ha = float(cveg.get('cropland', 5.0) or 5.0)
+                        pasture_c_ha = float(cveg.get('pasture', 10.0) or 10.0)
+                        forest_soil_c_ha = float(csoil.get('forest', 80.0) or 80.0)
+                        cropland_soil_c_ha = float(csoil.get('cropland', 50.0) or 50.0)
+                        pasture_soil_c_ha = float(csoil.get('pasture', 70.0) or 70.0)
+                        enable_shift = int(luc_params_debug.get('enable_shift', 1) or 0) == 1
+                        tau_shift = float(luc_params_debug.get('tau_shift', 15.0) or 15.0)
+                        harvest_intensity = float(luc_params_debug.get('harvest_intensity', 1.0) or 1.0)
+                        shift_area_mode = str(effective_cfg.get('luc_shift_area_mode', 'abs')).strip().lower()
+                        if shift_area_mode not in {'abs', 'delta_pos'}:
+                            shift_area_mode = 'abs'
+                        if use_exp and tau_shift > 0:
+                            shift_veg_frac = 1.0 - math.exp(-tau_shift / max(tau_veg, 1e-6))
+                            shift_soil_frac = 1.0 - math.exp(-tau_shift / max(tau_soil, 1e-6))
                         else:
-                            _log_step(f"[DEBUG-LUC] sample={label} M49={m49_code}: luc_area_for_future为空")
-                except Exception as e:
-                    _log_step(f"[DEBUG-LUC] 日志写入失败: {e}")
+                            shift_veg_frac = 1.0
+                            shift_soil_frac = 1.0
+                        _log_step(
+                            "[DEBUG-LUC] De/Reforestation_crop: "
+                            "ΔC_veg=(forest_c_ha-cropland_c_ha)*d_cropland_ha; "
+                            "ΔC_soil=(forest_soil_c_ha-cropland_soil_c_ha)*d_cropland_ha; "
+                            "pool+=ΔC; emit_year=(pool_veg*a_veg+pool_soil*a_soil)*44/12/1000 (kt CO2)"
+                        )
+                        _log_step(
+                            "[DEBUG-LUC] De/Reforestation_pasture: "
+                            "ΔC_veg=(forest_c_ha-pasture_c_ha)*d_grassland_ha; "
+                            "ΔC_soil=(forest_soil_c_ha-pasture_soil_c_ha)*d_grassland_ha; "
+                            "pool+=ΔC; emit_year=(pool_veg*a_veg+pool_soil*a_soil)*44/12/1000 (kt CO2)"
+                        )
+                        _log_step(
+                            "[DEBUG-LUC] Params source: "
+                            f"{paths.luc_param_xlsx} (constants/cveg/csoil); "
+                            f"tau_veg={tau_veg:.3g}, tau_soil={tau_soil:.3g}, "
+                            f"a_veg={a_veg:.6g}, a_soil={a_soil:.6g}; "
+                            f"forest_c_ha={forest_c_ha:.3g}, cropland_c_ha={cropland_c_ha:.3g}, pasture_c_ha={pasture_c_ha:.3g}; "
+                            f"forest_soil_c_ha={forest_soil_c_ha:.3g}, cropland_soil_c_ha={cropland_soil_c_ha:.3g}, pasture_soil_c_ha={pasture_soil_c_ha:.3g}; "
+                            f"enable_shift={int(enable_shift)}, tau_shift={tau_shift:.3g}, harvest_intensity={harvest_intensity:.3g}, "
+                            f"shift_area_mode={shift_area_mode}, shift_veg_frac={shift_veg_frac:.6g}, shift_soil_frac={shift_soil_frac:.6g}"
+                        )
+                        sample_m49 = [("China", "'156"), ("U.S.", "'840"), ("Brazil", "'076"), ("India", "'356")]
+                        luc_debug_source = (
+                            "solver gross forest conversion flows"
+                            if luc_uses_solver_land_state
+                            else "Qs demand delta"
+                        )
+                        for label, m49_code in sample_m49:
+                            _log_step(
+                                f"[DEBUG-LUC] sample={label} M49={m49_code}: "
+                                "d_cropland_ha/d_grassland_ha from luc_area_for_future "
+                                f"({luc_debug_source}, unit ha), same formula as above"
+                            )
+                            if isinstance(luc_area_for_future, pd.DataFrame) and not luc_area_for_future.empty:
+                                df_dbg = luc_area_for_future.copy()
+                                if 'M49_Country_Code' in df_dbg.columns:
+                                    df_dbg['M49_Country_Code'] = df_dbg['M49_Country_Code'].apply(_norm_m49_key)
+                                    df_dbg = df_dbg[df_dbg['M49_Country_Code'] == _norm_m49_key(m49_code)]
+                                elif 'country' in df_dbg.columns:
+                                    df_dbg = df_dbg[df_dbg['country'].astype(str).str.contains(label, case=False, na=False)]
+                                if not df_dbg.empty and 'year' in df_dbg.columns:
+                                    for yr in sorted(df_dbg['year'].unique()):
+                                        yr_data = df_dbg[df_dbg['year'] == yr]
+                                        d_crop = yr_data['cropland_ha'].sum() if 'cropland_ha' in yr_data.columns else 0.0
+                                        d_grass = yr_data['grassland_ha'].sum() if 'grassland_ha' in yr_data.columns else 0.0
+                                        _log_step(
+                                            f"[DEBUG-LUC] sample={label} M49={m49_code} year={int(yr)} "
+                                            f"d_cropland_ha={d_crop:,.0f} d_grassland_ha={d_grass:,.0f}"
+                                        )
+                                else:
+                                    _log_step(f"[DEBUG-LUC] sample={label} M49={m49_code}: no LUC area rows")
+                            else:
+                                _log_step(f"[DEBUG-LUC] sample={label} M49={m49_code}: luc_area_for_future is empty")
+                    except Exception as e:
+                        _log_step(f"[DEBUG-LUC] Failed to write log: {e}")
+                else:
+                    _log_step(
+                        f"[LUC RESPONSE] engine={luc_response_engine}, "
+                        f"profile={luc_response_profile}, "
+                        f"settings_sha256={luc_response_config_sha256}; "
+                        "dated transition cohorts; workbook carbon magnitudes unchanged"
+                    )
+                plantation_carbon = pd.DataFrame()
+                if not plantation_sources.empty:
+                    endpoints = plantation_sources.groupby(['country','year','source_class'],as_index=False)[
+                        ['area_ha','production_tdm']].sum()
+                    plantation_carbon = rotation_adjustments(endpoints,land_options['carbon_spec'])
+                    plantation_carbon.to_csv(outdir/'bioenergy_plantation_carbon.csv',index=False)
+                    source_area = plantation_carbon.pivot_table(index=['country','year'],columns='source_class',
+                                                               values='area_ha',aggfunc='sum',fill_value=0.)
+                    forest_area_for_future=forest_area_for_future.copy()
+                    keys=pd.MultiIndex.from_arrays([forest_area_for_future.M49_Country_Code.map(_norm_m49_key),
+                                                    forest_area_for_future.year])
+                    aligned=source_area.reindex(keys,fill_value=0.)
+                    all_energy=aligned.sum(axis=1).to_numpy()
+                    in_old=aligned.reindex(columns=['F'],fill_value=0.)['F'].to_numpy()
+                    forest_total=forest_area_for_future.get('forest_total_ha',forest_area_for_future.forest_ha)
+                    remaining=(forest_area_for_future.forest_existing_ha-in_old if 'forest_existing_ha' in forest_area_for_future
+                               else forest_area_for_future.forest_ha-all_energy)
+                    if remaining.lt(-1e-4).any() or (forest_total-all_energy).lt(-1e-4).any():
+                        raise ValueError('Energy plantations exceed their producing-country forest stock')
+                    forest_area_for_future['forest_total_ha']=forest_total
+                    forest_area_for_future['production_energy_forest_ha']=all_energy
+                    forest_area_for_future['energy_forest_from_nonforest_ha']=all_energy-in_old
+                    forest_area_for_future['energy_forest_from_existing_ha']=in_old
+                    forest_area_for_future['other_forest_ha']=forest_total-all_energy
+                    if 'forest_existing_ha' in forest_area_for_future:
+                        forest_area_for_future['forest_existing_ha']=remaining.clip(lower=0.)
+                    forest_area_for_future['forest_ha']=remaining.clip(lower=0.)
+                    forest_area_for_future.to_csv(outdir/'bioenergy_forest_resources.csv',index=False)
                 luc_future_dict = run_luc_emissions_future(
                     param_excel=paths.luc_param_xlsx,
                     luc_area_df=luc_area_for_future,
@@ -19735,11 +20538,63 @@ def _run_one_pipeline_impl(paths: DataPaths,
                     years=luc_accounting_years,
                     dict_v3_path=paths.dict_v3_path,
                     historical_wood_harvest_ef=historical_wood_harvest_ef,  # Pass historical EFs.
+                    historical_wood_harvest_ef_basis=historical_wood_harvest_ef_basis,
                     historical_forest_sink_ef=historical_forest_sink_ef,    # Pass historical Forest EFs.
-                    shift_area_mode=CFG.get('luc_shift_area_mode', 'abs'),
+                    shift_area_mode=effective_cfg.get('luc_shift_area_mode', 'abs'),
                     report_years=luc_accounting_report_years,
+                    response_config=luc_response_cfg,
                 )
+                if luc_response_engine == 'cohort':
+                    response_diagnostic_dir = outdir / 'Diagnostics'
+                    response_diagnostic_dir.mkdir(parents=True, exist_ok=True)
+                    # Land-cohort and HWP diagnostics are stored separately;
+                    # annual background and existing-forest sinks are excluded.
+                    for response_key, response_filename in (
+                        ('carbon_response_annual', 'luc_response_cohort_annual.csv'),
+                        ('carbon_response_balances', 'luc_response_cohort_balances.csv'),
+                        ('carbon_response_metadata', 'luc_response_cohort_metadata.csv'),
+                        ('hwp_response_annual', 'luc_hwp_annual.csv'),
+                        ('hwp_response_balances', 'luc_hwp_balances.csv'),
+                        ('hwp_response_metadata', 'luc_hwp_metadata.csv'),
+                    ):
+                        response_frame = luc_future_dict.get(response_key)
+                        if not isinstance(response_frame, pd.DataFrame):
+                            raise TypeError(f"Missing cohort diagnostic DataFrame: {response_key}")
+                        response_frame.to_csv(
+                            response_diagnostic_dir / response_filename,
+                            index=False, encoding='utf-8-sig',
+                        )
+                    (response_diagnostic_dir / 'luc_response_settings.json').write_text(
+                        json.dumps({
+                            'engine': luc_response_engine,
+                            'profile': luc_response_profile,
+                            'settings_sha256': luc_response_config_sha256,
+                            'config': luc_response_cfg,
+                            'accounting_identity': luc_accounting_identity,
+                            'conversion_path_mode': _resolve_luc_accounting_path_mode(effective_cfg),
+                            'conversion_path_shape_power': effective_cfg.get('luc_accounting_path_shape_power', 2.0),
+                            'scope': 'land-cohort and HWP diagnostics stored separately; existing-forest and background excluded',
+                        }, ensure_ascii=False, indent=2, allow_nan=False),
+                        encoding='utf-8',
+                    )
                 luc_future_df = luc_future_dict.get('future', pd.DataFrame())
+                if not plantation_carbon.empty:
+                    from energy_plantations import DIRECTIONS
+                    from luc_process_labels import DIRECTION_LABELS
+                    effects=[]
+                    for source,group in plantation_carbon.groupby('source_class'):
+                        label,item=DIRECTION_LABELS[DIRECTIONS[source]] if source in DIRECTIONS else ('Forest','Displaced plantation biomass')
+                        base=group[['country','year']].rename(columns={'country':'M49_Country_Code'})
+                        effects.append(base.assign(Process=label,Item=item,GHG='CO2',
+                            value=group.generic_forest_or_displaced_stock_adjustment_tC*44/12/1000))
+                        effects.append(base.assign(Process='Forest',Item='Production energy plantation',GHG='CO2',
+                            value=-group.live_stock_change_tC*44/12/1000))
+                    adjustment=pd.concat(effects,ignore_index=True)
+                    adjustment=adjustment.loc[adjustment.value.ne(0)&adjustment.year.isin(luc_accounting_report_years)]
+                    if 'Region_label_new' in luc_future_df:
+                        regions=luc_future_df[['M49_Country_Code','Region_label_new']].drop_duplicates().set_index('M49_Country_Code')
+                        adjustment['Region_label_new']=adjustment.M49_Country_Code.map(regions.Region_label_new)
+                    luc_future_df=pd.concat([luc_future_df,adjustment],ignore_index=True)
                 if (
                     isinstance(luc_background_direct_df, pd.DataFrame)
                     and not luc_background_direct_df.empty
@@ -19766,6 +20621,8 @@ def _run_one_pipeline_impl(paths: DataPaths,
                             f"total={pd.to_numeric(bg_direct['value'], errors='coerce').fillna(0.0).sum():,.0f} kt CO2"
                         )
                     except Exception as bg_direct_merge_exc:
+                        if luc_response_engine == 'cohort':
+                            raise RuntimeError('Historical-background LUC merge failed') from bg_direct_merge_exc
                         _log_step(f"[LUC-BG ACCOUNTING] failed to merge direct background emissions: {bg_direct_merge_exc}")
                 try:
                     _log_luc_deforestation_path_check(
@@ -19785,10 +20642,10 @@ def _run_one_pipeline_impl(paths: DataPaths,
                         ].copy()
                         if len(luc_future_df) != raw_future_rows:
                             _log_step(
-                                f"[LUC OUTPUT] 保留active_years输出: "
-                                f"{raw_future_rows} -> {len(luc_future_df)} 行"
+                                f"[LUC OUTPUT] Retained active_years output: "
+                                f"{raw_future_rows} -> {len(luc_future_df)} rows"
                             )
-                _log_step(f"计算未来LUC排放: {len(luc_future_df)} 行")
+                _log_step(f"Computed future LUC emissions: {len(luc_future_df)} rows")
             except Exception as e:
                 mark_emission_module(
                     emission_module_records,
@@ -19796,7 +20653,9 @@ def _run_one_pipeline_impl(paths: DataPaths,
                     status="failed",
                     error=e,
                 )
-                _log_step(f"[WARN] 计算未来LUC排放失败: {e}")
+                _log_step(f"[WARN] Failed to compute future LUC emissions: {e}")
+                if luc_response_engine == 'cohort':
+                    raise
                 luc_future_df = pd.DataFrame()
             # Standardize year to int.
             if 'year' in luc_hist_df.columns:
@@ -19804,6 +20663,9 @@ def _run_one_pipeline_impl(paths: DataPaths,
             if 'year' in luc_future_df.columns:
                 luc_future_df['year'] = luc_future_df['year'].astype(int)
             
+            if fast_emis_only:
+                luc_hist_df = filter_emission_years(luc_hist_df, emission_years)
+                luc_future_df = filter_emission_years(luc_future_df, emission_years)
             # Combine historical and future LUC emissions.
             luc_combined_df = pd.concat([luc_hist_df, luc_future_df], ignore_index=True) if not luc_hist_df.empty or not luc_future_df.empty else pd.DataFrame()
             if not luc_combined_df.empty:
@@ -19865,7 +20727,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
                         "LUC",
                         result=luc_combined_df,
                     )
-                _log_step(f"已将LUC排放(共{len(luc_combined_df)}行)添加到fao_results")
+                _log_step(f"Added LUC emissions ({len(luc_combined_df)} rows) to fao_results")
                 # Check year distribution in LUC data.
                 luc_years = sorted(luc_combined_df['year'].unique()) if 'year' in luc_combined_df.columns else []
                 luc_2080 = luc_combined_df[luc_combined_df['year'] == 2080] if 'year' in luc_combined_df.columns else pd.DataFrame()
@@ -19876,9 +20738,11 @@ def _run_one_pipeline_impl(paths: DataPaths,
                 status="failed",
                 error=e,
             )
-            _log_step(f"[WARN] LUC排放处理异常: {e}")
+            _log_step(f"[WARN] Exception during LUC emissions processing: {e}")
+            if luc_response_engine == 'cohort':
+                raise
         # 9.6) Process historical and future drained organic soil emissions.
-        _log_step("开始处理Drained Organic Soils排放（历史+未来）")
+        _log_step("Processing Drained Organic Soils emissions (historical + future)")
         try:
             # Prepare future cropland and grassland areas.
             cropland_area_future = {}  # {(m49, country, year): area_ha}
@@ -19888,13 +20752,13 @@ def _run_one_pipeline_impl(paths: DataPaths,
             source_df = None
             if isinstance(luc_landcover_future_df, pd.DataFrame) and not luc_landcover_future_df.empty:
                 source_df = luc_landcover_future_df
-                _log_step("[GSOIL INPUT] 使用 luc_landcover_future_df（LUH2基期+delta绝对面积）构建grassland_area_future")
+                _log_step("[GSOIL INPUT] Building grassland_area_future from luc_landcover_future_df (LUH2 base + delta absolute area)")
             elif isinstance(luc_period_end_df, pd.DataFrame) and not luc_period_end_df.empty:
                 source_df = luc_period_end_df
-                _log_step("[GSOIL INPUT] 回退使用 luc_period_end_df（绝对面积）构建grassland_area_future")
+                _log_step("[GSOIL INPUT] Falling back to luc_period_end_df (absolute area) for grassland_area_future")
             elif isinstance(luc_area_df, pd.DataFrame) and not luc_area_df.empty:
                 source_df = luc_area_df
-                _log_step("[GSOIL INPUT] 回退使用 luc_area_df 构建grassland_area_future")
+                _log_step("[GSOIL INPUT] Falling back to luc_area_df for grassland_area_future")
             
             if source_df is not None:
                 # Ensure M49_Country_Code exists.
@@ -19930,33 +20794,35 @@ def _run_one_pipeline_impl(paths: DataPaths,
                         
                         # Prefer cropland_ha; fall back to cropland_area_ha.
                         crop_val = row.get('cropland_ha') if 'cropland_ha' in row else row.get('cropland_area_ha')
-                        if pd.notna(crop_val) and crop_val > 0:
-                            cropland_area_future[(m49, country, year)] = crop_val
+                        if crop_val is None or not np.isfinite(float(crop_val)) or float(crop_val) < 0:
+                            raise ValueError(f'GSOIL needs finite nonnegative cropland area: {m49}/{year}')
+                        cropland_area_future[(m49, country, year)] = float(crop_val)
                         
                         # Prefer grassland_ha; fall back to grassland_area_ha.
                         grass_val = row.get('grassland_ha') if 'grassland_ha' in row else row.get('grassland_area_ha')
-                        if pd.notna(grass_val) and grass_val > 0:
-                            grassland_area_future[(m49, country, year)] = grass_val
+                        if grass_val is None or not np.isfinite(float(grass_val)) or float(grass_val) < 0:
+                            raise ValueError(f'GSOIL needs finite nonnegative grassland area: {m49}/{year}')
+                        grassland_area_future[(m49, country, year)] = float(grass_val)
                 
                 source_label = 'luc_landcover_future_df' if source_df is luc_landcover_future_df else ('luc_period_end_df' if source_df is luc_period_end_df else 'luc_area_df')
-                _log_step(f"[GSOIL INPUT] 从{source_label}提取未来面积数据")
-                _log_step(f"  - cropland记录: {len(cropland_area_future)}")
-                _log_step(f"  - grassland记录: {len(grassland_area_future)}")
+                _log_step(f"[GSOIL INPUT] Extracting future area data from {source_label}")
+                _log_step(f"  - cropland records: {len(cropland_area_future)}")
+                _log_step(f"  - grassland records: {len(grassland_area_future)}")
                 
                 # Check 2080 data.
                 grass_2080_keys = [k for k in grassland_area_future.keys() if k[2] == 2080]
                 if grass_2080_keys:
                     grass_2080_total = sum(grassland_area_future[k] for k in grass_2080_keys)
-                    _log_step(f"  - 2080年grassland: {len(grass_2080_keys)}个国家, 总计={grass_2080_total:,.0f} ha")
+                    _log_step(f"  - Year 2080 grassland: {len(grass_2080_keys)} countries, total={grass_2080_total:,.0f} ha")
                 else:
-                    _log_step(f"  -  2080年grassland数据为空！")
+                    _log_step(f"  - Year 2080 grassland data is empty.")
             else:
-                _log_step(f"[WARN] 无LUC面积数据（luc_period_end_df和luc_area_df均为空），将跳过未来Drained Organic Soils计算")
+                _log_step(f"[WARN] No LUC area data (both luc_period_end_df and luc_area_df are empty); skipping future Drained Organic Soils calculation")
             # Calculate drained organic soil emissions.
-            soil_emissions_path = os.path.join(get_input_base(), 'Emission', 
-                                              'Emissions_Drained_Organic_Soils_E_All_Data_NOFLAG.csv')
-            soil_params_path = os.path.join(get_src_base(), 'Soil_parameters.xlsx')
+            soil_emissions_path = get_data_path('emissions_drained_organic_soils_e_all_data_noflag_csv')
+            soil_params_path = get_data_path('soil_parameters_xlsx')
             if os.path.exists(soil_params_path):
+                soil_parameter_audit = {}
                 gsoil_results = run_drained_organic_soils_emissions(
                     universe=universe,
                     dict_v3_path=paths.dict_v3_path,
@@ -19964,22 +20830,33 @@ def _run_one_pipeline_impl(paths: DataPaths,
                     emissions_csv_path=soil_emissions_path,
                     cropland_area_future=cropland_area_future,
                     grassland_area_future=grassland_area_future,
-                    historical_years=active_years,
-                    scenario_params=scenario_ctx
+                    historical_years=emission_years,
+                    calculation_years=emission_years,
+                    scenario_params=scenario_ctx,
+                    parameter_source_policy='faostat_country_year',
+                    land_reference_path=get_data_path('inputs_landuse_csv'),
+                    parameter_reconciliation_sink=soil_parameter_audit,
                 )
+                for name in ('parameter_audit', 'coverage_audit'):
+                    frame = soil_parameter_audit.get(name)
+                    if isinstance(frame, pd.DataFrame):
+                        frame.to_csv(outdir/f'GSOIL_{name}.csv', index=False)
+                (outdir/'GSOIL_parameter_policy.json').write_text(json.dumps(
+                    {key:value for key,value in soil_parameter_audit.items()
+                     if not isinstance(value, pd.DataFrame)}, ensure_ascii=False, indent=2), encoding='utf-8')
                 if gsoil_results:
-                    _log_step(f"Drained Organic Soils排放计算完成: {len(gsoil_results)} 个模块")
-                    _log_step(f"  返回的keys: {list(gsoil_results.keys())}")
+                    _log_step(f"Drained Organic Soils emissions complete: {len(gsoil_results)} modules")
+                    _log_step(f"  Returned keys: {list(gsoil_results.keys())}")
                     # Process all results, including Historical-prefixed entries.
                     gsoil_emis_list = []
                     for process_name, emis_df in gsoil_results.items():
                         if not isinstance(emis_df, pd.DataFrame):
-                            _log_step(f"  [SKIP] {process_name}: 不是DataFrame，类型={type(emis_df)}")
+                            _log_step(f"  [SKIP] {process_name}: not a DataFrame, type={type(emis_df)}")
                             continue
                         if emis_df.empty:
-                            _log_step(f"  [SKIP] {process_name}: DataFrame为空")
+                            _log_step(f"  [SKIP] {process_name}: DataFrame is empty")
                             continue
-                        _log_step(f"  [处理] {process_name}: {len(emis_df)}行, 列={list(emis_df.columns)}")
+                        _log_step(f"  [PROCESS] {process_name}: {len(emis_df)} rows, cols={list(emis_df.columns)}")
                         std_emis = emis_df.copy()
                         # Normalize M49 to three-digit strings.
                         if 'M49_Country_Code' in std_emis.columns:
@@ -20007,18 +20884,18 @@ def _run_one_pipeline_impl(paths: DataPaths,
                         elif 'process' in std_emis.columns:
                             pass  # Preserve an existing lowercase process column.
                         else:
-                            raise ValueError(f"GSOIL DataFrame 缺少 Process/process 列！来自key: {process_name}")
+                            raise ValueError(f"GSOIL DataFrame missing Process/process column from key: {process_name}")
                         # Select output columns.
                         output_cols = ['M49_Country_Code', 'country', 'year', 'commodity', 'process', 
                                       'ch4_kt', 'n2o_kt', 'co2_kt']
                         missing_cols = [col for col in output_cols if col not in std_emis.columns]
                         if missing_cols:
-                            _log_step(f"    [SKIP] 缺失列: {missing_cols}")
+                            _log_step(f"    [SKIP] Missing columns: {missing_cols}")
                             continue
                         clean_df = std_emis[output_cols].copy()
                         gsoil_emis_list.append(clean_df)
-                        _log_step(f"    添加成功: {len(clean_df)} 行")
-                    _log_step(f"  处理完成，gsoil_emis_list包含 {len(gsoil_emis_list)} 个DataFrame")
+                        _log_step(f"    Added: {len(clean_df)} rows")
+                    _log_step(f"  Processing complete; gsoil_emis_list has {len(gsoil_emis_list)} DataFrames")
                     # Add gsoil results to fao_results.
                     if gsoil_emis_list:
                         if 'GSOIL' not in fao_results or fao_results['GSOIL'] is None:
@@ -20032,13 +20909,13 @@ def _run_one_pipeline_impl(paths: DataPaths,
                             result=fao_results['GSOIL'],
                         )
                         total_gsoil_rows = sum(len(df) for df in fao_results['GSOIL'] if isinstance(df, pd.DataFrame))
-                        _log_step(f"GSOIL已添加到fao_results: {len(gsoil_emis_list)}个DataFrame, 总计{total_gsoil_rows}行")
+                        _log_step(f"Added GSOIL to fao_results: {len(gsoil_emis_list)} DataFrames, {total_gsoil_rows} rows total")
                     else:
-                        _log_step("[WARN] gsoil_emis_list为空，未添加任何数据到fao_results")
+                        _log_step("[WARN] gsoil_emis_list is empty; no data added to fao_results")
                 else:
-                    _log_step("[WARN] Drained Organic Soils排放计算返回空结果")
+                    _log_step("[WARN] Drained Organic Soils emissions calculation returned empty results")
             else:
-                _log_step(f"[WARN] Soil_parameters.xlsx不存在({soil_params_path})，跳过土壤排放计算")
+                _log_step(f"[WARN] Soil_parameters.xlsx does not exist ({soil_params_path}); skipping soil emissions calculation")
         except Exception as e:
             mark_emission_module(
                 emission_module_records,
@@ -20046,11 +20923,11 @@ def _run_one_pipeline_impl(paths: DataPaths,
                 status="failed",
                 error=e,
             )
-            _log_step(f"[WARN] Drained Organic Soils排放处理异常: {e}")
+            _log_step(f"[WARN] Exception during Drained Organic Soils emissions processing: {e}")
             import traceback
-            _log_step(f"  详情: {traceback.format_exc()}")
+            _log_step(f"  Details: {traceback.format_exc()}")
         # 10) Run the complete livestock production-to-emissions chain.
-        _log_step("开始运行畜牧业排放完整计算")
+        _log_step("Starting full livestock emissions calculation")
         try:
             # Load Item_Emis-to-Item_Production_Map mappings.
             # Model commodities use Item_Emis, but GLE expects Item_Production_Map.
@@ -20062,28 +20939,28 @@ def _run_one_pipeline_impl(paths: DataPaths,
                     item_prod = row.get('Item_Production_Map')
                     if pd.notna(item_emis) and pd.notna(item_prod):
                         emis_to_production_map[str(item_emis)] = str(item_prod)
-                _log_step(f" 加载了 {len(emis_to_production_map)} 个商品映射 (Item_Emis ?? Item_Production_Map)")
+                _log_step(f" Loaded {len(emis_to_production_map)} commodity mappings (Item_Emis -> Item_Production_Map)")
                 # Show the first five livestock mappings.
                 livestock_items_sample = {k: v for k, v in list(emis_to_production_map.items())[:5] if 'cattle' in k.lower() or 'dairy' in k.lower()}
                 if livestock_items_sample:
-                    _log_step(f"  样例映射: {livestock_items_sample}")
+                    _log_step(f"  Mapping sample: {livestock_items_sample}")
             except Exception as map_err:
-                _log_step(f" 警告：无法加载商品映射: {map_err}")
-                _log_step(f"  将直接使用Item_Emis名称，可能导致未来年份计算失败")
+                _log_step(f" Warning: failed to load commodity mapping: {map_err}")
+                _log_step(f"  Using Item_Emis names directly; future-year calculation may fail")
             # Extract production from model results.
             future_production_data = []
             
-            _log_step(f"[DEBUG] 检查future_production_data提取条件:")
+            _log_step(f"[DEBUG] Checking future_production_data extraction conditions:")
             _log_step(f"  - solve={solve}, solve_status={solve_status}, gp.GRB.OPTIMAL={gp.GRB.OPTIMAL}")
             _log_step(f"  - solve and solve_status == gp.GRB.OPTIMAL: {solve and solve_status == gp.GRB.OPTIMAL}")
             if solve and solve_status == gp.GRB.OPTIMAL:
                 Qs = var.get('Qs', {})
-                _log_step(f"  - Qs变量数量: {len(Qs)}")
+                _log_step(f"  - Qs variable count: {len(Qs)}")
                 # Count records by year.
                 years_in_qs = {}
                 for (i, j, t), v in Qs.items():
                     years_in_qs[t] = years_in_qs.get(t, 0) + 1
-                _log_step(f"  - Qs中的年份分布: {years_in_qs}")
+                _log_step(f"  - Year distribution in Qs: {years_in_qs}")
                 qs_with_value = 0
                 for (i, j, t), v in Qs.items():
                     try:
@@ -20142,21 +21019,21 @@ def _run_one_pipeline_impl(paths: DataPaths,
             if future_production_data:
                 future_df = pd.DataFrame(future_production_data)
                 # Check future commodity-name mappings.
-                _log_step(f"[DEBUG] future_df 行数: {len(future_df)}")
+                _log_step(f"[DEBUG] future_df rows: {len(future_df)}")
                 if 'Commodity' in future_df.columns:
                     unique_commodities = future_df['Commodity'].unique()
-                    _log_step(f"  - 未来年份包含 {len(unique_commodities)} 种商品")
-                    _log_step(f"  - 前5种: {unique_commodities[:5].tolist() if len(unique_commodities) > 0 else '无'}")
+                    _log_step(f"  - Future years include {len(unique_commodities)} commodities")
+                    _log_step(f"  - First 5: {unique_commodities[:5].tolist() if len(unique_commodities) > 0 else 'none'}")
                     # Check livestock in Item_Production_Map format.
                     livestock_keywords = ['cattle', 'swine', 'pig', 'chicken', 'sheep', 'goat', 'buffalo', 'dairy', 'meat', 'milk', 'egg']
                     livestock_in_future = [c for c in unique_commodities if any(kw in str(c).lower() for kw in livestock_keywords)]
-                    _log_step(f"  - 其中畜牧商品 ({len(livestock_in_future)}个): {livestock_in_future[:10]}")
+                    _log_step(f"  - Livestock items ({len(livestock_in_future)}): {livestock_in_future[:10]}")
                 if 'Item_Emis' in future_df.columns:
                     unique_emis = future_df['Item_Emis'].unique()
-                    _log_step(f"  - 对应的Item_Emis: {unique_emis[:5].tolist() if len(unique_emis) > 0 else '无'}")
+                    _log_step(f"  - Corresponding Item_Emis: {unique_emis[:5].tolist() if len(unique_emis) > 0 else 'none'}")
                     # Check livestock Item_Emis.
                     livestock_emis = [c for c in unique_emis if any(kw in str(c).lower() for kw in livestock_keywords)]
-                    _log_step(f"  - 畜牧Item_Emis ({len(livestock_emis)}个): {livestock_emis[:10]}")
+                    _log_step(f"  - Livestock Item_Emis ({len(livestock_emis)}): {livestock_emis[:10]}")
                 # WARNING: debug: check M49 format in future_df
                 if 'M49_Country_Code' in future_df.columns:
                     sample_m49_future = future_df['M49_Country_Code'].head(5).tolist()
@@ -20167,12 +21044,12 @@ def _run_one_pipeline_impl(paths: DataPaths,
                     # Check successful inclusion of future years.
                     if 'year' in production_for_livestock.columns:
                         future_count = len(production_for_livestock[production_for_livestock['year'] > 2020])
-                        _log_step(f"  - 合并后production_for_livestock: {after_concat} 行")
-                        _log_step(f"  - 其中未来年份 (>2020): {future_count} 行")
+                        _log_step(f"  - Merged production_for_livestock: {after_concat} rows")
+                        _log_step(f"  - Future years (>2020): {future_count} rows")
                 else:
                     production_for_livestock = future_df
             else:
-                _log_step(f"[DEBUG]  future_production_data为空! 未来年份产量数据没有提取到。")
+                _log_step(f"[DEBUG] future_production_data is empty; no future production extracted.")
             # WARNING: important: ensure column names are standardized
             if len(production_for_livestock) > 0:
                 # Standardize to Commodity with uppercase C.
@@ -20184,7 +21061,6 @@ def _run_one_pipeline_impl(paths: DataPaths,
                     else:
                         # Rename when only commodity exists.
                         production_for_livestock = production_for_livestock.rename(columns={'commodity': 'Commodity'})
-                # Remove rows with NaN Commodity.
                 if 'Commodity' in production_for_livestock.columns:
                     production_for_livestock = production_for_livestock.dropna(subset=['Commodity']).copy()
                 # Ensure required columns exist.
@@ -20192,7 +21068,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
                 missing_cols = [c for c in required_cols if c not in production_for_livestock.columns]
                 if missing_cols:
                     _log_step(f"WARNING: production data is missing required columns: {missing_cols}")
-                    _log_step(f"  现有列: {list(production_for_livestock.columns)}")
+                    _log_step(f"  Current columns: {list(production_for_livestock.columns)}")
                 # Select livestock commodities from dict_v3.
                 try:
                     emis_item_df = _read_dict_v3_sheet(paths.dict_v3_path, 'Emis_item')
@@ -20208,32 +21084,32 @@ def _run_one_pipeline_impl(paths: DataPaths,
                     # Collect Item_Production_Map names for every livestock commodity.
                     livestock_production_items = livestock_rows['Item_Production_Map'].dropna().unique().tolist()
                     livestock_emis_items = livestock_rows['Item_Emis'].dropna().unique().tolist()
-                    _log_step(f"  dict_v3 中定义的畜牧商品 (Item_Emis): {len(livestock_emis_items)} 种")
-                    _log_step(f"    前5个: {livestock_emis_items[:5]}")
-                    _log_step(f"  对应的FAOSTAT生产数据名称 (Item_Production_Map): {len(livestock_production_items)} 种")
-                    _log_step(f"    前5个: {livestock_production_items[:5]}")
+                    _log_step(f"  Livestock items defined in dict_v3 (Item_Emis): {len(livestock_emis_items)}")
+                    _log_step(f"    First 5: {livestock_emis_items[:5]}")
+                    _log_step(f"  Corresponding FAOSTAT production names (Item_Production_Map): {len(livestock_production_items)}")
+                    _log_step(f"    First 5: {livestock_production_items[:5]}")
                     # Check actual commodity names, which should now use FAOSTAT Item_Production_Map.
                     actual_commodities = production_for_livestock['Commodity'].unique()
-                    _log_step(f"  产量数据中的商品: {len(actual_commodities)} 种")
-                    _log_step(f"    前10个: {actual_commodities[:10].tolist()}")
+                    _log_step(f"  Commodities in production data: {len(actual_commodities)}")
+                    _log_step(f"    First 10: {actual_commodities[:10].tolist()}")
                     # Match actual_commodities directly against livestock_production_items in Item_Production_Map format.
                     matching_prod = set(actual_commodities) & set(livestock_production_items)
-                    _log_step(f"  匹配的畜牧商品 (Item_Production_Map): {len(matching_prod)} 种")
+                    _log_step(f"  Matched livestock items (Item_Production_Map): {len(matching_prod)}")
                     if matching_prod:
-                        _log_step(f"    匹配示例: {list(matching_prod)[:5]}")
+                        _log_step(f"    Match sample: {list(matching_prod)[:5]}")
                         livestock_items_to_use = livestock_production_items
                         matching = matching_prod
                     else:
                         # Legacy fallback: check whether Item_Emis names remain.
                         matching_emis = set(actual_commodities) & set(livestock_emis_items)
                         if matching_emis:
-                            _log_step(f"  WARNING: 数据使用Item_Emis格式（应该已映射为Item_Production_Map）")
-                            _log_step(f"    匹配示例: {list(matching_emis)[:5]}")
+                            _log_step(f"  WARNING: data uses Item_Emis format (should already be mapped to Item_Production_Map)")
+                            _log_step(f"    Match sample: {list(matching_emis)[:5]}")
                             livestock_items_to_use = livestock_emis_items
                             matching = matching_emis
                         else:
-                            _log_step(f"   ERROR: 没有匹配的畜牧商品！商品名称格式可能不对")
-                            _log_step(f"    actual样例: {actual_commodities[:3].tolist() if len(actual_commodities) > 0 else '无'}")
+                            _log_step(f"   ERROR: no matching livestock commodities found; commodity name format may be incorrect")
+                            _log_step(f"    Actual sample: {actual_commodities[:3].tolist() if len(actual_commodities) > 0 else 'none'}")
                             _log_step(f"    expected (Production_Map): {livestock_production_items[:3]}")
                             _log_step(f"    expected (Emis): {livestock_emis_items[:3]}")
                             livestock_items_to_use = []
@@ -20245,10 +21121,10 @@ def _run_one_pipeline_impl(paths: DataPaths,
                             production_for_livestock['Commodity'].isin(livestock_items_to_use)
                         ].copy()
                         after_filter = len(production_for_livestock)
-                        _log_step(f"   筛选后的畜牧产量数据: {after_filter} 行 (过滤掉 {before_filter - after_filter} 行非畜牧商品)")
+                        _log_step(f"   Filtered livestock production: {after_filter} rows (dropped {before_filter - after_filter} non-livestock rows)")
                     else:
                         production_for_livestock = pd.DataFrame()  # Empty the data when nothing matches.
-                        _log_step(f"   筛选后的畜牧产量数据: 0 行 (无匹配商品)")
+                        _log_step(f"   Filtered livestock production: 0 rows (no matched commodities)")
                     # WARNING: filter out countries where Region_label_new == 'no'
                     if 'M49_Country_Code' in production_for_livestock.columns:
                         region_df = _read_dict_v3_sheet(paths.dict_v3_path, 'region')
@@ -20298,11 +21174,10 @@ def _run_one_pipeline_impl(paths: DataPaths,
                         future_after = 0
                         if 'year' in production_for_livestock.columns:
                             future_after = len(production_for_livestock[production_for_livestock['year'] > 2020])
-                        # Remove helper columns.
                         if '_m49_norm' in production_for_livestock.columns:
                             production_for_livestock = production_for_livestock.drop(columns=['_m49_norm'])
                         if rows_after == 0 and rows_before > 0:
-                            _log_step("  [WARN] Region过滤后为0行，保留原数据用于畜牧排放（可能是M49格式问题）")
+                            _log_step("  [WARN] 0 rows left after Region filter; keeping original data for livestock emissions (possible M49 format issue)")
                             production_for_livestock = production_before_filter
                             if '_m49_norm' in production_for_livestock.columns:
                                 production_for_livestock = production_for_livestock.drop(columns=['_m49_norm'])
@@ -20310,23 +21185,23 @@ def _run_one_pipeline_impl(paths: DataPaths,
                             if 'year' in production_for_livestock.columns:
                                 future_after = len(production_for_livestock[production_for_livestock['year'] > 2020])
                         if rows_before > rows_after:
-                            _log_step(f"  [INFO] 过滤掉 {rows_before - rows_after} 行无效国家的产量数据 (M49格式已规范化)")
+                            _log_step(f"  [INFO] Filtered out {rows_before - rows_after} invalid-country production rows (M49 normalized)")
                             if future_before > future_after:
-                                _log_step(f"     警告：过滤掉了 {future_before - future_after} 行未来年份数据！")
-                        _log_step(f"  [INFO] Region过滤后剩余: {len(production_for_livestock)} 行 (其中未来年份: {future_after} 行)")
+                                _log_step(f"     Warning: filtered out {future_before - future_after} future-year rows.")
+                        _log_step(f"  [INFO] Remaining after Region filter: {len(production_for_livestock)} rows (future years: {future_after} rows)")
                 except Exception as e:
                     _log_step(f"WARNING: failed to map commodities using dict_v3: {e}")
                     import traceback
-                    _log_step(f"  错误详情: {traceback.format_exc()}")
+                    _log_step(f"  Error details: {traceback.format_exc()}")
             # Run livestock emissions calculations.
             if len(production_for_livestock):
-                _log_step(f"准备计算畜牧业排放: {len(production_for_livestock)} 行产量数据")
-                _log_step(f"  - 列名: {list(production_for_livestock.columns)}")
+                _log_step(f"Preparing livestock emissions calculation: {len(production_for_livestock)} production rows")
+                _log_step(f"  - Columns: {list(production_for_livestock.columns)}")
                 # Check for commodity or Commodity.
                 commodity_col = 'Commodity' if 'Commodity' in production_for_livestock.columns else 'commodity'
                 if commodity_col in production_for_livestock.columns:
                     unique_commodities = production_for_livestock[commodity_col].unique()
-                    _log_step(f"  - 包含 {len(unique_commodities)} 种商品: {unique_commodities[:10].tolist()}")
+                    _log_step(f"  - Includes {len(unique_commodities)} commodities: {unique_commodities[:10].tolist()}")
                     # Check livestock data in 2080.
                     if 'year' in production_for_livestock.columns:
                         y2080_data = production_for_livestock[production_for_livestock['year'] == 2080]
@@ -20334,29 +21209,27 @@ def _run_one_pipeline_impl(paths: DataPaths,
                             livestock_keywords = ['cattle', 'swine', 'pig', 'chicken', 'sheep', 'goat', 'buffalo', 'dairy', 'meat', 'milk', 'egg']
                             y2080_commodities = y2080_data[commodity_col].unique()
                             y2080_livestock = [c for c in y2080_commodities if any(kw in str(c).lower() for kw in livestock_keywords)]
-                            _log_step(f"  - 2080年数据: {len(y2080_data)} 行, 包含 {len(y2080_commodities)} 种商品")
-                            _log_step(f"  - 2080年畜牧商品 ({len(y2080_livestock)}个): {y2080_livestock[:10]}")
+                            _log_step(f"  - Year 2080 data: {len(y2080_data)} rows, {len(y2080_commodities)} commodities")
+                            _log_step(f"  - Year 2080 livestock items ({len(y2080_livestock)}): {y2080_livestock[:10]}")
                             # Verify the Item_Production_Map format expected by GLE.
                             has_meat_of = any('Meat of' in str(c) for c in y2080_livestock)
                             has_raw_milk = any('Raw milk' in str(c) for c in y2080_livestock)
-                            _log_step(f"  - 商品格式检查: 包含'Meat of'={has_meat_of}, 包含'Raw milk'={has_raw_milk}")
+                            _log_step(f"  - Item format check: contains 'Meat of'={has_meat_of}, contains 'Raw milk'={has_raw_milk}")
                             if not has_meat_of and not has_raw_milk and y2080_livestock:
-                                _log_step(f"   警告: 2080年畜牧商品可能使用Item_Emis格式而非Item_Production_Map格式!")
-                                _log_step(f"     GLE需要如 'Meat of cattle with the bone, fresh or chilled' 格式")
-                                _log_step(f"     当前格式示例: {y2080_livestock[:3]}")
+                                _log_step(f"   Warning: 2080 livestock commodities may use Item_Emis format instead of Item_Production_Map.")
+                                _log_step(f"     GLE expects format like 'Meat of cattle with the bone, fresh or chilled'")
+                                _log_step(f"     Current format sample: {y2080_livestock[:3]}")
                         else:
-                            _log_step(f"   警告: production_for_livestock中没有2080年数据!")
+                            _log_step(f"   Warning: no 2080 data in production_for_livestock.")
                 if 'year' in production_for_livestock.columns:
-                    _log_step(f"  - 年份范围: {production_for_livestock['year'].min()}-{production_for_livestock['year'].max()}")
+                    _log_step(f"  - Year range: {production_for_livestock['year'].min()}-{production_for_livestock['year'].max()}")
                 livestock_results = run_livestock_emissions(
                     production_df=production_for_livestock,
-                    years=active_years,
-                    gle_params_path=os.path.join(get_src_base(), 'GLE_parameters.xlsx'),
+                    years=emission_years,
+                    gle_params_path=get_data_path('gle_parameters_xlsx'),
                     hist_production_path=paths.production_faostat_csv,
-                    hist_emissions_path=os.path.join(get_input_base(), 'Emission', 
-                                                     'Emissions_livestock_dairy_split.csv'),  # Use the file with dairy/non-dairy already separated.
-                    hist_manure_stock_path=os.path.join(get_input_base(), 'Manure_Stock', 
-                                                        'Environment_LivestockManure_with_ratio.csv'),
+                    hist_emissions_path=get_data_path('emissions_livestock_dairy_split_csv'),  # Use the file with dairy/non-dairy already separated.
+                    hist_manure_stock_path=get_data_path('livestock_patterns_csv'),
                     dict_v3_path=paths.dict_v3_path,
                     scenario_params=scenario_ctx,
                     hist_cutoff_year=2020  # Read historical years <=2020 directly from CSV; calculate only future years.
@@ -20364,27 +21237,32 @@ def _run_one_pipeline_impl(paths: DataPaths,
                 # Extract emissions and parameters.
                 livestock_emissions = livestock_results.get('emissions', {}) if isinstance(livestock_results, dict) else livestock_results
                 livestock_parameters = livestock_results.get('parameters', {}) if isinstance(livestock_results, dict) else {}
+                manure = livestock_emissions.get('Manure management')
+                if manure is not None and manure.year.gt(cfg.years_hist_end).any():
+                    realized_manure_ratio = manure.loc[manure.year.gt(cfg.years_hist_end),
+                        ['M49_Country_Code', 'year', 'Item', 'mm_ratio']].rename(
+                        columns={'Item': 'commodity', 'mm_ratio': 'manure_management_ratio'})
                 
                 # Check livestock_parameters.
-                _log_step(f"[诊断] livestock_parameters类型: {type(livestock_parameters)}")
+                _log_step(f"[Diag] livestock_parameters type: {type(livestock_parameters)}")
                 if livestock_parameters:
-                    _log_step(f"[诊断] livestock_parameters keys: {list(livestock_parameters.keys())}")
+                    _log_step(f"[Diag] livestock_parameters keys: {list(livestock_parameters.keys())}")
                     for k, v in livestock_parameters.items():
                         if isinstance(v, pd.DataFrame):
-                            _log_step(f"  [{k}]: {len(v)} 行, 列={list(v.columns)[:5]}")
+                            _log_step(f"  [{k}]: {len(v)} rows, cols={list(v.columns)[:5]}")
                             if 'year' in v.columns:
                                 year_dist = v['year'].value_counts().to_dict()
-                                _log_step(f"    年份分布: {year_dist}")
+                                _log_step(f"    Year distribution: {year_dist}")
                                 # Check 2080 data.
                                 y2080 = v[v['year'] == 2080]
-                                _log_step(f"    2080年数据: {len(y2080)} 行")
+                                _log_step(f"    Year 2080 rows: {len(y2080)}")
                                 if _get_debug_level() >= 1 and len(y2080) > 0:
-                                    _log_step(f"    2080年数据示例:")
+                                    _log_step(f"    Year 2080 sample:")
                                     _log_step(f"    {y2080.head(3).to_string()}")
                         else:
                             _log_step(f"  [{k}]: {type(v)}")
                 else:
-                    _log_step(f"[诊断]  livestock_parameters为空或False!")
+                    _log_step(f"[Diag] livestock_parameters is empty or False.")
                 
                 # Merge livestock parameters into global parameter DataFrames.
                 # GLE exports M49 codes such as 840 in country.
@@ -20451,13 +21329,13 @@ def _run_one_pipeline_impl(paths: DataPaths,
                     
                     if 'stock' in livestock_parameters:
                         stock_hist_df = _merge_gle_with_historical(stock_hist_df, livestock_parameters['stock'], 'stock_head')
-                        _log_step(f"  - stock_hist_df: {len(stock_hist_df)} 行 (合并GLE计算+FAOSTAT历史，使用M49)")
+                        _log_step(f"  - stock_hist_df: {len(stock_hist_df)} rows (GLE computed + FAOSTAT historical, M49)")
                     if 'slaughter' in livestock_parameters:
                         slaughter_hist_df = _merge_gle_with_historical(slaughter_hist_df, livestock_parameters['slaughter'], 'slaughter_head')
-                        _log_step(f"  - slaughter_hist_df: {len(slaughter_hist_df)} 行 (合并GLE计算+FAOSTAT历史，使用M49)")
+                        _log_step(f"  - slaughter_hist_df: {len(slaughter_hist_df)} rows (GLE computed + FAOSTAT historical, M49)")
                     if 'carcass_yield' in livestock_parameters:
                         livestock_yield_df = _merge_gle_with_historical(livestock_yield_df, livestock_parameters['carcass_yield'], 'yield_t_per_head')
-                        _log_step(f"  - livestock_yield_df (meat类): {len(livestock_yield_df)} 行 (合并GLE计算+FAOSTAT历史，使用M49)")
+                        _log_step(f"  - livestock_yield_df (meat): {len(livestock_yield_df)} rows (GLE computed + FAOSTAT historical, M49)")
                     # Merge milk/egg dairy_yield into livestock_yield_df.
                     if 'dairy_yield' in livestock_parameters:
                         dairy_yield_computed = livestock_parameters['dairy_yield']
@@ -20470,21 +21348,20 @@ def _run_one_pipeline_impl(paths: DataPaths,
                             livestock_yield_df = livestock_yield_df.drop_duplicates(
                                 subset=['M49_Country_Code', 'year', 'commodity'], keep='last'
                             )
-                            _log_step(f"  - livestock_yield_df (含dairy): {len(livestock_yield_df)} 行 (合并meat+dairy yield)")
+                            _log_step(f"  - livestock_yield_df (incl. dairy): {len(livestock_yield_df)} rows (merged meat+dairy yield)")
                     if 'feed_requirement' in livestock_parameters:
                         # Normalize M49 directly in feed_requirement.
                         feed_req_df = _normalize_gle_m49(livestock_parameters['feed_requirement'])
-                        _log_step(f"  - feed_req_df: {len(feed_req_df)} 行 (已M49规范化)")
+                        _log_step(f"  - feed_req_df: {len(feed_req_df)} rows (M49 normalized)")
                     if 'manure_ratio' in livestock_parameters:
                         # Normalize M49 directly in manure_ratio.
                         manure_ratio_df = _normalize_gle_m49(livestock_parameters['manure_ratio'])
-                        _log_step(f"  - manure_ratio_df: {len(manure_ratio_df)} 行 (已M49规范化)")
+                        _log_step(f"  - manure_ratio_df: {len(manure_ratio_df)} rows (M49 normalized)")
                 # Standardize livestock emissions and add to fao_results.
                 if livestock_emissions and fao_results is not None:
                     livestock_emis_list = []
                     for process_name, emis_df in livestock_emissions.items():
                         if emis_df is not None and not emis_df.empty:
-                            # Convert to standard emissions format.
                             std_emis = emis_df.copy()
                             # Check required columns safely.
                             if 'M49_Country_Code' not in std_emis.columns:
@@ -20517,18 +21394,18 @@ def _run_one_pipeline_impl(paths: DataPaths,
                                 'CO2_kt': 'co2_kt'
                             })
                             # Check mapped data.
-                            _log_step(f"    - M49样本: {std_emis['M49_Country_Code'].iloc[:3].tolist() if 'M49_Country_Code' in std_emis.columns else '无M49列'}")
-                            _log_step(f"    - country样本: {std_emis['country'].iloc[:3].tolist() if 'country' in std_emis.columns else '无country列'}")
-                            _log_step(f"    - commodity样本: {std_emis['commodity'].iloc[:3].tolist() if 'commodity' in std_emis.columns else '无commodity列'}")
+                            _log_step(f"    - M49 sample: {std_emis['M49_Country_Code'].iloc[:3].tolist() if 'M49_Country_Code' in std_emis.columns else 'no M49 column'}")
+                            _log_step(f"    - country sample: {std_emis['country'].iloc[:3].tolist() if 'country' in std_emis.columns else 'no country column'}")
+                            _log_step(f"    - commodity sample: {std_emis['commodity'].iloc[:3].tolist() if 'commodity' in std_emis.columns else 'no commodity column'}")
                             # WARNING: debug: inspect emission values
-                            _log_step(f"    - 排放值统计:")
+                            _log_step(f"    - Emission value stats:")
                             for gas_col in ['ch4_kt', 'n2o_kt', 'co2_kt']:
                                 if gas_col in std_emis.columns:
                                     non_zero = (std_emis[gas_col] > 0).sum()
                                     total = std_emis[gas_col].sum()
-                                    _log_step(f"      {gas_col}: {non_zero}个非零值, 总计={total:.2f} kt")
+                                    _log_step(f"      {gas_col}: {non_zero} non-zero, total={total:.2f} kt")
                                     if non_zero > 0:
-                                        _log_step(f"        样本值: {std_emis[std_emis[gas_col]>0][gas_col].iloc[:3].tolist()}")
+                                        _log_step(f"        Sample values: {std_emis[std_emis[gas_col]>0][gas_col].iloc[:3].tolist()}")
                             # Build a new DataFrame with required columns and a scalar process value.
                             # Remove original Item to avoid conflicting with commodity.
                             if 'Item' in std_emis.columns:
@@ -20543,11 +21420,11 @@ def _run_one_pipeline_impl(paths: DataPaths,
                                  'ch4_kt', 'n2o_kt', 'co2_kt']
                             ])
                             # WARNING: validate data after appending
-                            _log_step(f"    - 已添加到livestock_emis_list: {len(clean_df)} 行")
+                            _log_step(f"    - Added to livestock_emis_list: {len(clean_df)} rows")
                             for gas_col in ['ch4_kt', 'n2o_kt', 'co2_kt']:
                                 if gas_col in clean_df.columns:
                                     non_zero = (clean_df[gas_col] > 0).sum()
-                                    _log_step(f"      {gas_col}: {non_zero}个非零值")
+                                    _log_step(f"      {gas_col}: {non_zero} non-zero")
                     # Add to GLE results.
                     if livestock_emis_list:
                         # outputs disabled
@@ -20620,17 +21497,17 @@ def _run_one_pipeline_impl(paths: DataPaths,
                 if livestock_emissions and isinstance(livestock_emissions, dict):
                     non_empty_count = sum(1 for emis_df in livestock_emissions.values() 
                                          if emis_df is not None and not emis_df.empty)
-                    _log_step(f"畜牧业排放计算完成，共计算 {non_empty_count}/{len(livestock_emissions)} 个排放过程")
+                    _log_step(f"Livestock emissions calculation complete: {non_empty_count}/{len(livestock_emissions)} processes")
                     # Show details for each process.
                     for process_name, emis_df in livestock_emissions.items():
                         if emis_df is not None and not emis_df.empty:
-                            _log_step(f"  - {process_name}: {len(emis_df)} 行数据")
+                            _log_step(f"  - {process_name}: {len(emis_df)} rows")
                         else:
-                            _log_step(f"  - {process_name}: 无数据 (跳过)")
+                            _log_step(f"  - {process_name}: no data (skipped)")
                 else:
                     _log_step(f"WARNING: livestock_emissions returned an empty result: {type(livestock_emissions)}")
             else:
-                _log_step("无产量数据，跳过畜牧业排放计算")
+                _log_step("No production data; skipping livestock emissions calculation")
         except Exception as exc:
             mark_emission_module(
                 emission_module_records,
@@ -20640,18 +21517,18 @@ def _run_one_pipeline_impl(paths: DataPaths,
             )
             import traceback
             detail = traceback.format_exc()
-            _log_step(f"畜牧业排放计算失败：{exc}\n{detail}")
+            _log_step(f"Livestock emissions calculation failed: {exc}\n{detail}")
             # Continue without stopping the entire workflow.
     # Aquaculture emissions (GFISH)
     if not can_emit:
-        _log_step("跳过水产养殖排放计算 (GFISH) - 模型未成功求解")
+        _log_step("Skipping aquaculture emissions (GFISH) - model did not solve")
     else:
-        _log_step("开始水产养殖排放计算...")
+        _log_step("Starting aquaculture emissions calculation...")
     try:
         if not can_emit:
             raise RuntimeError("SKIP_GFISH")
         fish_prod_df = pd.DataFrame()
-        fish_panel_path = os.path.join(get_input_base(), 'Aquaculture', 'fish_seafood_country_panel_2000_present.xlsx')
+        fish_panel_path = get_data_path('fish_panel')
         fish_items = ['Fish, Seafood']
         try:
             dict_v3_path = paths.dict_v3_path
@@ -20693,7 +21570,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
                                 else:
                                     fish_panel_path = candidate_aqua
         except Exception as exc:
-            _log_step(f"[GFISH] 读取dict_v3 Emis_item失败，使用默认设置: {exc}")
+            _log_step(f"[GFISH] Failed to read dict_v3 Emis_item; using default settings: {exc}")
         fish_items_lower = {str(x).strip().lower() for x in fish_items}
         _log_step(f"[GFISH] Fish panel source: {fish_panel_path}")
         _log_step(f"[GFISH] Fish items from dict_v3: {len(fish_items)}")
@@ -20705,19 +21582,9 @@ def _run_one_pipeline_impl(paths: DataPaths,
                 comm = str(getattr(node, 'commodity', '')).strip()
                 if comm.lower() not in fish_items_lower:
                     continue
-                key = (node.country, node.commodity, node.year)
-                qs_var = Qs.get(key)
-                if qs_var is not None:
-                    if hasattr(qs_var, 'X'):
-                        production_t = float(qs_var.X)
-                    elif hasattr(qs_var, 'val'):
-                        production_t = float(qs_var.val)
-                    elif isinstance(qs_var, (int, float)):
-                        production_t = float(qs_var)
-                    else:
-                        production_t = node.Q0
-                else:
-                    production_t = node.Q0
+                production_t = _emission_production_quantity(
+                    node, Qs, base_year=cfg.years_hist_end,
+                    zero_supply_pairs=emission_zero_supply_pairs)
                 country_name, m49_code = _resolve_country_and_m49(node.country, universe)
                 node_rows.append({
                     'country': country_name,
@@ -20728,7 +21595,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
                 })
             if node_rows:
                 fish_prod_df = pd.DataFrame(node_rows)
-                _log_step(f"[GFISH] 生产数据来自nodes/Qs: {len(fish_prod_df)} 行")
+                _log_step(f"[GFISH] Production data from nodes/Qs: {len(fish_prod_df)} rows")
 
         if fish_prod_df.empty and isinstance(production_df, pd.DataFrame) and not production_df.empty:
             if 'commodity' in production_df.columns:
@@ -20736,13 +21603,13 @@ def _run_one_pipeline_impl(paths: DataPaths,
                     production_df['commodity'].astype(str).str.strip().str.lower().isin(fish_items_lower)
                 ].copy()
                 if not fish_prod_df.empty:
-                    _log_step(f"[GFISH] 生产数据来自production_df: {len(fish_prod_df)} 行")
+                    _log_step(f"[GFISH] Production data from production_df: {len(fish_prod_df)} rows")
 
         if isinstance(fish_prod_df, pd.DataFrame) and not fish_prod_df.empty and 'M49_Country_Code' in fish_prod_df.columns:
             fish_prod_df['M49_Country_Code'] = fish_prod_df['M49_Country_Code'].apply(_infer_m49_code)
 
         if fish_prod_df.empty:
-            _log_step("[GFISH] 生产数据为空，跳过")
+            _log_step("[GFISH] Production data is empty; skipping")
             mark_emission_module(
                 emission_module_records,
                 "GFISH",
@@ -20752,7 +21619,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
         else:
             fish_results = run_fish_emissions(
                 production_df=fish_prod_df,
-                years=active_years,
+                years=emission_years,
                 fish_panel_path=fish_panel_path,
                 dict_v3_path=paths.dict_v3_path,
                 scenario_params=scenario_ctx,
@@ -20770,7 +21637,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
                     "GFISH",
                     result=fao_results['GFISH'],
                 )
-                _log_step(f"[GFISH] 已添加排放数据: {len(fish_emis_df)} 行")
+                _log_step(f"[GFISH] Added emissions data: {len(fish_emis_df)} rows")
             else:
                 mark_emission_module(
                     emission_module_records,
@@ -20782,7 +21649,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
                         "returned no emission rows."
                     ),
                 )
-                _log_step("[GFISH] 排放结果为空，跳过")
+                _log_step("[GFISH] Emissions result is empty; skipping")
     except Exception as exc:
         mark_emission_module(
             emission_module_records,
@@ -20792,12 +21659,12 @@ def _run_one_pipeline_impl(paths: DataPaths,
         )
         import traceback
         detail = traceback.format_exc()
-        _log_step(f"水产养殖排放计算失败：{exc}\n{detail}")
+        _log_step(f"Aquaculture emissions calculation failed: {exc}\n{detail}")
     # Crop emissions (GCE)
     if not can_emit:
-        _log_step("跳过作物排放计算 (GCE) - 模型未成功求解")
+        _log_step("Skipping crop emissions (GCE) - model did not solve")
     else:
-        _log_step("开始作物排放计算...")
+        _log_step("Starting crop emissions calculation...")
     try:
         if not can_emit:
             raise RuntimeWarning("SKIP_GCE")
@@ -20825,12 +21692,12 @@ def _run_one_pipeline_impl(paths: DataPaths,
                         return f"'{s.zfill(3)}"
                     return f"'{s}"
                 valid_m49_set = {v for v in (_norm_m49_region(x) for x in valid_regions) if v}
-                _log_step(f"从dict_v3读取有效M49代码: {len(valid_m49_set)} 个")
+                _log_step(f"Loaded valid M49 codes from dict_v3: {len(valid_m49_set)}")
             except Exception as e:
-                _log_step(f"警告：无法从dict_v3读取M49过滤表: {e}，将使用全部M49代码")
+                _log_step(f"Warning: failed to read M49 filter table from dict_v3: {e}; using all M49 codes")
                 valid_m49_set = None
         else:
-            _log_step(f"警告：dict_v3不存在({dict_v3_path})，将使用全部M49代码")
+            _log_step(f"Warning: dict_v3 does not exist ({dict_v3_path}); using all M49 codes")
             valid_m49_set = None
         # Prepare historical and future crop production.
         crop_production_df = pd.DataFrame()
@@ -20839,7 +21706,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
             emis_item_df = _read_dict_v3_sheet(dict_v3_path, 'Emis_item')
             crop_processes = ['Crop residues', 'Burning crop residues', 'Rice cultivation', 'Synthetic fertilizers']
             crop_items_emis = emis_item_df[emis_item_df['Process'].isin(crop_processes)]['Item_Emis'].unique()
-            _log_step(f"从dict_v3读取作物项目(Item_Emis): {len(crop_items_emis)} 个")
+            _log_step(f"Loaded crop items (Item_Emis) from dict_v3: {len(crop_items_emis)}")
             # Prefer optimized var['Qs'] to baseline node.Q0.
             Qs = var.get('Qs', {}) if var else {}
             if data and data.nodes:
@@ -20847,21 +21714,9 @@ def _run_one_pipeline_impl(paths: DataPaths,
                 for node in data.nodes:
                     if node.commodity not in crop_items_emis:
                         continue
-                    key = (node.country, node.commodity, node.year)
-                    # Prefer optimized Qs; fall back to Q0.
-                    if key in Qs:
-                        qs_var = Qs[key]
-                        # Get optimization variable values.
-                        if hasattr(qs_var, 'X'):
-                            production_t = float(qs_var.X)
-                        elif hasattr(qs_var, 'val'):
-                            production_t = float(qs_var.val)
-                        elif isinstance(qs_var, (int, float)):
-                            production_t = float(qs_var)
-                        else:
-                            production_t = node.Q0
-                    else:
-                        production_t = node.Q0
+                    production_t = _emission_production_quantity(
+                        node, Qs, base_year=cfg.years_hist_end,
+                        zero_supply_pairs=emission_zero_supply_pairs)
                     
                     country_name, m49_code = _resolve_country_and_m49(node.country, universe)
                     node_data.append({
@@ -20887,17 +21742,17 @@ def _run_one_pipeline_impl(paths: DataPaths,
                     missing_cols = [c for c in sorted(required_cols) if c not in crop_production_df.columns]
                     if missing_cols:
                         _log_step(
-                            f" 作物生产数据缺少必要列: {missing_cols}; "
-                            f"当前列: {list(crop_production_df.columns)}"
+                            f" Crop production data missing required columns: {missing_cols}; "
+                            f"current columns: {list(crop_production_df.columns)}"
                         )
                         raise ValueError(f"crop_production_df missing required columns: {missing_cols}")
-                    _log_step(f"准备作物生产数据(从nodes): {len(crop_production_df)} 行, 年份范围: {crop_production_df['year'].min()}-{crop_production_df['year'].max()}")
+                    _log_step(f"Prepared crop production (from nodes): {len(crop_production_df)} rows, years: {crop_production_df['year'].min()}-{crop_production_df['year'].max()}")
                     # Check that China Rice 2080 uses optimized production.
                     china_rice_2080 = crop_production_df[(crop_production_df['country'] == 'China') & 
                                                           (crop_production_df['Item'] == 'Rice') & 
                                                           (crop_production_df['year'] == 2080)]
                     if not china_rice_2080.empty:
-                        _log_step(f"   诊断: China Rice 2080年 production_t = {china_rice_2080['production_t'].values[0]:,.0f}")
+                        _log_step(f"   Diag: China Rice year 2080 production_t = {china_rice_2080['production_t'].values[0]:,.0f}")
                     # Check USA Barley production_t for crop residue diagnostics.
                     us_barley = crop_production_df[(crop_production_df['country'] == 'United States of America') & 
                                                     (crop_production_df['Item'] == 'Barley')]
@@ -20905,19 +21760,19 @@ def _run_one_pipeline_impl(paths: DataPaths,
                         for year in [2020, 2080]:
                             year_data = us_barley[us_barley['year'] == year]
                             if not year_data.empty:
-                                _log_step(f"   诊断: U.S. Barley {year}年 production_t = {year_data['production_t'].values[0]:,.0f}")
+                                _log_step(f"   Diag: U.S. Barley year {year} production_t = {year_data['production_t'].values[0]:,.0f}")
                     # Show future-year statistics.
                     future_crop = crop_production_df[crop_production_df['year'] > 2020]
                     if not future_crop.empty:
-                        _log_step(f"  - 未来年份作物数据: {len(future_crop)} 行, 年份: {sorted(future_crop['year'].unique())[:5]}")
+                        _log_step(f"  - Future crop rows: {len(future_crop)}, years: {sorted(future_crop['year'].unique())[:5]}")
                         unique_items = future_crop['Item'].nunique()
-                        _log_step(f"  - 未来年份作物种类: {unique_items} 种")
+                        _log_step(f"  - Future crop item types: {unique_items}")
                     else:
-                        _log_step("   警告：未来年份无作物数据！")
+                        _log_step("   Warning: no crop data for future years.")
                 else:
-                    _log_step("警告：nodes中没有作物数据")
+                    _log_step("Warning: no crop data in nodes")
             else:
-                _log_step("警告：data.nodes不可用，回退到历史数据")
+                _log_step("Warning: data.nodes unavailable; falling back to historical data")
                 # Fall back to historical production_df.
                 if not production_df.empty:
                     crop_items_prod = emis_item_df[emis_item_df['Process'].isin(crop_processes)]['Item_Production_Map'].unique()
@@ -20925,17 +21780,28 @@ def _run_one_pipeline_impl(paths: DataPaths,
                     # Add M49_Country_Code; universe.m49_by_country already uses the standard format.
                     crop_production_df['M49_Country_Code'] = crop_production_df['country'].map(universe.m49_by_country)
                     crop_production_df = crop_production_df.rename(columns={'commodity': 'Item'})
-                    _log_step(f"准备作物生产数据(历史): {len(crop_production_df)} 行")
+                    _log_step(f"Prepared crop production (historical): {len(crop_production_df)} rows")
         except Exception as e:
-            _log_step(f"警告：无法获取作物项目列表: {e}")
+            _log_step(f"Warning: failed to retrieve crop item list: {e}")
             import traceback
             traceback.print_exc()
+            raise
+        (outdir / 'Diagnostics').mkdir(parents=True, exist_ok=True)
+        if not cotton_fields.empty:
+            market_crops = crop_production_df.rename(columns={'Item': 'commodity'})
+            from_farm = cotton_fields.rename(columns={'field_production_t': 'production_t'})
+            crop_production_df = pd.concat([
+                market_crops.loc[~covered_fields(market_crops, cotton_fields)],
+                from_farm[market_crops.columns]
+            ], ignore_index=True).rename(columns={'commodity': 'Item'})
+        if not crop_production_df.empty:
+            crop_production_df.loc[crop_production_df.year.gt(cfg.years_hist_end)].to_csv(
+                outdir / 'Diagnostics' / 'crop_emission_future_production.csv', index=False)
         # Prepare historical and future harvested areas.
         harvest_area_df = pd.DataFrame()
         if not crop_production_df.empty:
             try:
                 # Use node yield0_t_per_ha: area = production / yield.
-                # Build yield lookups from nodes.
                 yield_lookup = {}
                 if data and data.nodes:
                     for node in data.nodes:
@@ -20943,16 +21809,18 @@ def _run_one_pipeline_impl(paths: DataPaths,
                         if hasattr(node, 'meta') and isinstance(node.meta, dict):
                             y0 = node.meta.get('yield0')
                         if y0 and y0 > 0:
-                            key = (node.country, node.commodity, node.year)
+                            _, m49_code = _resolve_country_and_m49(node.country, universe)
+                            key = (m49_code, node.commodity, node.year)
                             yield_lookup[key] = float(y0)
-                _log_step(f"从nodes提取yield数据: {len(yield_lookup)} 条记录")
+                _log_step(f"Extracted yield data from nodes: {len(yield_lookup)} records")
                 prod_work = crop_production_df.copy()
                 prod_work['country'] = prod_work['country'].fillna('').astype(str).str.strip()
                 prod_work['Item'] = prod_work['Item'].fillna('').astype(str).str.strip()
                 prod_work['year'] = pd.to_numeric(prod_work['year'], errors='coerce')
                 prod_work['production_t'] = pd.to_numeric(prod_work['production_t'], errors='coerce')
                 prod_work = prod_work.dropna(subset=['country', 'Item', 'year', 'production_t'])
-                prod_work = prod_work[prod_work['production_t'] > 0].copy()
+                prod_work = prod_work.loc[(prod_work['production_t'] > 0) |
+                    covered_fields(prod_work.rename(columns={'Item': 'commodity'}), cotton_fields)].copy()
                 prod_work['year'] = prod_work['year'].astype(int)
                 if 'M49_Country_Code' in prod_work.columns:
                     prod_work['M49_Country_Code'] = prod_work['M49_Country_Code'].map(_infer_m49_code)
@@ -20966,12 +21834,12 @@ def _run_one_pipeline_impl(paths: DataPaths,
                             (str(country).strip(), str(item).strip(), int(year), float(val))
                             for (country, item, year), val in yield_lookup.items()
                         ],
-                        columns=['country', 'Item', 'year', 'yield_from_nodes'],
+                        columns=['M49_Country_Code', 'Item', 'year', 'yield_from_nodes'],
                     )
                     prod_work = prod_work.merge(
                         yield_lookup_df,
                         how='left',
-                        on=['country', 'Item', 'year'],
+                        on=['M49_Country_Code', 'Item', 'year'],
                         suffixes=('', '_node'),
                     )
                     if 'yield_from_nodes_node' in prod_work.columns:
@@ -21072,6 +21940,12 @@ def _run_one_pipeline_impl(paths: DataPaths,
                     prod_work['production_t'] / prod_work['yield_t_per_ha'],
                     np.nan,
                 )
+                if not cotton_fields.empty:
+                    farms = cotton_fields.rename(columns={'commodity': 'Item', 'crop_area_ha': 'exclusive_area_ha'})
+                    prod_work = prod_work.merge(farms[['M49_Country_Code', 'year', 'Item', 'exclusive_area_ha']],
+                                                how='left', on=['M49_Country_Code', 'year', 'Item'], validate='many_to_one')
+                    prod_work['harvested_area_ha'] = prod_work.exclusive_area_ha.combine_first(prod_work.harvested_area_ha)
+                    valid_area_mask = prod_work.harvested_area_ha.notna()
                 harvest_area_df = prod_work.loc[
                     prod_work['harvested_area_ha'].notna() & (prod_work['harvested_area_ha'] > 0),
                     ['M49_Country_Code', 'country', 'year', 'Item', 'harvested_area_ha']
@@ -21080,14 +21954,16 @@ def _run_one_pipeline_impl(paths: DataPaths,
                     ~valid_area_mask,
                     ['M49_Country_Code', 'country', 'year', 'Item']
                 ].rename(columns={'Item': 'commodity'})
+                prod_work.loc[prod_work.year.gt(cfg.years_hist_end)].to_csv(
+                    outdir / 'Diagnostics' / 'crop_emission_future_area.csv', index=False)
                 if not harvest_area_df.empty:
-                    _log_step(f"准备收获面积数据: {len(harvest_area_df)} 行, 年份范围: {harvest_area_df['year'].min()}-{harvest_area_df['year'].max()}")
+                    _log_step(f"Prepared harvested area data: {len(harvest_area_df)} rows, years: {harvest_area_df['year'].min()}-{harvest_area_df['year'].max()}")
                     # Show future area statistics.
                     future_area = harvest_area_df[harvest_area_df['year'] > 2020]
                     if not future_area.empty:
-                        _log_step(f"  - 未来年份面积数据: {len(future_area)} 行")
+                        _log_step(f"  - Future harvested area rows: {len(future_area)}")
                     else:
-                        _log_step("   警告：未来年份无面积数据！")
+                        _log_step("   Warning: no area data for future years.")
                     if not missing_yield.empty:
                         try:
                             future_cutoff = int(base_year)
@@ -21103,7 +21979,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
                             detail = "; ".join(
                                 f"M49={rec.get('M49_Country_Code')} country={rec.get('country')} "
                                 f"year={rec.get('year')} commodity={rec.get('commodity')}"
-                                for rec in missing_yield_future
+                                for rec in missing_yield_future.to_dict('records')
                             )
                             raise ValueError(
                                 "Missing/Nonpositive yield_t_per_ha for harvested area calculation "
@@ -21111,31 +21987,41 @@ def _run_one_pipeline_impl(paths: DataPaths,
                                 f"Details: {detail}"
                             )
                 else:
-                    _log_step(" 无法计算收获面积数据（area_data为空）")
+                    _log_step(" Cannot compute harvested area (area_data is empty)")
                     raise ValueError("harvest_area_df empty: no valid harvested area could be computed")
             except Exception as e:
-                _log_step(f"警告：无法准备收获面积数据: {e}")
+                _log_step(f"Warning: failed to prepare harvested area data: {e}")
                 import traceback
                 traceback.print_exc()
                 raise
         # Run crop emissions calculations.
         if not crop_production_df.empty:
             # Fertilizer efficiency file for historical synthetic-fertilizer allocation, when available
-            fert_eff_path = os.path.join(get_input_base(), 'Fertilizer', 'Fertilizer_efficiency.xlsx')
+            fert_eff_path = get_data_path('fertilizer_efficiency_xlsx')
             if not os.path.exists(fert_eff_path):
-                _log_step(" Fertilizer_efficiency.xlsx未找到，Synthetic fertilizers将不按Item细分")
+                _log_step(" Fertilizer_efficiency.xlsx not found; Synthetic fertilizers will not be disaggregated by Item")
                 fert_eff_path = None
             crop_results = run_crop_emissions(
                 production_df=crop_production_df,
                 harvest_area_df=harvest_area_df,
-                years=active_years,
-                gle_params_path=os.path.join(get_src_base(), 'GCE_parameters.xlsx'),
+                years=emission_years,
+                gle_params_path=get_data_path('gce_parameters_xlsx'),
                 dict_v3_path=dict_v3_path,
-                hist_emissions_crop_path=os.path.join(get_input_base(), 'Emission', 
-                                                      'Emissions_crops_E_All_Data_NOFLAG.csv'),
+                hist_emissions_crop_path=get_data_path('emissions_crops_e_all_data_noflag_csv'),
                 fertilizer_efficiency_path=fert_eff_path,
-                scenario_params=scenario_ctx
+                scenario_params=scenario_ctx,
+                fertilizer_inputs=realized_fertilizer_inputs if not cotton_fields.empty else None,
             )
+            assert_fertilizer_coverage(crop_results, cotton_fields, [y for y in emission_years if y > cfg.years_hist_end])
+            if realized_fertilizer_inputs:
+                fert_activity = pd.concat(realized_fertilizer_inputs, ignore_index=True)
+                fert_columns = ['M49_Country_Code', 'year', 'commodity', 'fertilizer_efficiency_kgN_per_ha',
+                                'fertilizer_n_input_t', 'ef_kg_n2o_per_kg_n']
+                cotton_fields = cotton_fields.merge(fert_activity[fert_columns], on=fert_columns[:3],
+                                                    how='left', validate='one_to_one')
+                reported = cotton_fields.year.isin(emission_years) & cotton_fields.year.gt(cfg.years_hist_end)
+                cotton_fields.loc[reported & cotton_fields.crop_area_ha.eq(0), 'fertilizer_n_input_t'] = 0.
+                cotton_fields.loc[reported].to_csv(outdir / 'Diagnostics' / 'cotton_oilcrop_fertilizer.csv', index=False)
             # Check crop_results.
             if crop_results:
                 if isinstance(crop_results, dict):
@@ -21151,12 +22037,12 @@ def _run_one_pipeline_impl(paths: DataPaths,
             # GCE returns a dictionary; add it directly to fao_results as a dictionary.
             # S4_1_results.summarize_emissions handles dictionaries correctly at lines 1291-1298.
             if crop_results and isinstance(crop_results, dict):
-                _log_step(f"作物排放计算返回 {len(crop_results)} 个过程")
+                _log_step(f"Crop emissions returned {len(crop_results)} processes")
                 # Add the dictionary directly to fao_results['GCE'].
                 if 'GCE' not in fao_results or fao_results['GCE'] is None:
                     fao_results['GCE'] = {}
                 elif not isinstance(fao_results['GCE'], dict):
-                    _log_step(f"WARNING: fao_results['GCE']不是dict（类型={type(fao_results['GCE'])}），重置为dict")
+                    _log_step(f"WARNING: fao_results['GCE'] is not a dict (type={type(fao_results['GCE'])}); resetting to dict")
                     fao_results['GCE'] = {}
                 # Merge crop_results into GCE.
                 fao_results['GCE'].update(crop_results)
@@ -21166,16 +22052,16 @@ def _run_one_pipeline_impl(paths: DataPaths,
                     result=fao_results['GCE'],
                     allow_empty=False,
                 )
-                _log_step(f"作物排放已添加到fao_results['GCE']（dict格式），共 {len(fao_results['GCE'])} 个过程:")
+                _log_step(f"Added crop emissions to fao_results['GCE'] (dict) with {len(fao_results['GCE'])} processes:")
                 if fao_results['GCE']:
                     for proc_name in fao_results['GCE'].keys():
                         proc_df = fao_results['GCE'][proc_name]
                         if isinstance(proc_df, pd.DataFrame):
-                            _log_step(f"  - {proc_name}: {len(proc_df)} 行, 列: {list(proc_df.columns)}")
+                            _log_step(f"  - {proc_name}: {len(proc_df)} rows, cols: {list(proc_df.columns)}")
                 else:
-                    _log_step("作物排放计算返回空结果或格式错误")
+                    _log_step("Crop emissions calculation returned empty or malformed results")
         else:
-            _log_step("无作物产量数据，跳过作物排放计算")
+            _log_step("No crop production data; skipping crop emissions calculation")
             mark_emission_module(
                 emission_module_records,
                 "GCE",
@@ -21194,7 +22080,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
             )
             import traceback
             detail = traceback.format_exc()
-            _log_step(f"作物排放计算失败：{exc}\n{detail}")
+            _log_step(f"Crop emissions calculation failed: {exc}\n{detail}")
     # GCE has already been added to fao_results as a dictionary.
     emission_manifest_path = write_emission_module_manifest(
         outdir,
@@ -21215,9 +22101,9 @@ def _run_one_pipeline_impl(paths: DataPaths,
         f"complete={emission_modules_ok}; path={emission_manifest_path}"
     )
     if (
-        bool(CFG.get("emission_module_completeness_required", True))
+        bool(effective_cfg.get("emission_module_completeness_required", True))
         and not emission_modules_ok
-        and bool(CFG.get("emission_module_fail_on_required_failure", True))
+        and bool(effective_cfg.get("emission_module_fail_on_required_failure", True))
     ):
         failed_modules = [
             name
@@ -21289,13 +22175,17 @@ def _run_one_pipeline_impl(paths: DataPaths,
                 universe,
                 nutrient_map or nutrient_energy_map or {},
                 target_year=int(fast_emis_year),
-                intake_indicator=CFG.get('intake_indicator', 'energy'),
+                intake_indicator=effective_cfg.get('intake_indicator', 'energy'),
                 energy_map=nutrient_energy_map or {},
                 log_fn=_log_step,
             )
         except Exception as exc:
             _log_step(f"[REALIZED-RUMINANT] failed to write realized share: {exc}")
-        emission_detail_df = _build_fast_model_emission_detail(data, var)
+        emission_detail_df = _build_model_emission_detail(
+            data, var, years=emission_years, base_year=cfg.years_hist_end,
+            zero_supply_pairs=emission_zero_supply_pairs)
+        emission_detail_df = _drop_model_rows_covered_by_fao_modules(
+            emission_detail_df, fao_results, log_fn=_log_step)
         if isinstance(gfire_combined_df, pd.DataFrame) and not gfire_combined_df.empty:
             if emission_detail_df.empty:
                 emission_detail_df = gfire_combined_df.copy()
@@ -21306,11 +22196,6 @@ def _run_one_pipeline_impl(paths: DataPaths,
                 emission_detail_df = luc_emis_detail.copy()
             else:
                 emission_detail_df = pd.concat([emission_detail_df, luc_emis_detail], ignore_index=True)
-        emission_detail_df = _drop_model_rows_covered_by_fao_modules(
-            emission_detail_df,
-            fao_results,
-            log_fn=_log_step,
-        )
         try:
             _write_required_fast_emission_outputs(
                 outdir,
@@ -21321,6 +22206,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
                 run_id=run_id,
                 scenario_id=scenario_id,
                 log_fn=_log_step,
+                summary_sink=summary_sink,
             )
         except Exception as exc:
             _log_step(f"[FAST-EMIS] failed to write fast outputs: {exc}")
@@ -21356,9 +22242,9 @@ def _run_one_pipeline_impl(paths: DataPaths,
             )
             raise failure from exc
         if bool(
-            CFG.get(
+            effective_cfg.get(
                 "lightweight_diagnostic_outputs_enabled",
-                CFG.get("fast_diagnostic_outputs_enabled", True),
+                effective_cfg.get("fast_diagnostic_outputs_enabled", True),
             )
         ):
             try:
@@ -21437,7 +22323,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
         return str(outdir)
 
     price_df = load_prices(paths.prices_csv, universe) if os.path.exists(paths.prices_csv) else None
-    _log_step("\u5f00\u59cb\u751f\u6210\u5e02\u573a\u6c47\u603b")
+    _log_step("Generating market summary")
     market_sum = summarize_market(model if solve else None,
                                   var,
                                   universe,
@@ -21447,14 +22333,14 @@ def _run_one_pipeline_impl(paths: DataPaths,
                                   feed_sim_df=feed_override_df,
                                   residual_sim_df=residual_demand_df,
                                   bioenergy_sim_df=bioenergy_crop_demand_df)
-    _log_step("\u5e02\u573a\u6c47\u603b\u5b8c\u6210")
+    _log_step("Market summary complete")
     
     # Generate cost summaries containing abatement costs only.
-    _log_step("\u5f00\u59cb\u751f\u6210\u6210\u672c\u6c47\u603b")
+    _log_step("Generating cost summary")
     from S4_1_results import generate_cost_summary
     cost_summary_path = outdir / "cost_summary.csv"
     _log_step(
-        f"成本汇总输入: abatement_vars={len(var.get('abatement_vars', {}))}, "
+        f"Cost summary inputs: abatement_vars={len(var.get('abatement_vars', {}))}, "
         f"abatement_cost_vars={len(var.get('abatement_cost_vars', {}))}, "
         f"abatement_costs={len(var.get('abatement_costs', {}))}"
     )
@@ -21470,9 +22356,9 @@ def _run_one_pipeline_impl(paths: DataPaths,
         dict_v3_path=paths.dict_v3_path,
     )
     if cost_summary_path.exists():
-        _log_step(f"\u6210\u672c\u6c47\u603b\u5b8c\u6210\uff0c\u6587\u4ef6: {cost_summary_path}")
+        _log_step(f"Cost summary complete, file: {cost_summary_path}")
     else:
-        _log_step(f"[WARN] 成本汇总未生成文件: {cost_summary_path}")
+        _log_step(f"[WARN] Cost summary did not generate file: {cost_summary_path}")
     
     # Check whether 2080 Qs exists.
     if market_sum is not None and len(market_sum) > 0:
@@ -21482,16 +22368,16 @@ def _run_one_pipeline_impl(paths: DataPaths,
             if qs_2080_count > 0:
                 qs_2080_mean = qs_2080['Qs'].mean()
                 qs_2080_sum = qs_2080['Qs'].sum()
-                _log_step(f" market_summary中2080年Qs数据: {qs_2080_count}条, 平均={qs_2080_mean:.4f}t, 总和={qs_2080_sum:.0f}t")
+                _log_step(f" Year 2080 Qs in market_summary: {qs_2080_count} rows, mean={qs_2080_mean:.4f}t, sum={qs_2080_sum:.0f}t")
             else:
                 total_2080 = len(market_sum[market_sum['year'] == 2080])
-                _log_step(f" market_summary中2080年Qs为空: {total_2080}条记录全部NaN (市场汇总共{len(market_sum)}行)")
+                _log_step(f" Year 2080 Qs in market_summary is empty: all {total_2080} rows NaN (market_sum total {len(market_sum)} rows)")
         else:
-            _log_step(f" market_sum缺少'year'或'Qs'列，无法检查2080数据")
+            _log_step(f" market_sum missing 'year' or 'Qs' column; cannot check 2080 data")
     else:
-        _log_step(f" market_sum为空或None")
+        _log_step(f" market_sum is empty or None")
     
-    _log_step("\u5f00\u59cb\u6784\u9020\u8be6\u7ec6\u8f93\u51fa DataFrame")
+    _log_step("Building detailed output DataFrames")
     detailed_outputs = build_detailed_outputs(
         data,
         var,
@@ -21505,54 +22391,59 @@ def _run_one_pipeline_impl(paths: DataPaths,
         fbs_components_hist=fbs_comp_hist,
         feed_sim_df=feed_override_df,
         residual_sim_df=residual_demand_df,
+        zero_supply_pairs=emission_zero_supply_pairs,
+        zero_reference_activity_pairs=set(shared_trade.loc[
+            shared_trade.production.eq(0.) & shared_trade.absorption.eq(0.),
+            ['region', 'commodity']].itertuples(index=False, name=None)),
     )
     # GFIRE is merged internally into emissions_detail and no longer exported separately to DS.
     
     # Check inputs before build_production_summary.
-    _log_step("[DEBUG] build_production_summary调用前检查livestock参数DataFrame:")
+    _log_step("[DEBUG] Checking livestock parameter DataFrames before build_production_summary:")
     
     def _debug_livestock_df(name, df):
         """Diagnose livestock parameter DataFrames."""
         if df is None or df.empty:
-            _log_step(f"  {name}: 空或None")
+            _log_step(f"  {name}: empty or None")
             return
-        _log_step(f"  {name}: {len(df)} 行")
-        _log_step(f"    列名: {list(df.columns)}")
+        _log_step(f"  {name}: {len(df)} rows")
+        _log_step(f"    Columns: {list(df.columns)}")
         # Check for M49_Country_Code.
         if 'M49_Country_Code' in df.columns:
-            _log_step(f"     有M49_Country_Code列")
+            _log_step(f"     M49_Country_Code column present")
             # Sample M49 codes
             m49_samples = df['M49_Country_Code'].head(3).tolist()
-            _log_step(f"    M49样本: {m49_samples}")
+            _log_step(f"    M49 sample: {m49_samples}")
         else:
-            _log_step(f"     无M49_Country_Code列!")
+            _log_step(f"     M49_Country_Code column missing.")
             if 'country' in df.columns:
                 country_samples = df['country'].head(3).tolist()
-                _log_step(f"    country列样本: {country_samples}")
+                _log_step(f"    country sample: {country_samples}")
         # Check year range.
         if 'year' in df.columns:
             years = sorted(df['year'].unique())
-            _log_step(f"    年份范围: {years}")
+            _log_step(f"    Years: {years}")
             # Check 2080 data.
             year_2080 = df[df['year'] == 2080] if 2080 in years else pd.DataFrame()
-            _log_step(f"    2080年行数: {len(year_2080)}")
+            _log_step(f"    Year 2080 rows: {len(year_2080)}")
         # Check commodities.
         if 'commodity' in df.columns:
             comms = df['commodity'].unique()[:5]
-            _log_step(f"    commodity样本: {list(comms)}")
+            _log_step(f"    commodity sample: {list(comms)}")
     
     _debug_livestock_df("slaughter_hist_df", slaughter_hist_df)
     _debug_livestock_df("stock_hist_df", stock_hist_df)
     _debug_livestock_df("livestock_yield_df", livestock_yield_df)
     _debug_livestock_df("feed_req_df", feed_req_df)
     _debug_livestock_df("manure_ratio_df", manure_ratio_df)
-    _log_step("[DEBUG] build_production_summary调用前检查完成")
+    _log_step("[DEBUG] Pre-build_production_summary check complete")
     
     
     production_summary_df = build_production_summary(
         detailed_outputs.get('node_detail'),
         yield_df=yield_effective_df,
         area_df=area_hist_df,
+        cotton_fields=cotton_fields,
         fertilizer_eff_df=fertilizer_eff_df,
         fertilizer_amt_df=fertilizer_amt_df,
         feed_req_df=feed_req_df,
@@ -21560,6 +22451,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
         livestock_yield_df=livestock_yield_df,
         stock_df=stock_hist_df,
         manure_ratio_df=manure_ratio_df,
+        realized_manure_ratio=realized_manure_ratio,
         luc_area_df=luc_area_long if isinstance(luc_area_long, pd.DataFrame) else pd.DataFrame(),
         feed_amount_df=feed_override_df,
         grass_share_df=grass_share_df,
@@ -21574,9 +22466,30 @@ def _run_one_pipeline_impl(paths: DataPaths,
         m49_by_country=universe.m49_by_country,
         dict_v3_path=paths.dict_v3_path,
         hist_end_year=cfg.years_hist_end,
+        prepared_dmi_accounts=(verified_bundle.dmi_reference.accounts
+            if verified_bundle.dmi_reference is not None else None),
     )
     if isinstance(production_summary_df, pd.DataFrame) and len(production_summary_df):
         detailed_outputs['production_summary'] = production_summary_df
+        if realized_fertilizer_inputs:
+            # Use the same applied national N as the crop emissions account for linked farms.
+            fields_cy = pd.MultiIndex.from_frame(cotton_fields[['M49_Country_Code', 'year']]).unique()
+            n_by_cy = fert_activity.groupby(['M49_Country_Code', 'year']).fertilizer_n_input_t.sum(min_count=1)
+            n_by_cy = n_by_cy.loc[n_by_cy.index.isin(fields_cy)]
+            cy = detailed_outputs['country_year_summary']
+            nd = detailed_outputs['node_detail']
+            for frame in (cy, nd):
+                codes = frame.country.map(lambda c: _resolve_country_and_m49(c, universe)[1])
+                index = pd.MultiIndex.from_arrays([codes, frame.year], names=n_by_cy.index.names)
+                national_n = pd.Series(n_by_cy.reindex(index).to_numpy(), index=frame.index)
+                frame.loc[national_n.notna(), 'fertilizer_input_n_t'] = national_n.dropna()
+                if frame is cy:
+                    frame.loc[national_n.notna(), 'fertilizer_efficiency_t_output_per_tN'] = (
+                        frame.total_supply_t / national_n.where(national_n > 0))
+                    national_eff = pd.Series(frame.fertilizer_efficiency_t_output_per_tN.to_numpy(), index=index)
+                else:
+                    values = national_eff.reindex(index).to_numpy()
+                    frame.loc[national_n.notna(), 'fertilizer_efficiency_t_output_per_tN'] = values[national_n.notna()]
     if isinstance(luc_emis_summary, pd.DataFrame) and len(luc_emis_summary):
         detailed_outputs['luc_emissions_summary'] = luc_emis_summary
     # LUC land-area outputs
@@ -21651,6 +22564,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
             'background_grassland_to_forest': 'background_grassland_to_forest_ha',
             'nonforest_to_cropland': 'nonforest_to_cropland_ha',
             'nonforest_to_grassland': 'nonforest_to_grassland_ha',
+            'nonforest_to_forest': 'nonforest_to_forest_ha',
         }
         for key, col in conv_sources.items():
             conv_df = _build_conv_df(linear_result.get(key), col)
@@ -21710,7 +22624,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
         )
     except Exception as exc:
         _log_step(f"[SUMMARY-PATCH] failed to align country-year/nutrition summaries: {exc}")
-    _log_step("\u8be6\u7ec6\u8f93\u51fa DataFrame \u5df2\u751f\u6210")
+    _log_step("Detailed output DataFrames built")
     try:
         _write_realized_ruminant_intake_share(
             outdir,
@@ -21718,16 +22632,16 @@ def _run_one_pipeline_impl(paths: DataPaths,
             universe,
             nutrient_map or nutrient_energy_map or {},
             target_year=int(fast_emis_year),
-            intake_indicator=CFG.get('intake_indicator', 'energy'),
+            intake_indicator=effective_cfg.get('intake_indicator', 'energy'),
             energy_map=nutrient_energy_map or {},
             log_fn=_log_step,
         )
     except Exception as exc:
         _log_step(f"[REALIZED-RUMINANT] failed to write realized share: {exc}")
     if bool(
-        CFG.get(
+        effective_cfg.get(
             "lightweight_diagnostic_outputs_enabled",
-            CFG.get("fast_diagnostic_outputs_enabled", True),
+            effective_cfg.get("fast_diagnostic_outputs_enabled", True),
         )
     ):
         try:
@@ -21793,19 +22707,19 @@ def _run_one_pipeline_impl(paths: DataPaths,
         )
         if isinstance(emission_detail_df, pd.DataFrame):
             detailed_outputs['emissions_detail'] = emission_detail_df
-        _log_step(f"[MODEL\u8f93\u51fa] emission_detail_df: {len(emission_detail_df) if isinstance(emission_detail_df, pd.DataFrame) else 'None'} \u884c")
+        _log_step(f"[MODEL output] emission_detail_df: {len(emission_detail_df) if isinstance(emission_detail_df, pd.DataFrame) else 'None'} rows")
         _log_step(
-            "  \u8bf4\u660e: MODEL CO2e\u884c\u662fe0_by_proc*Qs\u515c\u5e95\u7ed3\u679c\uff1b"
-            "\u4ec5\u5f53FAO/GLE/GCE/GFISH\u6709\u540c\u56fd\u5bb6/\u5546\u54c1/\u5e74\u4efd/\u8fc7\u7a0b\u7684\u5177\u4f53\u884c\u65f6\u5220\u9664"
+            "  Note: MODEL CO2e rows are e0_by_proc*Qs fallback results; "
+            "dropped only when FAO/GLE/GCE/GFISH covers the exact same country/commodity/year/process"
         )
-        _log_step(f"  GLE/GCE/GFISH\u6392\u653e\u5c06\u5728\u540e\u7eed\u901a\u8fc7FAO\u6a21\u5757\u5355\u72ec\u8ba1\u7b97\u5e76\u5408\u5e76")
+        _log_step(f"  GLE/GCE/GFISH emissions will be computed separately by FAO modules and merged later")
         if isinstance(emission_detail_df, pd.DataFrame) and len(emission_detail_df) > 0:
-            _log_step(f"  - \u5217\u540d: {list(emission_detail_df.columns)}")
+            _log_step(f"  - Columns: {list(emission_detail_df.columns)}")
             if 'Process' in emission_detail_df.columns:
                 unique_processes = emission_detail_df['Process'].unique()
-                _log_step(f"  - \u5305\u542b\u6392\u653e\u8fc7\u7a0b: {len(unique_processes)} \u4e2a - {unique_processes[:5].tolist()}")
+                _log_step(f"  - Included processes: {len(unique_processes)} - {unique_processes[:5].tolist()}")
             if 'value' in emission_detail_df.columns:
-                _log_step(f"  - MODEL\u603b\u6392\u653e\u91cf(GFIRE+LUC): {emission_detail_df['value'].sum():.2f} tCO2e")
+                _log_step(f"  - MODEL total emissions (GFIRE+LUC): {emission_detail_df['value'].sum():.2f} tCO2e")
             if 'M49_Country_Code' not in emission_detail_df.columns and 'M49' in emission_detail_df.columns:
                 emission_detail_df = emission_detail_df.copy()
                 emission_detail_df['M49_Country_Code'] = emission_detail_df['M49']
@@ -21816,18 +22730,18 @@ def _run_one_pipeline_impl(paths: DataPaths,
                     emission_detail_df.loc[missing_mask, 'M49_Country_Code'] = emission_detail_df.loc[missing_mask, 'M49']
             detailed_outputs['emissions_detail'] = emission_detail_df
         if isinstance(gfire_combined_df, pd.DataFrame) and len(gfire_combined_df):
-            _log_step(f"  - GFIRE\u6392\u653e: {len(gfire_combined_df)} \u884c")
+            _log_step(f"  - GFIRE emissions: {len(gfire_combined_df)} rows")
             gfire_years = sorted(gfire_combined_df['year'].unique()) if 'year' in gfire_combined_df.columns else []
-            _log_step(f"    \u5e74\u4efd: {min(gfire_years)}-{max(gfire_years)} ({len(gfire_years)}\u4e2a)" if gfire_years else "")
+            _log_step(f"    Years: {min(gfire_years)}-{max(gfire_years)} ({len(gfire_years)} years)" if gfire_years else "")
             if isinstance(emission_detail_df, pd.DataFrame) and len(emission_detail_df):
                 emission_detail_df = pd.concat([emission_detail_df, gfire_combined_df], ignore_index=True)
             else:
                 emission_detail_df = gfire_combined_df.copy()
             detailed_outputs['emissions_detail'] = emission_detail_df
         if isinstance(luc_emis_detail, pd.DataFrame) and len(luc_emis_detail):
-            _log_step(f"  - LUC\u6392\u653e: {len(luc_emis_detail)} \u884c")
+            _log_step(f"  - LUC emissions: {len(luc_emis_detail)} rows")
             luc_years = sorted(luc_emis_detail['year'].unique()) if 'year' in luc_emis_detail.columns else []
-            _log_step(f"    \u5e74\u4efd: {min(luc_years)}-{max(luc_years)} ({len(luc_years)}\u4e2a)" if luc_years else "")
+            _log_step(f"    Years: {min(luc_years)}-{max(luc_years)} ({len(luc_years)} years)" if luc_years else "")
             if not isinstance(emission_detail_df, pd.DataFrame) or emission_detail_df.empty:
                 emission_detail_df = luc_emis_detail.copy()
             else:
@@ -21844,6 +22758,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
                 run_id=run_id,
                 scenario_id=scenario_id,
                 log_fn=_log_step,
+                summary_sink=summary_sink,
             )
         except Exception as exc:
             _log_step(f"[FAST-EMIS] failed to write fast outputs: {exc}")
@@ -21864,36 +22779,36 @@ def _run_one_pipeline_impl(paths: DataPaths,
     if can_emit:
         if isinstance(emission_detail_df, pd.DataFrame) and len(emission_detail_df):
             _log_step("=" * 80)
-            _log_step("[Stage 1] MODEL\u8f93\u51fa\u6392\u653e\u6c47\u603b (GFIRE + LUC)")
+            _log_step("[Stage 1] MODEL emissions summary (GFIRE + LUC)")
             _log_step("=" * 80)
-            _log_step(f"emission_detail_df: {len(emission_detail_df)} \u884c")
-            _log_step(f"\u5217\u540d: {list(emission_detail_df.columns)}")
+            _log_step(f"emission_detail_df: {len(emission_detail_df)} rows")
+            _log_step(f"Columns: {list(emission_detail_df.columns)}")
             if 'year' in emission_detail_df.columns:
                 years = sorted(emission_detail_df['year'].unique())
-                _log_step(f"\u5e74\u4efd: {min(years)}-{max(years)} ({len(years)}\u4e2a)")
+                _log_step(f"Years: {min(years)}-{max(years)} ({len(years)} years)")
             if len(emission_detail_df) > 0 and 'value' in emission_detail_df.columns:
-                _log_step(f"\u603b\u6392\u653e\u91cf: {emission_detail_df['value'].sum():.2f}")
+                _log_step(f"Total emissions: {emission_detail_df['value'].sum():.2f}")
             # First summarize model outputs such as GFIRE and LUC.
             emis_sum = summarize_emissions_from_detail(emission_detail_df,
                                                        process_meta_map=universe.process_meta,
                                                        allowed_years=active_years,
                                                        dict_v3_path=paths.dict_v3_path)
-            _log_step("[Stage 1] \u6c47\u603b\u5b8c\u6210")
+            _log_step("[Stage 1] Summary complete")
             # Then merge FAO module emissions such as GCE and GLE.
             if fao_results is not None and isinstance(fao_results, dict):
                 _log_step("=" * 80)
-                _log_step("[Stage 2] FAO\u6a21\u5757\u6392\u653e\u6c47\u603b (GLE + GCE + GSOIL)")
+                _log_step("[Stage 2] FAO module emissions summary (GLE + GCE + GSOIL)")
                 _log_step("=" * 80)
-                _log_step(f"fao_results\u6a21\u5757: {list(fao_results.keys())}")
+                _log_step(f"fao_results modules: {list(fao_results.keys())}")
                 for module_name in fao_results.keys():
                     module_data = fao_results[module_name]
                     if module_data is None:
                         _log_step(f"  {module_name}: None")
                     elif isinstance(module_data, pd.DataFrame):
-                        _log_step(f"  {module_name}: {len(module_data)} \u884c")
+                        _log_step(f"  {module_name}: {len(module_data)} rows")
                     elif isinstance(module_data, list):
                         total_rows = sum(len(df) if isinstance(df, pd.DataFrame) else 0 for df in module_data)
-                        _log_step(f"  {module_name}: \u5217\u8868 {len(module_data)} \u9879, \u603b\u8ba1 {total_rows} \u884c")
+                        _log_step(f"  {module_name}: list of {len(module_data)} items, {total_rows} rows total")
                     else:
                         _log_step(f"  {module_name}: {type(module_data)}")
                 fao_emis_sum = summarize_emissions(fao_results, extra_emis=None,
@@ -21901,14 +22816,14 @@ def _run_one_pipeline_impl(paths: DataPaths,
                                                    allowed_years=set(active_years) if active_years else None,
                                                    dict_v3_path=paths.dict_v3_path,
                                                    production_df=production_summary_df)
-                _log_step(f"[Stage 2] FAO\u6c47\u603b\u5b8c\u6210")
-                _log_step(f"\u6c47\u603b\u7ed3\u679c keys: {list(fao_emis_sum.keys())}")
+                _log_step(f"[Stage 2] FAO summary complete")
+                _log_step(f"Summary keys: {list(fao_emis_sum.keys())}")
                 for key, df in fao_emis_sum.items():
                     if isinstance(df, pd.DataFrame):
-                        _log_step(f"  {key}: {len(df)} \u884c")
+                        _log_step(f"  {key}: {len(df)} rows")
                 # Both stages produce complete wide summaries; direct concatenation duplicates natural keys.
                 # Verify nonoverlapping long-detail source/business keys, merge long data, and summarize once.
-                _log_step("合并 Stage 1/2 long detail，并执行一次统一排放汇总...")
+                _log_step("Merging Stage 1/2 long details and running unified emissions aggregation...")
                 emis_sum = _merge_emission_stage_summaries(
                     emis_sum,
                     fao_emis_sum,
@@ -21918,55 +22833,55 @@ def _run_one_pipeline_impl(paths: DataPaths,
                     production_df=production_summary_df,
                 )
                 _log_step(
-                    "Stage 1/2 统一汇总完成；By_Country/Process/Item 自然键均唯一"
+                    "Stage 1/2 unified summary complete; By_Country/Process/Item natural keys are unique"
                 )
                 # [Final Validation] Check 2080 livestock data completeness
                 _log_step("=" * 80)
-                _log_step("[Final Validation] 2080\u5e74\u755c\u7267\u4e1a\u6392\u653e\u6570\u636e\u5b8c\u6574\u6027\u68c0\u67e5")
+                _log_step("[Final Validation] Year 2080 livestock emissions completeness check")
                 _log_step("=" * 80)
                 target_processes = ['Enteric fermentation', 'Manure management', 'Manure left on pasture', 'Manure applied to soils']
                 if 'detail' in emis_sum and isinstance(emis_sum['detail'], pd.DataFrame):
                     detail_df = emis_sum['detail']
                     year_2080 = detail_df[detail_df['year'] == 2080] if 'year' in detail_df.columns else pd.DataFrame()
-                    _log_step(f"2080\u5e74\u603b\u8bb0\u5f55\u6570: {len(year_2080)}")
+                    _log_step(f"Total year 2080 records: {len(year_2080)}")
                     if len(year_2080) > 0 and 'Process' in year_2080.columns:
                         for proc in target_processes:
                             proc_data = year_2080[year_2080['Process'] == proc]
-                            _log_step(f"  {proc}: {len(proc_data)} \u884c")
+                            _log_step(f"  {proc}: {len(proc_data)} rows")
                             if len(proc_data) > 0 and 'value' in proc_data.columns:
                                 total = proc_data['value'].sum()
                                 non_zero = len(proc_data[proc_data['value'] > 0])
-                                _log_step(f"    \u603b\u6392\u653e: {total:.2f} tCO2e, \u975e\u96f6\u56fd\u5bb6: {non_zero}")
+                                _log_step(f"    Total emissions: {total:.2f} tCO2e, non-zero countries: {non_zero}")
                 else:
-                    _log_step("\u6ce8\u610f: emis_sum['detail']\u4e0d\u5b58\u5728\u6216\u4e0d\u662fDataFrame")
+                    _log_step("Note: emis_sum['detail'] does not exist or is not a DataFrame")
                 # Emissions-intensity checks: China/USA/India/Brazil in 2020/2080.
                 _log_emission_intensity(emis_sum, production_summary_df)
             # Report row counts for each summary.
             _log_step("=" * 80)
-            _log_step("\u6700\u7ec8\u6c47\u603b\u7ed3\u679c\u7edf\u8ba1:")
+            _log_step("Final summary statistics:")
             for k, df in emis_sum.items(): 
                 if isinstance(df, pd.DataFrame):
-                    _log_step(f"  {k}: {len(df)} \u884c")
+                    _log_step(f"  {k}: {len(df)} rows")
         elif fao_results is not None:
-            _log_step("\u6392\u653e\u8be6\u7ec6\u6570\u636e\u4e3a\u7a7a\uff0c\u4f7f\u7528 FAO \u6a21\u5757\u8f93\u51fa\u6c47\u603b")
-            _log_step(f"FAO 结果类型: {type(fao_results)}")
+            _log_step("Emission detail is empty; summarizing from FAO module outputs")
+            _log_step(f"FAO results type: {type(fao_results)}")
             if isinstance(fao_results, dict):
-                _log_step(f"FAO 结果包含的模块: {list(fao_results.keys())}")
+                _log_step(f"FAO results modules: {list(fao_results.keys())}")
                 for module_name, module_data in fao_results.items():
                     if module_data is None:
                         _log_step(f"  - {module_name}: None")
                     elif isinstance(module_data, pd.DataFrame):
-                        _log_step(f"  - {module_name}: DataFrame with {len(module_data)} 行")
+                        _log_step(f"  - {module_name}: DataFrame with {len(module_data)} rows")
                     elif isinstance(module_data, list):
                         total_rows = sum(len(df) if isinstance(df, pd.DataFrame) else 0 for df in module_data)
-                        _log_step(f"  - {module_name}: List with {len(module_data)} items, 总计 {total_rows} 行")
+                        _log_step(f"  - {module_name}: List with {len(module_data)} items, {total_rows} rows total")
                     elif isinstance(module_data, dict):
                         _log_step(f"  - {module_name}: Dict with {len(module_data)} keys")
                         if module_name == 'GCE':
-                            _log_step(f"    GCE包含的过程: {list(module_data.keys())}")
+                            _log_step(f"    GCE processes: {list(module_data.keys())}")
                             for proc_name, proc_df in module_data.items():
                                 if isinstance(proc_df, pd.DataFrame):
-                                    _log_step(f"      * {proc_name}: {len(proc_df)} 行, 列: {list(proc_df.columns)[:5]}...")
+                                    _log_step(f"      * {proc_name}: {len(proc_df)} rows, cols: {list(proc_df.columns)[:5]}...")
                     else:
                         _log_step(f"  - {module_name}: {type(module_data)}")
             if 'GCE' in fao_results and isinstance(fao_results['GCE'], dict):
@@ -21976,12 +22891,12 @@ def _run_one_pipeline_impl(paths: DataPaths,
                                            allowed_years=set(active_years) if active_years else None,
                                            dict_v3_path=paths.dict_v3_path,
                                            production_df=production_summary_df)
-            _log_step("summarize_emissions 调用完成，检查结果...")
+            _log_step("summarize_emissions call complete; checking results...")
             total_emis_rows = sum(len(df) if isinstance(df, pd.DataFrame) else 0 for df in emis_sum.values())
-            _log_step(f"汇总结果总行数: {total_emis_rows}")
+            _log_step(f"Total summary rows: {total_emis_rows}")
             for k, df in emis_sum.items():
                 if isinstance(df, pd.DataFrame):
-                    _log_step(f"  - {k}: {len(df)} 行")
+                    _log_step(f"  - {k}: {len(df)} rows")
             if active_years:
                 filt_years = set(active_years)
                 for k, df in list(emis_sum.items()):
@@ -21990,14 +22905,14 @@ def _run_one_pipeline_impl(paths: DataPaths,
                         emis_sum[k] = df[df['year'].isin(filt_years)].reset_index(drop=True)
                         after_filter = len(emis_sum[k])
                         if before_filter != after_filter:
-                            _log_step(f"  年份过滤 {k}: {before_filter} ?? {after_filter} 行")
+                            _log_step(f"  Year filter {k}: {before_filter} -> {after_filter} rows")
             # Emissions-intensity checks: China/USA/India/Brazil in 2020/2080.
             _log_emission_intensity(emis_sum, production_summary_df)
-            _log_step("\u6392\u653e\u6c47\u603b\u5b8c\u6210\uff08FAO \u8f93\u51fa\uff09")
+            _log_step("Emissions summary complete (FAO outputs)")
         else:
-            _log_step("\u6392\u653e\u6c47\u603b\u8df3\u8fc7\uff0c\u6ca1\u6709\u53ef\u7528\u7684\u6392\u653e\u6570\u636e")
+            _log_step("Emissions summary skipped; no emissions data available")
     else:
-        _log_step("\u5df2\u751f\u6210\u5e02\u573a\u548c DS \u6c47\u603b\uff08\u6392\u653e\u8df3\u8fc7\uff09")
+        _log_step("Generated market and DS summaries (emissions skipped)")
     if can_emit and emis_sum:
         _assert_emission_summary_natural_keys_unique(emis_sum)
 # 10) Write outputs
@@ -22024,9 +22939,35 @@ def _run_one_pipeline_impl(paths: DataPaths,
                         csv_name = f"emissions_summary_{suffix}.csv"
                         csv_path = os.path.join(emis_dir_str, csv_name)
                         df.to_csv(csv_path, index=False, encoding='utf-8-sig')
-                        _log_step(f"  - CSV '{csv_name}': {len(df)} 行")
+                        _log_step(f"  - CSV '{csv_name}': {len(df)} rows")
             else:
                 _log_step("WARNING: agriculture emissions result is empty")
+
+            reconciliation = _reconcile_emission_summary(
+                emis_sum,
+                pd.read_csv(outdir / 'Emis' / 'emissions_fast_global_detail.csv'),
+                target_year=int(fast_emis_year),
+            )
+            reconciliation_path = outdir / 'Emis' / 'emission_summary_reconciliation.csv'
+            reconciliation.to_csv(reconciliation_path, index=False, encoding='utf-8-sig')
+            reconciliation_ok = bool(reconciliation['passed'].all())
+            run_status_payload.setdefault('emissions', {})['summary_reconciliation'] = {
+                'passed': reconciliation_ok,
+                'target_year': int(fast_emis_year),
+                'checks': len(reconciliation),
+                'maximum_absolute_residual_kt': float(reconciliation['residual_kt'].abs().max()),
+                'path': str(reconciliation_path),
+            }
+            if not reconciliation_ok:
+                failed_rows = reconciliation.loc[~reconciliation['passed']].head(5)
+                failure = RuntimeError('Emission summary does not conserve its source ledger: '
+                                       + failed_rows.to_json(orient='records'))
+                _persist_run_status(
+                    'emissions_reconciliation_failed', solver_block=solver_block,
+                    emissions_complete=False, error=failure, finished=True,
+                )
+                _release_solver_resources(model=model, linear_result=linear_result, log_fn=_log_step)
+                raise failure
 
             reference_ledger_path = (
                 emis_dir / "emissions_summary_By_Country_Process_Item.csv"
@@ -22099,7 +23040,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
         df_out = df_in.copy()
         if 'Region_label_new' in df_out.columns:
             return df_out
-        dict_path = paths.dict_v3_path or os.path.join(get_src_base(), 'dict_v3.xlsx')
+        dict_path = paths.dict_v3_path or get_data_path('dict_v3_path')
         region_mapping = _get_region_label_map(dict_path)
         if 'M49_Country_Code' in df_out.columns:
             df_out['Region_label_new'] = df_out['M49_Country_Code'].map(region_mapping)
@@ -22119,6 +23060,8 @@ def _run_one_pipeline_impl(paths: DataPaths,
             for field in ['domestic_sales','gross_imports','gross_exports','ces_composite_quantity','consumer_price']:
                 values=linear_result.get(field,{})
                 market_sum[field]=[values.get(key,np.nan) for key in keys]
+            market_sum['primary_product_surplus_t']=[linear_result.get('primary_product_surplus',{}).get(key,0.) for key in keys]
+            market_sum['marketed_production_t']=market_sum['Qs']-market_sum['primary_product_surplus_t']
             market_sum['seed_t']=[country_result.get('seed_demand',{}).get(key,0.) if key[2]>int(cfg.years_hist_end) else np.nan
                                   for key in keys]
         market_sum.to_csv(os.path.join(ds_dir_str, "market_summary.csv"), index=False, encoding='utf-8-sig')
@@ -22158,7 +23101,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
                         sort_cols = ['year', 'region', 'commodity']
                     pc_df = pc_df.sort_values(sort_cols).reset_index(drop=True)
                 pc_df.to_csv(os.path.join(ds_dir_str, "pc_summary.csv"), index=False, encoding='utf-8-sig')
-                _log_step(f" pc_summary写入: {len(pc_df)} 行")
+                _log_step(f" pc_summary written: {len(pc_df)} rows")
     
     # generate_cost_summary already wrote cost summaries earlier.
     # Cost summary path: outdir / 'cost_summary.csv'.
@@ -22203,6 +23146,7 @@ def _run_one_pipeline_impl(paths: DataPaths,
                 'background_grassland_to_forest': 'background_grassland_to_forest.csv',
                 'nonforest_to_cropland': 'nonforest_to_cropland.csv',
                 'nonforest_to_grassland': 'nonforest_to_grassland.csv',
+                'nonforest_to_forest': 'nonforest_to_forest.csv',
                 'supply_curtailment': 'supply_curtailment.csv',
                 'forest_global_target_slack': 'forest_global_target_slack.csv',
                 'production_summary': 'production_summary.csv',
@@ -22214,13 +23158,16 @@ def _run_one_pipeline_impl(paths: DataPaths,
                 if 'country' in df_out.columns:
                     df_out = df_out.drop(columns=['country'])
             df_out.to_csv(os.path.join(ds_dir_str, fname), index=False, encoding='utf-8-sig')
+    if can_emit and emis_sum:
+        from S4_1_results import complete_saved_reporting
+        complete_saved_reporting(outdir, reference_year=int(cfg.years_hist_end))
     if gurobi_log_actual and gurobi_log_actual != gurobi_log_path and gurobi_log_actual.exists():
         try:
             shutil.copyfile(gurobi_log_actual, gurobi_log_path)
-            _log_step(f"Gurobi 日志已从 {gurobi_log_actual} 复制到 {gurobi_log_path}")
+            _log_step(f"Copied Gurobi log from {gurobi_log_actual} to {gurobi_log_path}")
         except Exception as exc:
-            _log_step(f"Gurobi 日志复制到目标目录失败：{exc}")
-    _log_step(f"\u7ed3\u679c\u5199\u5165\u76ee\u5f55\uff1a{outdir_str}")
+            _log_step(f"Failed to copy Gurobi log to target directory: {exc}")
+    _log_step(f"Results written to: {outdir_str}")
     if model_logger:
         for handler in model_logger.handlers:
             try:
@@ -22235,10 +23182,10 @@ def _run_one_pipeline_impl(paths: DataPaths,
     seconds = elapsed_time % 60
     
     print(f"\n{'='*100}")
-    print(f"  情景 {scenario_id} 运行完成！")
-    print(f"  总耗时: {hours}小时 {minutes}分钟 {seconds:.2f}秒")
+    print(f"  Scenario {scenario_id} complete.")
+    print(f"  Total elapsed: {hours}h {minutes}m {seconds:.2f}s")
     print(f"  Total time: {elapsed_time:.2f} seconds ({elapsed_time/60:.2f} minutes)")
-    print(f"结果保存在: {outdir_str}")
+    print(f"Results saved to: {outdir_str}")
     print(f"{'='*100}\n")
     
     terminal_pipeline_status = _terminal_pipeline_status(
@@ -22254,6 +23201,11 @@ def _run_one_pipeline_impl(paths: DataPaths,
     )
     _release_solver_resources(model=model, linear_result=linear_result, log_fn=_log_step)
     return outdir_str
+
+
+def _default_market_output_root(options: ModelResponseOptions) -> Path:
+    root = Path(get_results_base()) / options.main_model_response_form
+    return root / 'eat_lancet_fixed' if options.eat_lancet_mode == 1 else root
 
 
 def _pipeline_output_dir(*, scenario_id: str, save_root: Optional[str]) -> Path:
@@ -22350,8 +23302,8 @@ def run_one_pipeline(paths: DataPaths,
                      solve: bool = False,
                      use_fao_modules: bool = False,
                      save_root: Optional[str] = None,
-                     future_last_only: bool = False,
-                     use_linear: bool = True,
+                     future_last_only: Optional[bool] = None,
+                     use_linear: Optional[bool] = None,
                      fast_emis_only: bool = False,
                      fast_emis_year: int = 2080,
                      mc_precheck: bool = False,
@@ -22361,8 +23313,61 @@ def run_one_pipeline(paths: DataPaths,
                      strategy_cost_regions: Optional[Tuple[str, ...]] = None,
                      prebuilt_config: Optional[ScenarioConfig] = None,
                      prebuilt_universe: Optional[Universe] = None,
-                     prebuilt_run_cache: Optional[Dict[str, Any]] = None) -> str:
+                     prebuilt_run_cache: Optional[Dict[str, Any]] = None,
+                     response_options: Optional[ModelResponseOptions] = None,
+                     main_model_response_form: Optional[str] = None,
+                     nutrition_anchor_income_mode: Optional[str] = None,
+                     demand_method: Optional[str] = None,
+                     runtime_config: Optional[RunConfiguration] = None,
+                     summary_sink: Optional[dict] = None) -> str:
     """Guard the full pipeline so every raised failure reaches a terminal status."""
+    if summary_sink is not None:
+        summary_sink.clear()
+    from response_data_provenance import response_input_signature, response_input_identity
+    actual_input_signature = response_input_signature(paths) if hasattr(paths,'elasticity_xlsx') else None
+    runtime_config = runtime_config or RunConfiguration.capture(CFG)
+    from bioenergy_sci import physical_settings
+    run_settings = physical_settings(runtime_config.as_dict())
+    future_last_only = bool(run_settings.get('future_last_only', False)) if future_last_only is None else bool(future_last_only)
+    # One effective scope drives node preparation, solver construction, reports,
+    # and the persisted configuration. Explicit call arguments take precedence.
+    run_settings['future_last_only'] = future_last_only
+    runtime_config = RunConfiguration.capture(run_settings)
+    response_options = resolve_model_options(run_settings, overrides=scenario_params,
+        explicit={'main_model_response_form': main_model_response_form,
+                  'nutrition_anchor_income_mode': nutrition_anchor_income_mode,
+                  'demand_method': demand_method, 'use_linear_model': use_linear,
+                  'response_input_signature': actual_input_signature},
+        resolved=response_options)
+    from bioenergy_carbon_accounting import storage_contract_signature
+    if response_options.bioenergy_beccs_source_signature != storage_contract_signature(run_settings.get('bioenergy_beccs_storage_contract_path')):
+        raise ValueError('Resolved BECCS storage identity differs from effective run configuration')
+    from bioenergy_storage_dynamics import geological_storage_signature
+    if response_options.bioenergy_geological_storage_signature != geological_storage_signature(run_settings.get('bioenergy_geological_storage_contract_path')):
+        raise ValueError('Resolved geological storage identity differs from effective run configuration')
+    from bioenergy_coproduct_accounting import coproduct_contract_signature
+    if response_options.bioenergy_coproduct_source_signature != coproduct_contract_signature(run_settings.get('bioenergy_coproduct_contract_path')):
+        raise ValueError('Resolved coproduct identity differs from effective run configuration')
+    if actual_input_signature is not None and actual_input_signature != response_options.response_input_signature:
+        raise ValueError('Resolved response options do not match current calibration input contents')
+    use_linear = response_options.use_linear_model
+    if save_root is None:
+        save_root = str(_default_market_output_root(response_options))
+    target = _pipeline_output_dir(scenario_id=scenario_id, save_root=save_root)
+    validate_response_output_identity(target, response_options)
+    write_response_manifest(save_root, response_options)
+    if actual_input_signature is not None:
+        (Path(save_root)/'response_input_provenance.json').write_text(
+            json.dumps(response_input_identity(paths),indent=2),encoding='utf-8')
+    if response_options.income_responsive:
+        from model_response import load_income_parameter_evidence, ResponseDataError
+        from S2_0_load_data import verify_income_source_metadata
+        if not load_income_parameter_evidence(response_options.income_parameter_evidence_path):
+            raise ResponseDataError('income_responsive requires documented country-commodity income parameter qualifications')
+        income_source = verify_income_source_metadata(paths.income_sspdb_xlsx,
+            paths.sspdb_scenario, response_options.income_input_basis)
+        (Path(save_root)/'income_source_verification.json').write_text(
+            json.dumps(income_source, indent=2), encoding='utf-8')
     outdir = _pipeline_output_dir(scenario_id=scenario_id, save_root=save_root)
     call_kwargs = {
         "scenario_id": scenario_id,
@@ -22383,10 +23388,15 @@ def run_one_pipeline(paths: DataPaths,
         "prebuilt_config": prebuilt_config,
         "prebuilt_universe": prebuilt_universe,
         "prebuilt_run_cache": prebuilt_run_cache,
+        "response_options": response_options,
+        "runtime_config": runtime_config,
+        "summary_sink": summary_sink,
     }
     try:
         return _run_one_pipeline_impl(paths, pre_macc_e0, **call_kwargs)
     except KeyboardInterrupt as exc:
+        if summary_sink is not None:
+            summary_sink.clear()
         try:
             _record_unhandled_pipeline_failure(
                 outdir,
@@ -22404,6 +23414,8 @@ def run_one_pipeline(paths: DataPaths,
             print(f"[RUN-STATUS] failed to persist interrupted status: {status_exc}", file=sys.stderr)
         raise
     except Exception as exc:
+        if summary_sink is not None:
+            summary_sink.clear()
         try:
             _record_unhandled_pipeline_failure(
                 outdir,
@@ -22426,26 +23438,53 @@ def run_one_pipeline(paths: DataPaths,
 def main():
     if bool(CFG.get('refresh_runtime_caches_on_start', False)):
         refresh_runtime_caches()
-        print("[CACHE] 已按配置刷新运行时缓存并重载 dict_v3 关系")
+        print("[CACHE] Refreshed runtime caches and reloaded dict_v3 mappings per config")
     run_mode_raw = str(CFG.get('run_mode', '') or '').strip()
     run_mode_lower = run_mode_raw.lower()
+    if run_mode_lower == 'net-zero':
+        from collections import Counter
+        import hashlib
+        from response_pair import load_pair_profile
+        from S5_7_1_strategy_endpoint_rerun_max_reduction_potential import _build_effects
+        case = get_setting("net_zero")
+        raw = Path(get_data_path("net_zero_case")).read_bytes()
+        if hashlib.sha256(raw).hexdigest() != case["sha256"]:
+            raise ValueError("NET-ZERO design SHA-256 mismatch")
+        design = json.loads(raw)
+        if design["direct_effects"] or CFG["bioenergy_enabled"] or not CFG["solve"] or not CFG["use_fao_modules"]:
+            raise ValueError("Published NET-ZERO requires the full solve, FAO modules and BIO disabled")
+        cfg = ScenarioConfig(years_future=[case["year"]])
+        universe = build_universe_from_dict_v3(paths.dict_v3_path, cfg)
+        pair = load_pair_profile(CFG["response_pair_profile"])
+        effects = _build_effects(design["design"], universe, pair["effect_config"], scenario_id=case["scenario_id"])
+        if Counter(e.kind for e in effects) != design["kinds"]:
+            raise ValueError("Resolved NET-ZERO effects differ from the published design")
+        return run_one_pipeline(paths, scenario_id=case["scenario_id"],
+            scenario_params={"land_carbon_price": design["land_carbon_price"]},
+            scenario_effects=effects, solve=True, use_fao_modules=True, future_last_only=True,
+            prebuilt_config=cfg, prebuilt_universe=universe, summary_sink={})
+    if run_mode_lower == 'response-pair':
+        from response_pair import run_response_pair
+        return run_response_pair(CFG, pipeline=run_one_pipeline)
     if run_mode_lower == 'scenario' or run_mode_lower.startswith('scenario-'):
-        # Batch scenarios from Scenario sheet
         cfg = ScenarioConfig()
         universe = build_universe_from_dict_v3(paths.dict_v3_path, cfg)
-        effects = load_scenarios(paths.scenario_config_xlsx, universe, sheet='Scenario')
+        effects = load_scenarios(paths.scenario_config_xlsx, universe, sheet=get_setting('scenario_sheet'))
+        if not effects:
+            raise ValueError(f"Scenario sheet contains no effects in {paths.scenario_config_xlsx}")
         ids = sorted({e.scenario_id for e in effects}) or ['BASE']
 
         if run_mode_lower.startswith('scenario-'):
             target_sid = run_mode_raw.split('-', 1)[1].strip()
+            if not target_sid:
+                raise ValueError("Missing Scenario ID")
             if target_sid:
                 # Support scenario-[S1, S2, S10].
                 if target_sid.startswith('[') and target_sid.endswith(']'):
                     inner = target_sid[1:-1]
                     parts = [p.strip() for p in inner.split(',') if p.strip()]
                     if not parts:
-                        print(f"[WARN] run_mode='{run_mode_raw}' 未提供Scenario ID列表，已跳过运行")
-                        return
+                        raise ValueError(f"Empty scenario list in {run_mode_raw!r}")
                     ids_lower = {s.lower(): s for s in ids}
                     selected = []
                     missing = []
@@ -22455,11 +23494,8 @@ def main():
                             selected.append(match)
                         else:
                             missing.append(p)
-                    if not selected:
-                        print(f"[WARN] run_mode='{run_mode_raw}' 未匹配到Scenario ID，已跳过运行")
-                        return
                     if missing:
-                        print(f"[WARN] run_mode中以下Scenario ID未匹配到，将跳过: {missing}")
+                        raise ValueError(f"Unknown Scenario IDs: {missing}")
                     ids = selected
                 else:
                     if target_sid in ids:
@@ -22470,238 +23506,36 @@ def main():
                         if match:
                             ids = [match]
                         else:
-                            print(f"[WARN] run_mode='{run_mode_raw}' 未匹配到Scenario ID，已跳过运行")
-                            return
+                            raise ValueError(f"Unknown Scenario ID: {target_sid}")
         
-        # Pass effects instead of precomputed parameters so run_one_pipeline calculates after loading data.
         for sid in ids:
             run_one_pipeline(
                 paths,
                 pre_macc_e0=CFG['premacc_e0'],
                 scenario_id=sid,
-                scenario_params=None,  # Do not calculate in advance.
-                scenario_effects=effects,  # Pass effects.
+                scenario_params=None,
+                scenario_effects=effects,
                 solve=CFG['solve'],
                 use_fao_modules=CFG['use_fao_modules'],
                 future_last_only=CFG['future_last_only'],
                 use_linear=CFG['use_linear_model']
             )
     elif run_mode_lower == 'mc':
-        # Monte Carlo from MC sheet; solver choice must still follow model config.
-        cfg = ScenarioConfig()
-        universe = build_universe_from_dict_v3(paths.dict_v3_path, cfg)
-        # Build base data once
-        nodes = make_nodes_skeleton(universe)
-        if CFG['future_last_only']:
-            future_years = [y for y in universe.years if y > 2020]
-            last_year = max(future_years) if len(future_years) else None
-            keep = set([y for y in universe.years if y <= 2020] + ([last_year] if last_year is not None else []))
-            nodes = [n for n in nodes if n.year in keep]
-        data = ScenarioData(nodes=nodes, universe=universe, config=cfg)
-        # Elasticities & drivers
-        apply_supply_ty_elasticity(data.nodes, paths.elasticity_xlsx)
-        apply_demand_elasticities_to_nodes(data.nodes, universe, paths.elasticity_xlsx)
-        try:
-            from S2_0_load_data import apply_temperature_multiplier_to_nodes
-            apply_temperature_multiplier_to_nodes(
-                paths.temperature_xlsx,
-                data.nodes,
-                scenario=CFG.get('temperature_scenario') or CFG.get('sspdb_scenario'),
-                region=CFG.get('temperature_region'),
-                variable=CFG.get('temperature_variable'),
-            )
-        except Exception:
-            pass
-        # Production baseline for MC cache
-        production_df = build_production_from_faostat(paths.production_faostat_csv, universe)
-        prod_lookup: Dict[Tuple[str, str, int], float] = {}
-        latest_hist_prod: Dict[Tuple[str, str], Tuple[int, float]] = {}
-        if len(production_df):
-            for r in production_df.itertuples(index=False):
-                try:
-                    country = str(getattr(r, 'country'))
-                    commodity = str(getattr(r, 'commodity'))
-                    year = int(getattr(r, 'year'))
-                    value = float(getattr(r, 'production_t') or 0.0)
-                except Exception:
-                    continue
-                prod_lookup[(country, commodity, year)] = value
-                if year <= cfg.years_hist_end and value > 0:
-                    key = (country, commodity)
-                    prev = latest_hist_prod.get(key)
-                    if prev is None or year >= prev[0]:
-                        latest_hist_prod[key] = (year, value)
-            for n in data.nodes:
-                val = prod_lookup.get((n.country, n.commodity, n.year))
-                if val is None and n.year > cfg.years_hist_end:
-                    hist = latest_hist_prod.get((n.country, n.commodity))
-                    if hist:
-                        val = hist[1]
-                if val is not None:
-                    n.Q0 = float(val)
-        production_stats = load_production_statistics(
-            paths,
-            universe,
-            feed_requirement_scheme=CFG.get('feed_requirement_scheme'),
-        )
-        yield_hist_df = production_stats.get('yield', pd.DataFrame(columns=['M49_Country_Code','country','iso3','year','commodity','yield_t_per_ha']))
-        livestock_yield_df = production_stats.get('livestock_yield', pd.DataFrame(columns=['M49_Country_Code','country','iso3','year','commodity','yield_t_per_head']))
-        # All default DataFrames include M49_Country_Code.
-        stock_hist_df = production_stats.get('stock', pd.DataFrame(columns=['M49_Country_Code','country','iso3','year','commodity','stock_head']))
-        feed_override_df = pd.DataFrame(columns=['M49_Country_Code','country','iso3','year','commodity','feed_t'])
-        grass_share_df = pd.DataFrame(columns=['M49_Country_Code','country','iso3','year','grass_feed_share'])
-        if isinstance(stock_hist_df, pd.DataFrame) and not stock_hist_df.empty:
-            try:
-                feed_outputs = build_feed_demand_from_stock(
-                    stock_df=stock_hist_df,
-                    universe=universe,
-                    maps=item_maps,
-                    paths=paths,
-                    years=universe.years,
-                    conversion_multiplier={},
-                    feed_requirement_scheme=CFG.get('feed_requirement_scheme'),
-                )
-                if isinstance(feed_outputs.crop_feed_demand, pd.DataFrame) and not feed_outputs.crop_feed_demand.empty:
-                    feed_override_df = feed_outputs.crop_feed_demand
-                if isinstance(feed_outputs.species_dm_detail, pd.DataFrame) and not feed_outputs.species_dm_detail.empty:
-                    detail = feed_outputs.species_dm_detail.copy()
-                    if 'iso3' not in detail.columns or detail['iso3'].isna().all():
-                        detail['iso3'] = detail['country'].map(universe.iso3_by_country)
-                    grp = detail.groupby(['country','iso3','year'], as_index=False)[['grass_dm_kg','dm_total_kg']].sum()
-                    grp['grass_feed_share'] = np.where(grp['dm_total_kg'] > 0, grp['grass_dm_kg'] / grp['dm_total_kg'], np.nan)
-                    grass_share_df = grp[['country','iso3','year','grass_feed_share']]
-            except Exception:
-                feed_override_df = pd.DataFrame(columns=['country','iso3','year','commodity','feed_t'])
-                grass_share_df = pd.DataFrame(columns=['country','iso3','year','grass_feed_share'])
-        else:
-            grass_share_df = pd.DataFrame(columns=['country','iso3','year','grass_feed_share'])
-        data.gle_livestock_stock_df = stock_hist_df
-        try:
-            from S2_0_load_data import assign_yield0_to_nodes
-            base_year = int(cfg.years_hist_end or 2020)
-            assign_yield0_to_nodes(data.nodes, yield_hist_df, hist_start=base_year, hist_end=base_year)
-        except Exception as exc:
-            print(f"[WARN] MC预处理中分配yield0失败: {exc}")
-        try:
-            assign_grassland_coef_to_nodes(
-                nodes=data.nodes,
-                paths=paths,
-                universe=universe,
-                maps=item_maps,
-                stock_df=stock_hist_df,
-                livestock_yield_df=livestock_yield_df,
-                yield_multiplier=None,
-                dm_conversion_multiplier=None,
-                feed_requirement_scheme=CFG.get('feed_requirement_scheme'),
-                use_regional_aggregation=bool(CFG.get('use_regional_aggregation', False)),
-                verbose=bool(CFG.get('grassland_coef_verbose_logging', False)),
-            )
-        except Exception as exc:
-            print(f"[WARN] MC预处理中分配grassland_coef失败: {exc}")
-        trade_imports, trade_exports = load_trade_import_export(paths, universe)
-        # Demand from FBS (Domestic supply quantity) with Item_Demand_Map mapping
-        fbs_dsq = build_demand_total_from_fbs_domestic_supply(
-            paths.fbs_csv,
-            paths.dict_v3_path,
-            universe,
-        )
-        apply_demand_total_to_nodes(data.nodes, fbs_dsq)
-        # Demand components from FBS (Food/Feed/Seed) for feed link only
-        feed_crop_category = _normalize_feed_crop_category(CFG.get('feed_crop_category'))
-        feed_override_for_fbs = feed_override_df if feed_crop_category == 'gleam' else None
-        fbs_comp = build_demand_components_from_fbs(
-            paths.fbs_csv,
-            universe,
-            production_lookup=prod_lookup,
-            latest_hist_prod=latest_hist_prod,
-            feed_override_df=feed_override_for_fbs,
-        )
-        base_trade_year = int(CFG.get('armington_trade_base_year', cfg.years_hist_end) or cfg.years_hist_end)
-        min_trade_volume = float(CFG.get('trade_min_volume', 1.0) or 0.0)
-        trade_fill_stats = fill_zero_trade_with_supply_demand(
-            trade_imports,
-            trade_exports,
-            data.nodes,
-            base_year=base_trade_year,
-            min_trade_volume=min_trade_volume,
-        )
-        _log_step(
-            f"[TRADE-FILL] base_year={base_trade_year} "
-            f"fill_export={trade_fill_stats['filled_export']} "
-            f"fill_import={trade_fill_stats['filled_import']} "
-            f"fill_min={trade_fill_stats['filled_min']} "
-            f"(min_trade_volume={min_trade_volume})"
-        )
-        latest_hist_demand = apply_trade_baseline_to_nodes(
-            data.nodes,
-            hist_end=cfg.years_hist_end,
-            trade_imports=trade_imports,
-            trade_exports=trade_exports,
-        )
-        # Nutrition RHS & land limits
-        driver_bundle = _get_static_driver_bundle(paths, universe)
-        pop_map = driver_bundle['pop_map']
-        intake_targets = driver_bundle['intake_targets']
-        nut_rhs = build_nutrition_rhs_for_future(universe, pop_map, intake_targets)
-        land_limits = driver_bundle['land_limits']
-        inc_mult = driver_bundle['inc_mult']
-        specs = load_mc_specs(paths.scenario_config_xlsx)
-        use_linear = bool(CFG.get('use_linear_model', False)) and _LINEAR_MODEL_AVAILABLE
-        if bool(CFG.get('use_linear_model', False)) and not _LINEAR_MODEL_AVAILABLE:
-            print("[WARN] use_linear_model=True 但线性模型模块不可用，MC将回退到完整PWL模型")
-
-        if use_linear:
-            try:
-                set_region_aggregation(bool(CFG.get('use_regional_aggregation', False)))
-            except Exception:
-                pass
-            from S3_0_ds_linear_regional import run_linear_mc
-            domestic_supply_mode, supply_curtailment_enabled_local, supply_curtailment_penalty_local = (
-                _resolve_domestic_supply_simulation_mode(CFG)
-            )
-            print(
-                "[MC][SUPPLY-MODE] domestic_supply_simulation_mode="
-                f"{domestic_supply_mode} | supply_curtailment_enabled={supply_curtailment_enabled_local} "
-                f"| supply_curtailment_penalty={supply_curtailment_penalty_local if supply_curtailment_enabled_local else 'n/a'} "
-                f"| zero_price_shutdown_enabled={bool(CFG.get('zero_price_shutdown_enabled', False))}"
-            )
-
-            commodities = sorted({n.commodity for n in data.nodes})
-            years = sorted({n.year for n in data.nodes})
-            run_linear_mc(
-                nodes=data.nodes,
-                commodities=commodities,
-                years=years,
-                specs_df=specs,
-                universe=universe,
-                n_samples=int(CFG['mc_samples']),
-                seed=42,
-                dict_v3_path=str(paths.dict_v3_path),
-                macc_path=paths.macc_pkl,
-                land_carbon_price_by_year=None,
-                population_by_country_year=pop_map,
-                income_mult_by_country_year=inc_mult,
-                save_prefix=os.path.join(get_results_base(), 'MC', 'mc_linear'),
-                grassland_method=CFG.get('grassland_method', 'dynamic'),
-                slack_penalty=CFG.get('armington_trade_slack_penalty', 1e6),
-                supply_curtailment_enabled=supply_curtailment_enabled_local,
-                supply_curtailment_penalty=supply_curtailment_penalty_local,
-                zero_price_shutdown_enabled=bool(CFG.get('zero_price_shutdown_enabled', False)),
-            )
-        else:
-            from S3_0_ds_emis_mc_full import run_mc
-            run_mc(
-                data,
-                universe,
-                specs,
-                n_samples=int(CFG['mc_samples']),
-                seed=42,
-                save_prefix=os.path.join(get_results_base(), 'MC', 'mc_full'),
-            )
+        from bioenergy_sci import physical_settings
+        from response_mc import run_pipeline_mc
+        from response_data_provenance import response_input_signature
+        options = resolve_model_options(physical_settings(CFG),
+                                        explicit={'response_input_signature': response_input_signature(paths)})
+        run_pipeline_mc(paths, CFG,
+            output_dir=_default_market_output_root(options) / get_setting('outputs', 'mc'),
+            pipeline=run_one_pipeline, baseline_factory=build_run_baseline_cache,
+            response_options=options)
     else:
         # Single quick run (optionally with a constant land carbon price)
         run_mode_raw = str(CFG.get('run_mode', '') or '').strip()
-        sid = run_mode_raw if run_mode_raw.lower().startswith('base') else "BASE"
+        if run_mode_lower != 'single' and not run_mode_lower.startswith('base'):
+            raise ValueError(f"Unknown run_mode in run_config.json: {run_mode_raw!r}")
+        sid = run_mode_raw if run_mode_lower.startswith('base') else "BASE"
         lcp = float(CFG['land_carbon_price'] or 0.0)
         scen = {'land_carbon_price_by_year': {y: lcp for y in range(2010, 2081, 10)}}
         run_one_pipeline(
@@ -22709,7 +23543,7 @@ def main():
             pre_macc_e0=CFG['premacc_e0'],
             scenario_id=sid,
             scenario_params=scen,
-            scenario_effects=None,  # Single mode does not use effects.
+            scenario_effects=None,
             solve=CFG['solve'],
             use_fao_modules=CFG['use_fao_modules'],
             future_last_only=CFG['future_last_only'],
@@ -22727,13 +23561,13 @@ def _apply_cli_run_mode(argv: Optional[Sequence[str]] = None) -> bool:
     if len(args) != 1:
         raise SystemExit(
             "Usage: python S4_0_main.py [BASE|BASE_<id>|SINGLE|SCENARIO|"
-            "SCENARIO-<ID>|SCENARIO-[S1,S2,...]|MC]"
+            "SCENARIO-<ID>|SCENARIO-[S1,S2,...]|MC|NET-ZERO|RESPONSE-PAIR]"
         )
     raw = str(args[0]).strip()
     if raw.lower() in {'-h', '--help'}:
         print(
             "Usage: python S4_0_main.py [BASE|BASE_<id>|SINGLE|SCENARIO|"
-            "SCENARIO-<ID>|SCENARIO-[S1,S2,...]|MC]\n"
+            "SCENARIO-<ID>|SCENARIO-[S1,S2,...]|MC|NET-ZERO|RESPONSE-PAIR]\n"
             "Examples:\n"
             "  python S4_0_main.py BASE\n"
             "  python S4_0_main.py scenario-S30\n"
@@ -22746,13 +23580,15 @@ def _apply_cli_run_mode(argv: Optional[Sequence[str]] = None) -> bool:
         CFG['run_mode'] = raw
     elif upper == 'SINGLE':
         CFG['run_mode'] = 'single'
+    elif upper in {'NET-ZERO','RESPONSE-PAIR'}:
+        CFG['run_mode'] = raw.lower()
     elif upper in {'SCENARIO', 'MC'} or upper.startswith('SCENARIO-'):
         CFG['run_mode'] = raw.lower() if upper in {'SCENARIO', 'MC'} else raw
     else:
         raise SystemExit(
             f"Unsupported run mode {raw!r}. Use --help for accepted values."
         )
-    print(f"[CLI] 使用命令行参数: run_mode='{CFG['run_mode']}'")
+    print(f"[CLI] Using command-line argument: run_mode='{CFG['run_mode']}'")
     return True
 
 

@@ -1,11 +1,14 @@
+from config_paths import get_data_path
 import pandas as pd
 import numpy as np
+from pathlib import Path
+from config_paths import get_src_base
 
 # Define file paths
-dict_v3_path = '../../src/dict_v3.xlsx'
-luh2_summary_path = '../../input/Land/LUH2_data_summary.xlsx'
-fao_landuse_path = '../../input/Land/Inputs_LandUse_E_All_Data_NOFLAG_with_Pasture.csv'
-output_path = '../../input/Land/Land_cover_base_refill.xlsx'
+dict_v3_path = get_data_path('dict_v3_path')
+luh2_summary_path = 'input/Land/LUH2_data_summary.xlsx'
+fao_landuse_path = 'input/Land/Inputs_LandUse_E_All_Data_NOFLAG_with_Pasture.csv'
+output_path = 'input/Land/Land_cover_base_refill.xlsx'
 
 # 1. Read region data and filter M49 country codes
 df_region = pd.read_excel(dict_v3_path, sheet_name='region')

@@ -10,7 +10,13 @@ WORLD  = Path("/mnt/data/World_Production_Value_per_Unit.xlsx")
 OUT    = Path("/mnt/data/Prices_with_USDtrans_USDfinal_SUPERSET_Y2002_2022.csv")
 
 def norm(s: str) -> str:
-    return (str(s).strip().replace("\\xa0"," ").replace("鈥?", "-").replace("  "," "))
+    # S0_04 writes an en dash. Older extracts sometimes lost the first digit after it.
+    text = str(s).replace("\\xa0", " ").replace("2014\u9225?016", "2014-2016")
+    return " ".join(text.replace("\u9225?", "-").replace("\u2013", "-").replace("\u2014", "-").split())
+
+def m49_key(values: pd.Series) -> pd.Series:
+    """Match both quoted FAOSTAT codes and numeric keys without changing display labels."""
+    return pd.to_numeric(values.astype("string").str.strip().str.lstrip("'"), errors="raise").astype("Int64")
 
 def fx_direction(fx_df: pd.DataFrame) -> str:
     txt = (" ".join(fx_df.get("Unit","").astype(str).tolist()) + " " +
@@ -55,7 +61,7 @@ merge_m49_col="_M49_merge"
 
 # Region map
 region = region[region["Region_label_new"].astype(str).str.lower()!="no"].copy()
-region[merge_m49_col] = pd.to_numeric(region[m49_col], errors="coerce").astype("Int64")
+region[merge_m49_col] = m49_key(region[m49_col])
 region_map = region[[merge_m49_col,"Region_agg5"]].drop_duplicates()
 
 # 38 targets
@@ -65,7 +71,7 @@ targets = sorted(set(emis_items).union(four))
 
 # USD_trans
 prices["_unit_norm"] = prices[unit_col].astype(str).str.upper().str.strip()
-prices[merge_m49_col] = pd.to_numeric(prices[m49_col], errors="coerce").astype("Int64")
+prices[merge_m49_col] = m49_key(prices[m49_col])
 subset = prices[[m49_col, area_col, item_code_col, item_col, element_code_col, element_col, unit_col] + year_cols + ["_unit_norm", merge_m49_col]].copy()
 long0 = subset.melt(id_vars=[m49_col, area_col, item_code_col, item_col, element_code_col, element_col, unit_col,"_unit_norm",merge_m49_col],
                     value_vars=year_cols, var_name="Year", value_name="Value")
@@ -77,26 +83,21 @@ mi = pd.MultiIndex.from_tuples(tuples, names=idx_cols)
 comb = (mi.to_frame(index=False)
           .merge(slc_series.rename("SLC").reset_index(), on=idx_cols, how="left")
           .merge(lcu_series.rename("LCU").reset_index(), on=idx_cols, how="left"))
-fx[merge_m49_col] = pd.to_numeric(fx[m49_col], errors="coerce").astype("Int64")
+fx[merge_m49_col] = m49_key(fx[m49_col])
 fx_long = fx.melt(id_vars=[merge_m49_col], value_vars=[c for c in fx.columns if str(c).startswith("Y")], var_name="Year", value_name="FX")
 fx_long = fx_long[fx_long["Year"].isin(year_cols)]
 comb = comb.merge(fx_long, on=[merge_m49_col,"Year"], how="left")
 direction = fx_direction(fx)
 comb["USD_trans"] = comb.apply(lambda r: r["SLC"] if pd.notna(r["SLC"]) else to_usd(r["LCU"], r["FX"], direction), axis=1)
 usd_trans_rows = comb[pd.notna(comb["USD_trans"])]
-usd_trans_wide = usd_trans_rows.pivot_table(index=[m49_col, area_col, item_code_col, item_col, element_code_col, element_col],
+usd_trans_wide = usd_trans_rows.pivot_table(index=[m49_col, area_col, item_code_col, item_col, element_code_col, element_col, merge_m49_col],
                                             columns="Year", values="USD_trans", aggfunc="first").reset_index()
 usd_trans_wide[unit_col] = "USD_trans"
 if months_col: usd_trans_wide[months_col] = "Annual value"
-need_cols = prices.columns.tolist()
-for c in need_cols:
-    if c not in usd_trans_wide.columns and (c in year_cols): continue
-    if c not in usd_trans_wide.columns: usd_trans_wide[c]=np.nan
-usd_trans_wide = usd_trans_wide[need_cols]
+usd_trans_wide = usd_trans_wide.reindex(columns=prices.columns)
 
 # USD_final base (ALL items)
 prices_aug = pd.concat([prices, usd_trans_wide], ignore_index=True, sort=False)
-prices_aug[merge_m49_col] = pd.to_numeric(prices_aug[m49_col], errors="coerce").astype("Int64")
 prices_aug = prices_aug.merge(region_map[[merge_m49_col,"Region_agg5"]], on=merge_m49_col, how="left")
 pp_mask = prices_aug[element_col].astype(str).str.contains("Producer Price", case=False, na=False) & prices_aug[element_col].astype(str).str.contains("/tonne", case=False, na=False)
 
@@ -146,8 +147,8 @@ base = base.merge(usd_only, on=base_keys, how="left")
 mask = base["USD_final"].isna() & base["USD_only"].notna()
 base.loc[mask, "USD_final"] = base.loc[mask, "USD_only"]
 
-usd_final_all = base.pivot_table(index=[m49_col, m49_col, area_col, item_code_col, item_col],
-                                 columns="Year", values="USD_final", aggfunc="first").reset_index()
+usd_final_all = base.pivot_table(index=[m49_col, area_col, item_code_col, item_col],
+                                 columns="Year", values="USD_final", aggfunc="first").reindex(columns=year_cols).reset_index()
 usd_final_all[unit_col]="USD_final"
 if months_col: usd_final_all[months_col]="Annual value"
 usd_final_all[element_col]="Producer Price (USD/tonne)"
@@ -155,7 +156,7 @@ usd_final_all[element_col]="Producer Price (USD/tonne)"
 # Four groups via FAO membership
 groups = ["Eggs Primary","Vegetables Primary","Fruit Primary","Fibre Crops, Fibre Equivalent"]
 members = fao[fao["Item Group"].astype(str).isin(groups)][["Item","Item Code","Item Group"]].rename(columns={"Item Group":"GroupItem"})
-U_long = usd_final_all.melt(id_vars=[m49_col, m49_col, area_col, item_code_col, item_col, unit_col] + ([months_col] if months_col else []) + ([element_col] if element_col else []),
+U_long = usd_final_all.melt(id_vars=[m49_col, area_col, item_code_col, item_col, unit_col] + ([months_col] if months_col else []) + ([element_col] if element_col else []),
                             value_vars=year_cols, var_name="Year", value_name="Val")
 U_long = U_long.merge(members.rename(columns={"Item":"MemberItem"}), left_on=item_col, right_on="MemberItem", how="inner")
 grp = U_long.groupby([m49_col, area_col, "GroupItem","Year"])["Val"].mean().reset_index()
@@ -170,9 +171,7 @@ grp_wide[element_col]="Producer Price (USD/tonne)"
 usd_final_all = pd.concat([usd_final_all, grp_wide], ignore_index=True, sort=False)
 
 # TARGET skeleton & reuse
-allowed_areas = set(region[m49_col].astype(int).tolist())
-areas = (prices[[m49_col, area_col]].drop_duplicates()
-          .loc[lambda d: d[m49_col].astype(int).isin(allowed_areas)])
+areas = prices.loc[prices[merge_m49_col].isin(region[merge_m49_col]), [m49_col, area_col]].drop_duplicates()
 areas["key"]=1
 items_df = pd.DataFrame({item_col: targets}); items_df["key"]=1
 skel = areas.merge(items_df, on="key").drop(columns=["key"])
@@ -196,20 +195,21 @@ for y in year_cols:
         m.drop(columns=[col_e], inplace=True)
 
 # Fall back to World * PPI, then to the global mean.
-wx = pd.ExcelFile(WORLD)
-wdf = pd.read_excel(WORLD, sheet_name=wx.sheet_names[0])
-unit_norm = wdf["Unit"].astype(str).str.replace("–", "-").str.strip()
-mask_world = (wdf["Area"].astype(str).str.strip().str.lower()=="world") & (unit_norm=="Int$ (2014鈥?016 const) per tonne")
+wdf = pd.read_excel(WORLD, sheet_name=0)
+unit_norm = wdf["Unit"].map(norm)
+mask_world = wdf["Area"].str.strip().str.lower().eq("world") & unit_norm.eq("Int$ (2014-2016 const) per tonne")
 wdf = wdf.loc[mask_world].copy()
+if wdf.empty:
+    raise ValueError(f"No World rows in Int$ (2014-2016 const) per tonne in {WORLD}")
 y1416 = [c for c in wdf.columns if c.startswith("Y") and c[1:].isdigit() and 2014 <= int(c[1:]) <= 2016]
 wdf["World_IntConst_mean_2014_2016"] = wdf[y1416].astype(float).mean(axis=1, skipna=True)
 world_mean = wdf[["Item","World_IntConst_mean_2014_2016"]].copy()
 
-ppi_mask = prices[element_col].astype(str).str.contains("Producer Price Index (2014-2016 = 100)", case=False, na=False)
+ppi_mask = prices[element_col].map(norm).str.casefold().eq("producer price index (2014-2016 = 100)")
 ppi = prices.loc[ppi_mask, [m49_col, item_col] + year_cols].copy()
 
 val_long = m.melt(id_vars=merge_keys, value_vars=year_cols, var_name="Year", value_name="Val")
-val_long = val_long.merge(world_mean, on=item_col, how="left")
+val_long = val_long.merge(world_mean, on=item_col, how="left", validate="many_to_one")
 ppi_long = ppi.melt(id_vars=[m49_col, item_col], value_vars=year_cols, var_name="Year", value_name="PPI")
 val_long = val_long.merge(ppi_long, on=[m49_col, item_col, "Year"], how="left")
 

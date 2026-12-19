@@ -1,14 +1,15 @@
 
 # -*- coding: utf-8 -*-
 """S3.6_scenarios.py - read/apply scenario config (Scenario_config_new.xlsx).
-Dimensions supported: Country (All/Region_aggMC/specific), Commodity (All/crop/meat/dairy/other/specific), Emis process (All/specific).
+The Scenario sheet defines named scenarios. MC_effect_low_land_new supplies the default Monte Carlo bounds.
+Country selectors accept All, Region_agg2 or Region_aggMC names, country names and M49 codes. Commodity selectors include Soil.
 
 Element unit:
   - rate: 2080 change relative to 2020 (linear ramp to future years); yield/fertilizer/EF use 1+rate, feed_intensity uses 1+rate
   - multiplier: direct multiplier (linear ramp to future years)
   - amount: absolute level (e.g., $/tCO2e), constant for future years
   - absolute: absolute value (e.g., t/ha, t/head, kgN/ha), overwrites the parameter itself (MC uses this)
-  - best_value: read the specified column from Scenario_variable_historical_range.xlsx; applied like absolute (same effect as absolute)
+  - best_value: Value=best_value reads the central best_value sheet. Region=All/global, regional or country selects the benchmark; an optional reference_level can override it for a targeted Region.
   - profile: used by nutrition_profile_xlsx/nutrition_profile; Value is a profile column or xlsx path (Unit itself is ignored)
 
 English examples (Element unit usage):
@@ -26,20 +27,23 @@ English examples (Element unit usage):
       Example: Livestock yield absolute = 0.25 (t/head) -> overwrite yield_t_per_head to 0.25.
       Example: Fertilizer efficiency absolute = 120 (kgN/ha) -> overwrite fertilizer_efficiency_kgN_per_ha.
   - best_value:
-      Example: Element unit = best_value, Value = mean_value -> read that column from Scenario_variable_historical_range.xlsx
-      and apply as an absolute value (overwrite the parameter).
+      Example: Region = regional, Value = best_value -> apply each country's Region_agg2 benchmark.
+      Historical lower and upper targets use P05 and P95. GLEAM best_value and P05 select the country-specific
+      full-ration operating endpoint from the chosen geographic column. mean_value retains its legacy global lookup.
   - profile:
       Example: Scenario Element = nutrition_profile_xlsx, Unit = profile, Value = <path to profile xlsx>.
       Example: Scenario Element = nutrition_profile, Unit = profile, Value = <profile column name>.
 
 Examples:
 - Feed intensity (rate): 2080 vs 2020 change of -30% -> future years linearly go from 0% to 30% reduction in feed requirement.
-- Land carbon price (amount, $/tCO2e): used by LUC module as a per-unit tax (tax_unit).
+- Land carbon price (amount, $/tCO2): values dated CO2 fluxes on actual gross land conversions in the discounted_annual policy.
 - Ruminant intake decreasing ratio (rate): sets ruminant demand cap Qd <= (1 - r(t)) * Qd_2020 (by country, year).
 """
 
 
 from __future__ import annotations
+from config_paths import get_data_path
+from run_settings import settings as get_setting
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -63,6 +67,9 @@ CROP_SOIL_MANAGEMENT_PROCESSES = (
     'Burning crop residues',
     'Drained organic soils',
 )
+
+HISTORICAL_QUANTILE_COLUMNS = {"min_value": "p05_value", "max_value": "p95_value",
+                               "p05_value": "p05_value", "p95_value": "p95_value"}
 
 _NODE_SCOPED_SCENARIO_MAPS = (
     'feed_reduction_by',
@@ -96,7 +103,7 @@ def _restrict_scenario_maps_to_active_nodes(
     *,
     excluded_commodities: Optional[List[str]] = None,
 ) -> None:
-    """Drop country/commodity/year effects outside the actual solver nodes."""
+    """Keep effects on the markets that implement each scenario parameter."""
     excluded = {
         str(commodity).strip().lower()
         for commodity in (excluded_commodities or [])
@@ -107,10 +114,17 @@ def _restrict_scenario_maps_to_active_nodes(
         for n in nodes
         if str(n.commodity).strip().lower() not in excluded
     }
+    # The separate seed-cotton market reads Ymult and its production account
+    # uses the physical yield in t/ha. Both entries are needed for P95 targets.
+    yield_node_keys = active_node_keys | {
+        (str(n.country), str(n.commodity), int(n.year))
+        for n in nodes if str(n.commodity).strip().lower() == 'cotton'
+    }
     for map_name in _NODE_SCOPED_SCENARIO_MAPS:
         values = scenario_params.get(map_name)
         if not isinstance(values, dict) or not values:
             continue
+        market_keys = yield_node_keys if map_name in {'yield_multiplier', 'yield_absolute_by'} else active_node_keys
         restricted: Dict[Tuple, Any] = {}
         for key, value in values.items():
             if not isinstance(key, tuple) or len(key) < 3:
@@ -119,7 +133,7 @@ def _restrict_scenario_maps_to_active_nodes(
                 node_key = (str(key[0]), str(key[1]), int(key[-1]))
             except (TypeError, ValueError):
                 continue
-            if node_key in active_node_keys:
+            if node_key in market_keys:
                 restricted[key] = value
         scenario_params[map_name] = restricted
 
@@ -137,6 +151,12 @@ class ScenarioEffect:
     countries: List[str] = None
     commodities: List[str] = None
     processes: List[str] = None
+    reference_level: Optional[str] = None
+
+def uses_historical_best(effect: ScenarioEffect) -> bool:
+    value = str(effect.value_2080).strip().lower()
+    return value == "best_value" or (effect.unit == "best_value" and
+        (pd.isna(effect.value_2080) or not value or value in HISTORICAL_QUANTILE_COLUMNS))
 
 def _linear_path_2020_2080(value_2080: float, unit: str, years: List[int]) -> Dict[int, float]:
     # Return {year: f(year)}; start at zero for rates or baseline for amounts in 2020, varying linearly to 2080.
@@ -152,14 +172,14 @@ def _linear_path_2020_2080(value_2080: float, unit: str, years: List[int]) -> Di
 
 @lru_cache(maxsize=8)
 def _read_scenario_range_sheet(sheet: str) -> pd.DataFrame:
-    path = Path(get_src_base()) / "Scenario_variable_historical_range.xlsx"
-    if not path.exists():
-        return pd.DataFrame()
-    try:
-        df = pd.read_excel(path, sheet_name=sheet)
-    except Exception:
-        return pd.DataFrame()
+    path = Path(get_data_path('scenario_range'))
+    with pd.ExcelFile(path) as workbook:
+        if sheet in {"dm_conversion_multiplier_IPCC", "dm_conversion_multiplier_GLEAM"} and sheet not in workbook.sheet_names:
+            return pd.DataFrame()  # Older workbooks used one shared DM sheet.
+        df = pd.read_excel(workbook, sheet_name=sheet)
     df.columns = [str(c).strip() for c in df.columns]
+    for col in df.columns.intersection(["p05_value", "p95_value", "p05_mult", "p95_mult", "mean_value", "mean_mult"]):
+        df[col] = pd.to_numeric(df[col].replace(r"^\s*$", np.nan, regex=True), errors="raise")
     return df
 
 
@@ -167,9 +187,173 @@ def _best_value_map_for_sheet(sheet: str, value_col: str) -> pd.DataFrame:
     df = _read_scenario_range_sheet(sheet)
     if df.empty:
         return df
+    if "region" in df.columns:
+        df = df.loc[df.region.eq("global")]
     if value_col not in df.columns:
         raise ValueError(f"best_value column '{value_col}' not found in {sheet}")
     return df
+
+
+@lru_cache(maxsize=2)
+def _load_historical_best(path: str, mtime_ns: int, size: int) -> pd.DataFrame:
+    # File identity keeps a long-lived scenario worker in sync after regeneration.
+    table = pd.read_excel(path, sheet_name="best_value")
+    keys = ["source_sheet", "region", "region_id", "Item_Emis", "Process", "GHG"]
+    required = {*keys, "element", "best_value", "best_status", "base_value_2020", "p05_value", "p95_value"}
+    missing = required.difference(table.columns)
+    if missing:
+        raise ValueError(f"{path}: best_value is missing {sorted(missing)}. "
+                         "Regenerate it with S0_41_Scenario_multiplier_bestHisValue_extract.py.")
+    # Mixed numeric/profile columns can expose Excel blanks as empty strings.
+    table["best_value"] = table.best_value.replace(r"^\s*$", np.nan, regex=True)
+    for col in ("base_value_2020", "p05_value", "p95_value"):
+        table[col] = pd.to_numeric(table[col].replace(r"^\s*$", np.nan, regex=True), errors="raise")
+        effective = "scenario_" + col
+        if effective in table:
+            use = table.element.eq("yield_rate") & table[effective].notna()
+            table.loc[use, col] = pd.to_numeric(table.loc[use, effective], errors="raise")
+    table[["Process", "GHG"]] = table[["Process", "GHG"]].fillna("All")
+    if table.duplicated(keys).any():
+        raise ValueError(f"{path}: duplicate geographical best_value keys")
+    return table
+
+
+def _apply_historical_best(eff, universe, years, out, reference):
+    path = Path(get_data_path('scenario_range'))
+    stat = path.stat()
+    table = _load_historical_best(str(path), stat.st_mtime_ns, stat.st_size)
+    aliases = {
+        "ruminant_intake_ratio": "ruminant_reduction", "ruminant_intake_decreasing_ratio": "ruminant_reduction",
+        "yield_multiplier": "yield_rate", "yield_improvement": "yield_rate",
+        "feed_efficiency": "feed_intensity", "feed_intensity_rate": "feed_intensity",
+        "feed_intensity_improve": "feed_intensity", "feed_efficiency_rate": "feed_intensity",
+        "feed_efficiency_improve": "feed_intensity",
+        "fertlizer_rate": "fertilizer_rate", "fertilizer_efficiency": "fertilizer_rate",
+        "crop_soil_ratio": "crop_soil_management_ratio", "loss_ratio": "losses_ratio",
+        "land_co2_price": "land_carbon_price", "ef_multiplier": "emission_factor",
+        "emission_factor_multiplier": "emission_factor", "mm_ratio": "manure_management_ratio",
+        "manure_ratio": "manure_management_ratio", "nutrition_profile_xlsx": "nutrition_profile",
+        "nutrition_profile_path": "nutrition_profile",
+    }
+    element = aliases.get(eff.kind, eff.kind)
+    value_column = HISTORICAL_QUANTILE_COLUMNS.get(str(eff.value_2080).strip().lower(), "best_value")
+    table = table.loc[table.element.eq(element)]
+    selector = "All" if pd.isna(eff.country_sel) else str(eff.country_sel or "All").strip()
+    geo = universe.region_agg2_by_country
+    level = eff.reference_level
+    if level is None:
+        if selector.lower() in {"all", "global", "-"}:
+            level = "global"
+        elif selector.lower() in {"regional", "country"}:
+            level = selector.lower()
+        elif selector in universe.m49_by_country:
+            level = "country"
+        elif selector in set(geo.values()) or selector in set(universe.region_aggMC_by_country.values()):
+            level = "regional"
+        else:
+            level = "country"
+    if level not in {"global", "regional", "country"}:
+        raise ValueError(f"Unknown historical reference_level {level!r}")
+    if element == "land_carbon_price" and set(eff.countries) != set(universe.countries):
+        raise ValueError("The model applies one annual land carbon price to all countries. "
+                         "Use Region=All with the desired reference_level.")
+    countries = pd.DataFrame({"country": eff.countries})
+    countries["region_id"] = ("global" if level == "global" else
+                              countries.country.map(geo) if level == "regional" else countries.country)
+    if countries.region_id.isna().any():
+        raise ValueError(f"Missing Region_agg2 for {countries.loc[countries.region_id.isna(), 'country'].tolist()}")
+    rows = table.loc[table.region.eq(level)]
+    if element not in {"ruminant_reduction", "land_carbon_price", "nutrition_profile"}:
+        rows = rows.loc[rows.Item_Emis.isin(eff.commodities)]
+    if str(eff.process_sel).lower() not in {"all", "-"}:
+        rows = rows.loc[rows.Process.isin(eff.processes)]
+    if eff.ghg_sel != "All":
+        rows = rows.loc[rows.GHG.eq(eff.ghg_sel)]
+    targets = countries.merge(rows, on="region_id", how="inner")
+    if element == "feed_intensity" and "feed_global_kg_dm_head" not in table:
+        out.setdefault("unsupported_feed_benchmark_by_scheme", {})["gleam"] = (
+            "This workbook predates the verified full-ration endpoints. Regenerate the historical workbook "
+            "with S0_41_Scenario_multiplier_bestHisValue_extract.py before using GLEAM feed efficiency.")
+    if element == "feed_intensity" and "feed_global_kg_dm_head" in table:
+        gleam = targets.source_sheet.eq("dm_conversion_multiplier_GLEAM")
+        # The source/geographic choice can differ by country and is limited by its own actual ration.
+        # Actual annual observations and whole-ration operating endpoints have distinct definitions.
+        if value_column in {"best_value", "p05_value"}:
+            column = f"feed_{level}_kg_dm_head"
+            resolved = table.loc[table.region.eq("country") & table.source_sheet.eq("dm_conversion_multiplier_GLEAM")]
+            resolved = resolved.set_index(["region_id", "Item_Emis"])[column]
+            lookup = pd.MultiIndex.from_frame(targets.loc[gleam, ["country", "Item_Emis"]])
+            targets.loc[gleam, value_column] = resolved.reindex(lookup).to_numpy()
+            targets.loc[gleam & targets[value_column].isna(), "best_status"] = "no_observations"
+        else:
+            out.setdefault("unsupported_feed_benchmark_by_scheme", {})["gleam"] = (
+                "Full-ration GLEAM supports verified efficiency endpoints; no annual historical P95 is available")
+    usable = targets.loc[targets[value_column].notna()].copy()
+    if targets.empty or (usable.empty and not targets.best_status.eq("no_observations").all()):
+        raise ValueError(f"No defined best_value for {element}, {level}, {selector}, {eff.commodity_sel}, "
+                         f"{eff.process_sel}: {sorted(set(targets.best_status))}")
+    identity = ["source_sheet", "Item_Emis", "Process", "GHG"]
+    bases = table.loc[table.region.eq("country"), ["region_id", *identity, "base_value_2020"]]
+    usable = usable.drop(columns="base_value_2020").merge(bases.rename(columns={"region_id": "country"}),
+                                  on=["country", *identity], how="left", validate="many_to_one")
+    if element in reference:
+        usable["base_value_2020"] = [reference[element].get(key, np.nan) for key in zip(usable.country, usable.Item_Emis)]
+    missing_base = 0
+    for r in usable.itertuples(index=False):
+        c, j, p, gas = r.country, r.Item_Emis, r.Process, r.GHG
+        if element == "nutrition_profile":
+            out.setdefault("nutrition_profile_by_country", {})[c] = str(r.best_value)
+            continue
+        value = float(getattr(r, value_column))
+        if not np.isfinite(value):
+            raise ValueError(f"Non-finite best_value for {element}/{c}/{j}")
+        base = r.base_value_2020
+        mult = None
+        if pd.notna(base):
+            if base > 0:
+                mult = value / base
+            elif base == 0 and value == 0:
+                mult = 1.0
+        if (element in {"feed_intensity", "crop_soil_management_ratio"} and mult is None
+                or element == "losses_ratio" and pd.isna(base)):
+            missing_base += 1
+            continue
+        for y in years:
+            key = (c, j, y)
+            if element == "yield_rate":
+                out["yield_absolute_by"][key] = value
+                if mult is not None:
+                    out["yield_multiplier"][key] = mult
+            elif element == "feed_intensity":
+                scheme = r.source_sheet.rsplit("_", 1)[-1].lower()
+                out["dm_conversion_multiplier_" + scheme][key] = mult
+                out["feed_reduction_by_" + scheme][key] = mult - 1
+            elif element == "fertilizer_rate":
+                out["fertilizer_efficiency_absolute_by"][key] = value
+                if mult is not None:
+                    out["fertilizer_rate_multiplier"][key] = mult
+            elif element == "emission_factor":
+                out["emission_factor_absolute_by"][(c, j, p, gas, y)] = value
+                if mult is not None:
+                    out["emission_factor_multiplier"][(c, j, p, gas, y)] = mult
+            elif element == "manure_management_ratio":
+                out["manure_management_ratio_absolute_by"][key] = value
+            elif element == "losses_ratio":
+                out["losses_ratio_by"][key] = value - base
+            elif element == "crop_soil_management_ratio":
+                out["crop_soil_management_multiplier"][(c, j, p, y)] = mult
+            elif element == "ruminant_reduction":
+                out.setdefault("ruminant_share_by_country", {})[c] = value
+            elif element == "land_carbon_price":
+                out["land_carbon_price_by_year"][y] = value
+                out["land_carbon_price"] = value
+            elif element == "aquaculture_share":
+                out["aquaculture_share_absolute_by"][key] = value
+            else:
+                raise ValueError(f"Unsupported historical best_value element {element}")
+    out.setdefault("historical_best_audit", []).append(dict(element=element, reference_level=level, value_column=value_column,
+        selected_rows=len(targets), rows_with_best=len(usable), missing_observations=int(targets[value_column].isna().sum()),
+        missing_application_baseline=missing_base))
 
 
 def _parse_scenario_value(kind: str, raw: Any) -> Any:
@@ -189,8 +373,20 @@ from mc_bound_utils import _parse_mc_bound_value, draw_mc_multiplier
 
 
 def _select_countries(universe: Universe, key: str) -> List[str]:
-    if not key or str(key).lower()=='all':
+    if pd.isna(key) or not key or str(key).strip().lower() in {'all', 'global', 'regional', 'country', '-'}:
         return list(universe.countries)
+    key = str(key).strip()
+    geo = universe.region_agg2_by_country
+    members = [c for c in universe.countries if geo.get(c) == key]
+    if members:
+        return members
+    if re.fullmatch(r"'?\d+(?:\.0+)?", key):
+        code = "'" + key.lstrip("'").split('.')[0].zfill(3)
+        if code in universe.countries:
+            return [code]
+    for code, name in universe.country_by_m49.items():
+        if name == key and code in universe.countries:
+            return [code]
     # Region_aggMC
     inv = {}
     for c, r in (universe.region_aggMC_by_country or {}).items():
@@ -204,7 +400,7 @@ def _select_commodities(universe: Universe, key: str) -> List[str]:
     if not key or str(key).lower()=='all':
         return list(universe.commodities)
     k = str(key).lower()
-    if k in ('crop','meat','dairy','other'):
+    if k in ('crop','meat','dairy','other','soil'):
         return [c for c in universe.commodities if (universe.item_cat2_by_commodity or {}).get(c, '').lower()==k]
     # Single commodity name
     return [key] if key in universe.commodities else []
@@ -289,7 +485,8 @@ def load_scenario_config(xlsx_path: str, universe: Universe) -> List[ScenarioEff
 
 def apply_scenario_to_data(effects: List[ScenarioEffect], scenario_id: str, universe: Universe, nodes: List[Node],
                            *, base_year:int=2020,
-                           excluded_commodities: Optional[List[str]] = None) -> Dict[str, Dict]:
+                           excluded_commodities: Optional[List[str]] = None,
+                           best_reference: Optional[Dict] = None) -> Dict[str, Dict]:
     """Return year-specific scenario parameters for downstream S4.0_main modules.
     keys:
       - feed_reduction_by[(country,commodity,year)] = signed rate in [-1, 1] (dm_conversion_multiplier = 1 + rate)
@@ -413,6 +610,10 @@ def apply_scenario_to_data(effects: List[ScenarioEffect], scenario_id: str, univ
                                 float(u_val),
                             )
             continue
+        if uses_historical_best(eff):
+            if future_years:
+                _apply_historical_best(eff, universe, future_years, out, best_reference or {})
+            continue
         if eff.kind in ('nutrition_profile_xlsx', 'nutrition_profile_path', 'nutrition_profile'):
             val = str(eff.value_2080).strip()
             if val and val.lower() not in ('nan', 'none', 'no'):
@@ -426,6 +627,7 @@ def apply_scenario_to_data(effects: List[ScenarioEffect], scenario_id: str, univ
             continue
         if eff.unit == 'best_value':
             value_col = str(eff.value_2080).strip()
+            value_col = {"min_mult": "p05_mult", "max_mult": "p95_mult"}.get(value_col, value_col)
             if not value_col:
                 continue
             if not future_years:
@@ -581,6 +783,15 @@ def apply_scenario_to_data(effects: List[ScenarioEffect], scenario_id: str, univ
                 continue
             # Unsupported best_value kind -> skip
             continue
+        if eff.kind in ('land_carbon_price', 'land_co2_price'):
+            from pasture_luc_accounts import number
+            if eff.unit not in ('amount', 'price', 'value', 'absolute', 'abs', 'level'):
+                raise ValueError(f'Expected a land carbon price amount in {scenario_id}, got {eff.unit!r}')
+            price = number(eff.value_2080, f'land carbon price in {scenario_id}')
+            if future_years:
+                out['land_carbon_price_by_year'].update(dict.fromkeys(future_years, price))
+                out['land_carbon_price'] = price
+            continue
         timeline = _linear_path_2020_2080(float(eff.value_2080), eff.unit, universe.years)
         abs_unit = str(eff.unit).lower() in ('absolute', 'abs', 'value', 'level')
         if eff.kind in ('feed_intensity','feed_intensity_rate','feed_intensity_improve',
@@ -614,17 +825,6 @@ def apply_scenario_to_data(effects: List[ScenarioEffect], scenario_id: str, univ
                             key = (i, j, y)
                             out['dm_conversion_multiplier'][key] = mult
                             out['feed_reduction_by'][i, j, y] = mult - 1.0
-        elif eff.kind in ('land_carbon_price','land_co2_price'):
-            for y,val in timeline.items():
-                if str(eff.unit).strip().lower() in ('amount', 'price', 'value', 'absolute', 'abs', 'level'):
-                    try:
-                        price_val = float(val)
-                    except Exception:
-                        continue
-                    if not np.isfinite(price_val):
-                        continue
-                    out['land_carbon_price_by_year'][y] = price_val
-                    out['land_carbon_price'] = price_val
         elif eff.kind in ('ruminant_intake_decreasing_ratio','ruminant_intake_ratio','ruminant_reduction'):
             for y,val in timeline.items():
                 # Apply only in future years; historical demand is fixed by demand_fixed.
@@ -812,13 +1012,18 @@ def apply_scenario_to_data(effects: List[ScenarioEffect], scenario_id: str, univ
                     for j in eff.commodities:
                         for p in proc_list:
                             out['crop_soil_management_multiplier'][(i, j, p, y)] = mult
+    # A workbook amount applies from the first future year, even in a run that
+    # solves only 2080. The 2020 default must not create an unintended 60-year price ramp.
+    policy_years = out['land_carbon_price_by_year']
+    if policy_years:
+        policy_years[base_year + 1] = policy_years[min(policy_years)]
     _restrict_scenario_maps_to_active_nodes(
         out,
         nodes,
         excluded_commodities=excluded_commodities,
     )
     return out
-def load_scenarios(xlsx_path: str, universe: Universe, sheet: str='Scenario') -> List[ScenarioEffect]:
+def load_scenarios(xlsx_path: str, universe: Universe, sheet: str=get_setting('scenario_sheet')) -> List[ScenarioEffect]:
     df = pd.read_excel(xlsx_path, sheet_name=sheet)
     df.columns = [str(c).strip() for c in df.columns]
     # Adapt column names.
@@ -845,6 +1050,11 @@ def load_scenarios(xlsx_path: str, universe: Universe, sheet: str='Scenario') ->
         proc = row.get(col_proc, 'All')
         val = _parse_scenario_value(kind, val_raw)
         eff = ScenarioEffect(sid, kind, unit, val, reg, com, proc)
+        level = row.get("reference_level", row.get("Reference level"))
+        if pd.notna(level):
+            eff.reference_level = str(level).strip().lower()
+        gas = row.get("GHG", "All")
+        eff.ghg_sel = str(gas).strip() if pd.notna(gas) else "All"
         eff.countries   = _select_countries(universe, reg)
         eff.commodities = _select_commodities(universe, com)
         eff.processes   = _select_processes(universe, proc)
@@ -853,10 +1063,24 @@ def load_scenarios(xlsx_path: str, universe: Universe, sheet: str='Scenario') ->
         effects.append(eff)
     return effects
 
-def load_mc_specs(xlsx_path: str) -> pd.DataFrame:
-    df = pd.read_excel(xlsx_path, sheet_name='MC')
+MC_SCENARIO_SHEET = get_setting('model','mc_sheet')
+
+
+def load_mc_specs(xlsx_path: str, sheet: str = MC_SCENARIO_SHEET) -> pd.DataFrame:
+    df = pd.read_excel(xlsx_path, sheet_name=sheet).dropna(how='all')
     df.columns = [str(c).strip() for c in df.columns]
-    # Required: Element, Element unit, Process, Item, GHG, Min_bound, Max_bound, Region_cat.
+    required = {'Element', 'Element unit', 'Min_bound', 'Max_bound'}
+    if df.empty or not required.issubset(df.columns):
+        raise ValueError(f'{sheet}: nonempty MC input required with columns {sorted(required)}')
+    unknown = df.loc[df['Element'].map(_mc_element_to_kind).isna(), 'Element']
+    if not unknown.empty:
+        raise ValueError(f'{sheet}: unsupported MC elements at Excel rows '
+                         f'{dict(zip(unknown.index + 2, unknown.astype(str)))}')
+    for selector in ('Region_cat', 'Item', 'Process', 'GHG'):
+        if selector in df:
+            df[selector] = df[selector].fillna('All').astype(str).str.strip().replace({'': 'All', '-': 'All'})
+        else:
+            df[selector] = 'All'
     return df
 
 

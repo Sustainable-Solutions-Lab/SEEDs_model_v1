@@ -54,15 +54,24 @@ def build_feed_demand_from_stock(*,
                                  paths: DataPaths,
                                  years: List[int],
                                  conversion_multiplier: Optional[Dict[Tuple[str, str, int], float]] = None,
-                                 feed_requirement_scheme: Optional[str] = None) -> FeedDemandOutputs:
-    """
-    Convert stock_head (by commodity/country/year) into:
-      1) species-level DM requirements from Feed_need_per_head...xlsx
-      2) grass vs crop DM split via Grass_feed_ratio...
-      3) crop-specific feed demand by commodity (converted to grain using dm_conversion_coefficients)
-      4) grass DM requirement + implied pasture area using Pasture_DM_yield_by_country.xlsx
+                                 feed_requirement_scheme: Optional[str] = None,
+                                 production_df: Optional[pd.DataFrame] = None,
+                                 scenario_params: Optional[Dict] = None,
+                                 feed_efficiency: float = 1.) -> FeedDemandOutputs:
+    """Convert sourced total DMI to pasture, commodity and nonmarket feed accounts.
+
+    The formal route reads the reviewed CSV contract. Legacy Excel formulas
+    remain accessible only under explicit legacy_diagnostic mode.
     """
     # All DataFrames include M49_Country_Code.
+    mode=getattr(paths,'pasture_feed_input_mode','verified')
+    if mode=='verified':
+        from pasture_feed_contract import build_verified_stock
+        return build_verified_stock(stock_df,universe,maps,paths,years,conversion_multiplier,
+            production_df=production_df,scenario_params=scenario_params,feed_efficiency=feed_efficiency)
+    if mode!='legacy_diagnostic':
+        raise ValueError('Set a verified pasture/feed bundle; legacy tables are diagnostic only')
+    logging.getLogger(__name__).warning('LEGACY DIAGNOSTIC feed inputs: not validated for research results')
     empty = FeedDemandOutputs(
         crop_feed_demand=pd.DataFrame(columns=['M49_Country_Code','country','iso3','year','commodity','feed_t']),
         grass_requirement=pd.DataFrame(columns=['M49_Country_Code','country','iso3','year','grass_tdm','grass_area_need_ha']),
@@ -93,27 +102,27 @@ def build_feed_demand_from_stock(*,
             continue
 
     if not (paths.feed_need_xlsx and os.path.exists(paths.feed_need_xlsx)):
-        logger.error(f"[S3_2 ERROR] Feed_need文件不存在或路径为None: {paths.feed_need_xlsx}")
+        logger.error(f"[S3_2 ERROR] Feed_need file does not exist or path is None: {paths.feed_need_xlsx}")
         return empty
     if not (paths.grass_ratio_xlsx and os.path.exists(paths.grass_ratio_xlsx)):
-        logger.error(f"[S3_2 ERROR]  Grass_ratio文件不存在或路径为None: {paths.grass_ratio_xlsx}")
-        logger.error(f"[S3_2 ERROR] 这是导致草地需求缺失的根本原因！")
+        logger.error(f"[S3_2 ERROR] Grass_ratio file does not exist or path is None: {paths.grass_ratio_xlsx}")
+        logger.error(f"[S3_2 ERROR] This is the root cause of missing grassland demand.")
         return empty
     if not (paths.pasture_dm_yield_xlsx and os.path.exists(paths.pasture_dm_yield_xlsx)):
-        logger.error(f"[S3_2 ERROR] Pasture_yield文件不存在或路径为None: {paths.pasture_dm_yield_xlsx}")
+        logger.error(f"[S3_2 ERROR] Pasture_yield file does not exist or path is None: {paths.pasture_dm_yield_xlsx}")
         return empty
 
     years = sorted(set(int(y) for y in years))
-    _log_info(f"[S3_2 DEBUG] 请求的years: {years}")
+    _log_info(f"[S3_2 DEBUG] Requested years: {years}")
     
     comm_to_species = {}
     for feed_item, comm in (maps.feed_item_to_comm or {}).items():
         if comm in comm_to_species and comm_to_species[comm] != feed_item:
             raise ValueError(f"Multiple feed systems for {comm}; an explicit allocation is required")
         comm_to_species[comm] = feed_item
-    _log_info(f"[S3_2 DEBUG] comm_to_species映射: {len(comm_to_species)} 个commodity")
+    _log_info(f"[S3_2 DEBUG] comm_to_species mapping: {len(comm_to_species)} commodities")
     if len(comm_to_species) > 0:
-        _log_info(f"[S3_2 DEBUG] 映射样例: {list(comm_to_species.items())[:5]}", level=2)
+        _log_info(f"[S3_2 DEBUG] Mapping sample: {list(comm_to_species.items())[:5]}", level=2)
     
     # comm_to_species maps Item_Emis keys to Item_Feed_Map species values.
     # Example: {'Cattle, dairy': 'dairy_cattle', 'Cattle, non-dairy': 'beef_cattle'}.
@@ -121,19 +130,19 @@ def build_feed_demand_from_stock(*,
     # The mapping direction therefore needs checking and adjustment.
     
     if not comm_to_species:
-        logger.error(f"[S3_2 ERROR]  comm_to_species映射为空！")
+        logger.error(f"[S3_2 ERROR] comm_to_species mapping is empty.")
         return empty
 
     stock = stock_df.copy()
-    _log_info(f"[S3_2 DEBUG] 输入存栏数据: {len(stock)} 行")
+    _log_info(f"[S3_2 DEBUG] Input stock data: {len(stock)} rows")
     if 'year' in stock.columns:
         stock_years = sorted(stock['year'].unique())
-        _log_info(f"[S3_2 DEBUG] 存栏年份: {stock_years}")
+        _log_info(f"[S3_2 DEBUG] Stock years: {stock_years}")
     
     # Check incoming commodity values.
     if 'commodity' in stock.columns:
         unique_commodities = stock['commodity'].unique()
-        _log_info(f"[S3_2 DEBUG] 传入的commodity值样例: {list(unique_commodities)[:10]}", level=2)
+        _log_info(f"[S3_2 DEBUG] Input commodity sample: {list(unique_commodities)[:10]}", level=2)
     
     stock['m49_code'] = _normalize_m49(stock['country'])
     
@@ -142,9 +151,9 @@ def build_feed_demand_from_stock(*,
     # Reversal of feed_item_to_comm may invert comm_to_species; correct if necessary.
     
     # Print comm_to_species and check dairy species.
-    _log_info(f"[S3_2 DEBUG] comm_to_species映射数量: {len(comm_to_species)}")
+    _log_info(f"[S3_2 DEBUG] comm_to_species mapping count: {len(comm_to_species)}")
     dairy_check = {k: v for k, v in comm_to_species.items() if 'dairy' in str(k).lower() and 'non-dairy' not in str(k).lower()}
-    _log_info(f"[S3_2 DEBUG] comm_to_species中dairy品种: {dairy_check}", level=2)
+    _log_info(f"[S3_2 DEBUG] Dairy items in comm_to_species: {dairy_check}", level=2)
     
     # Try direct mapping first.
     stock['species'] = stock['commodity'].map(comm_to_species)
@@ -152,7 +161,7 @@ def build_feed_demand_from_stock(*,
     # Mostly NaN results suggest an inverted mapping; reverse it.
     unmapped_count = stock['species'].isna().sum()
     if unmapped_count > len(stock) * 0.5:  # If more than 50% are unmatched
-        logger.warning(f"[S3_2 WARNING] comm_to_species映射失败率高({unmapped_count}/{len(stock)})，尝试反转映射...")
+        logger.warning(f"[S3_2 WARNING] High comm_to_species unmapped rate ({unmapped_count}/{len(stock)}); attempting inverted mapping...")
         # Reverse {commodity: feed_item} to {feed_item: commodity}.
         species_to_comm = {v: k for k, v in comm_to_species.items()}
         # Build the correct commodity-to-feed_item mapping.
@@ -165,7 +174,7 @@ def build_feed_demand_from_stock(*,
                 if comm == commodity:
                     correct_mapping[commodity] = feed_item
                     break
-        _log_info(f"[S3_2 DEBUG] 构建的正确映射示例: {list(correct_mapping.items())[:5]}", level=2)
+        _log_info(f"[S3_2 DEBUG] Rebuilt mapping sample: {list(correct_mapping.items())[:5]}", level=2)
         stock['species'] = stock['commodity'].map(correct_mapping)
     
     # Supplement unmatched dairy species directly from dict_v3.
@@ -175,7 +184,7 @@ def build_feed_demand_from_stock(*,
         dairy_unmapped = [c for c in unmapped_commodities if 'dairy' in str(c).lower() and 'non-dairy' not in str(c).lower()]
         
         if dairy_unmapped:
-            logger.warning(f"[S3_2 DAIRY_FIX] 检测到{len(dairy_unmapped)}个dairy品种未映射，从dict_v3补充: {dairy_unmapped}")
+            logger.warning(f"[S3_2 DAIRY_FIX] Detected {len(dairy_unmapped)} unmapped dairy items; supplementing from dict_v3: {dairy_unmapped}")
             
             # Load dairy mappings directly from dict_v3.
             try:
@@ -188,63 +197,63 @@ def build_feed_demand_from_stock(*,
                     dairy_df = dairy_df[dairy_mask]
                     dairy_mapping = dict(zip(dairy_df['Item_Emis'], dairy_df['Item_Feed_Map']))
                     
-                    _log_info(f"[S3_2 DAIRY_FIX] 从dict_v3加载dairy映射: {dairy_mapping}", level=2)
+                    _log_info(f"[S3_2 DAIRY_FIX] Loaded dairy mapping from dict_v3: {dairy_mapping}", level=2)
                     
                     # Apply dairy mappings to unmatched rows.
                     for commodity in dairy_unmapped:
                         if commodity in dairy_mapping:
                             mask = (stock['commodity'] == commodity) & stock['species'].isna()
                             stock.loc[mask, 'species'] = dairy_mapping[commodity]
-                            _log_info(f"[S3_2 DAIRY_FIX] 修复: {commodity} 转为 {dairy_mapping[commodity]} ({mask.sum()} 行)")
+                            _log_info(f"[S3_2 DAIRY_FIX] Fixed: {commodity} -> {dairy_mapping[commodity]} ({mask.sum()} rows)")
             except Exception as e:
-                logger.error(f"[S3_2 DAIRY_FIX] 从dict_v3补充dairy映射失败: {e}")
+                logger.error(f"[S3_2 DAIRY_FIX] Failed to supplement dairy mapping from dict_v3: {e}")
     
     # Check for remaining unmapped rows.
     unmapped = stock['species'].isna()
     if unmapped.any():
-        logger.warning(f"[S3_2 WARNING] {unmapped.sum()} 行commodity无法映射到species，将被过滤")
+        logger.warning(f"[S3_2 WARNING] {unmapped.sum()} commodity rows could not be mapped to species and will be filtered out")
     
     stock['iso3'] = stock['iso3'].fillna(stock['country'].map(universe.iso3_by_country))
     
-    _log_info(f"[S3_2 DEBUG] 映射后: m49_code缺失={stock['m49_code'].isna().sum()}, species缺失={stock['species'].isna().sum()}")
+    _log_info(f"[S3_2 DEBUG] After mapping: m49_code missing={stock['m49_code'].isna().sum()}, species missing={stock['species'].isna().sum()}")
     
     # Trace species mappings for the USA.
     us_stock = stock[stock['country'] == 'United States of America']
     if not us_stock.empty:
         _log_info("\n" + "=" * 80, level=2)
-        _log_info(" [美国数据流] Step 4: species映射完成", level=2)
+        _log_info(" [US data flow] Step 4: species mapping complete", level=2)
         _log_info("=" * 80, level=2)
-        _log_info(f"美国存栏数据: {len(us_stock)} 行", level=2)
+        _log_info(f"US stock data: {len(us_stock)} rows", level=2)
         us_sample = us_stock[['commodity', 'species', 'stock_head', 'year']].head(10)
         for _, row in us_sample.iterrows():
-            _log_info(f"  commodity={row['commodity']:15s} | species={row['species']:15s} | {row['stock_head']:>12,.0f} head ({row['year']}年)", level=2)
+            _log_info(f"  commodity={row['commodity']:15s} | species={row['species']:15s} | {row['stock_head']:>12,.0f} head (year {row['year']})", level=2)
     stock = stock.dropna(subset=['m49_code', 'species'])
-    _log_info(f"[S3_2 DEBUG] dropna后: {len(stock)} 行")
+    _log_info(f"[S3_2 DEBUG] After dropna: {len(stock)} rows")
     
     # Check stock_head before filtering.
     _log_info("\n" + "=" * 80, level=2)
-    _log_info(" [S3_2诊断] stock_head过滤前检查", level=2)
+    _log_info(" [S3_2 diag] Pre-filter stock_head check", level=2)
     _log_info("=" * 80, level=2)
-    _log_info(f"stock_head列类型: {stock['stock_head'].dtype}", level=2)
-    _log_info(f"stock_head非空行数: {stock['stock_head'].notna().sum()}/{len(stock)}", level=2)
-    _log_info(f"stock_head>0行数（过滤前）: {(stock['stock_head'] > 0).sum()}/{len(stock)}", level=2)
-    _log_info(f"stock_head总和: {stock['stock_head'].sum():,.0f}", level=2)
+    _log_info(f"stock_head dtype: {stock['stock_head'].dtype}", level=2)
+    _log_info(f"stock_head non-null rows: {stock['stock_head'].notna().sum()}/{len(stock)}", level=2)
+    _log_info(f"stock_head > 0 rows (before filter): {(stock['stock_head'] > 0).sum()}/{len(stock)}", level=2)
+    _log_info(f"stock_head sum: {stock['stock_head'].sum():,.0f}", level=2)
     if len(stock) > 0:
-        _log_info(f"stock_head范围: {stock['stock_head'].min():.2e} ~ {stock['stock_head'].max():.2e}", level=2)
-        _log_info(f"stock_head样例（前5行）: {stock['stock_head'].head().tolist()}", level=2)
+        _log_info(f"stock_head range: {stock['stock_head'].min():.2e} ~ {stock['stock_head'].max():.2e}", level=2)
+        _log_info(f"stock_head sample (first 5 rows): {stock['stock_head'].head().tolist()}", level=2)
     
     stock['stock_head'] = pd.to_numeric(stock['stock_head'], errors='coerce').fillna(0.0)
     
     # State after numeric conversion
-    _log_info(f"numeric转换后stock_head>0行数: {(stock['stock_head'] > 0).sum()}/{len(stock)}", level=2)
-    _log_info(f"numeric转换后stock_head总和: {stock['stock_head'].sum():,.0f}", level=2)
+    _log_info(f"stock_head > 0 rows after numeric conversion: {(stock['stock_head'] > 0).sum()}/{len(stock)}", level=2)
+    _log_info(f"stock_head sum after numeric conversion: {stock['stock_head'].sum():,.0f}", level=2)
     
     stock = stock[stock['stock_head'] > 0]
-    _log_info(f"[S3_2 DEBUG] 过滤stock_head>0后: {len(stock)} 行")
+    _log_info(f"[S3_2 DEBUG] After stock_head > 0 filter: {len(stock)} rows")
     _log_info("=" * 80 + "\n", level=2)
     
     if stock.empty:
-        logger.error(f"[S3_2 ERROR]  存栏数据为空，提前返回！")
+        logger.error(f"[S3_2 ERROR] Livestock stock data is empty; returning early.")
         return empty
 
     dm_per_head = _load_total_dm_per_head(paths.feed_need_xlsx, years, scheme=feed_requirement_scheme)
@@ -256,28 +265,28 @@ def build_feed_demand_from_stock(*,
     # Confirm parameter year coverage.
     if not dm_per_head.empty and 'year' in dm_per_head.columns:
         param_years = sorted(dm_per_head['year'].unique())
-        _log_info(f"[S3_2 DEBUG] dm_per_head年份范围: {param_years[:3]}...{param_years[-3:]}, 共{len(param_years)}年")
+        _log_info(f"[S3_2 DEBUG] dm_per_head year range: {param_years[:3]}...{param_years[-3:]}, total {len(param_years)} years")
         if 2080 in param_years:
-            _log_info(f"[S3_2 DEBUG]  dm_per_head包含2080年数据（前向填充成功）")
+            _log_info(f"[S3_2 DEBUG] dm_per_head includes year 2080 (forward-fill succeeded)")
         else:
-            _log_info(f"[S3_2 DEBUG]  dm_per_head缺少2080年数据！")
+            _log_info(f"[S3_2 DEBUG] dm_per_head is missing year 2080 data.")
 
     if dm_per_head.empty or crop_share.empty or dm_conversion.empty:
-        logger.error(f"[S3_2 ERROR]  参数数据为空: dm_per_head={dm_per_head.empty}, crop_share={crop_share.empty}, dm_conversion={dm_conversion.empty}")
+        logger.error(f"[S3_2 ERROR] Parameter data is empty: dm_per_head={dm_per_head.empty}, crop_share={crop_share.empty}, dm_conversion={dm_conversion.empty}")
         return empty
 
-    _log_info(f"[S3_2 DEBUG] merge前stock: {len(stock)} 行, dm_per_head: {len(dm_per_head)} 行")
+    _log_info(f"[S3_2 DEBUG] Pre-merge stock: {len(stock)} rows, dm_per_head: {len(dm_per_head)} rows")
     # Check species matching.
     stock_species = set(stock['species'].unique())
     dm_species = set(dm_per_head['species'].unique())
-    _log_info(f"[S3_2 DEBUG] stock中的species ({len(stock_species)}个): {sorted(list(stock_species))[:10]}")
-    _log_info(f"[S3_2 DEBUG] dm_per_head中的species ({len(dm_species)}个): {sorted(list(dm_species))[:10]}")
+    _log_info(f"[S3_2 DEBUG] Species in stock ({len(stock_species)}): {sorted(list(stock_species))[:10]}")
+    _log_info(f"[S3_2 DEBUG] Species in dm_per_head ({len(dm_species)}): {sorted(list(dm_species))[:10]}")
     overlap = stock_species & dm_species
-    _log_info(f"[S3_2 DEBUG] 交集species: {len(overlap)} 个")
+    _log_info(f"[S3_2 DEBUG] Overlapping species: {len(overlap)}")
     if len(overlap) == 0:
-        logger.error(f"[S3_2 ERROR]  stock和dm_per_head的species完全不匹配！")
-        logger.error(f"[S3_2 ERROR] stock示例: {list(stock_species)[:5]}")
-        logger.error(f"[S3_2 ERROR] dm_per_head示例: {list(dm_species)[:5]}")
+        logger.error(f"[S3_2 ERROR] Species in stock and dm_per_head do not overlap at all.")
+        logger.error(f"[S3_2 ERROR] stock sample: {list(stock_species)[:5]}")
+        logger.error(f"[S3_2 ERROR] dm_per_head sample: {list(dm_species)[:5]}")
     
     stock = stock.merge(
         dm_per_head,
@@ -285,30 +294,30 @@ def build_feed_demand_from_stock(*,
         left_on=['species','m49_code','year'],
         right_on=['species','m49_code','year']
     )
-    _log_info(f"[S3_2 DEBUG] merge后: {len(stock)} 行")
+    _log_info(f"[S3_2 DEBUG] After merge: {len(stock)} rows")
     
     stock['kg_dm_per_head'] = pd.to_numeric(stock['kg_dm_per_head'], errors='coerce')
     kg_dm_na = stock['kg_dm_per_head'].isna().sum()
-    _log_info(f"[S3_2 DEBUG] kg_dm_per_head缺失: {kg_dm_na}/{len(stock)} 行")
+    _log_info(f"[S3_2 DEBUG] Missing kg_dm_per_head: {kg_dm_na}/{len(stock)} rows")
     
     # Trace DM-per-head matching for the USA.
     us_stock = stock[stock['country'] == 'United States of America']
     if not us_stock.empty:
         _log_info("\n" + "=" * 80, level=2)
-        _log_info(" [美国数据流] Step 5: DM per head参数匹配", level=2)
+        _log_info(" [US data flow] Step 5: DM per head parameter matching", level=2)
         _log_info("=" * 80, level=2)
-        _log_info(f"美国存栏数据: {len(us_stock)} 行", level=2)
+        _log_info(f"US stock data: {len(us_stock)} rows", level=2)
         us_sample = us_stock[['species', 'stock_head', 'kg_dm_per_head', 'year']].head(10)
         for _, row in us_sample.iterrows():
             dm_status = f"{row['kg_dm_per_head']:.1f}" if pd.notna(row['kg_dm_per_head']) else " NaN"
-            _log_info(f"  {row['species']:15s} | {row['stock_head']:>12,.0f} head | DM={dm_status:>8s} kg/head ({row['year']}年)", level=2)
+            _log_info(f"  {row['species']:15s} | {row['stock_head']:>12,.0f} head | DM={dm_status:>8s} kg/head (year {row['year']})", level=2)
     
     stock = stock.dropna(subset=['kg_dm_per_head'])
-    _log_info(f"[S3_2 DEBUG] dropna(kg_dm_per_head)后: {len(stock)} 行")
+    _log_info(f"[S3_2 DEBUG] After dropna(kg_dm_per_head): {len(stock)} rows")
     
     if stock.empty:
-        logger.error(f"[S3_2 ERROR]  merge dm_per_head后数据为空，提前返回！")
-        logger.error(f"[S3_2 ERROR] 可能原因：存栏的species/m49_code/year组合在dm_per_head中找不到匹配")
+        logger.error(f"[S3_2 ERROR] Data is empty after merging dm_per_head; returning early.")
+        logger.error(f"[S3_2 ERROR] Possible cause: stock species/m49_code/year keys not matched in dm_per_head")
         return empty
     # FeedEfficiency is a livestock dry-matter intensity multiplier.  Apply it
     # once to total DM before the grass/crop split.  The previous implementation
@@ -383,25 +392,25 @@ def build_feed_demand_from_stock(*,
         )['feed_t'].sum()
 
     grass_req = stock.groupby(['country','iso3','m49_code','year'], as_index=False)['grass_dm_kg'].sum()
-    _log_info(f"[S3_2 DEBUG] 草地DM需求聚合完成: {len(grass_req)}行, 年份范围: {grass_req['year'].min()}-{grass_req['year'].max()}")
+    _log_info(f"[S3_2 DEBUG] Grassland DM demand aggregated: {len(grass_req)} rows, years: {grass_req['year'].min()}-{grass_req['year'].max()}")
     
     # Trace grassland DM demand for the USA.
     us_grass = grass_req[grass_req['country'] == 'United States of America']
     if not us_grass.empty:
         _log_info("\n" + "=" * 80, level=2)
-        _log_info(" [美国数据流] Step 6: 草地DM需求计算", level=2)
+        _log_info(" [US data flow] Step 6: grassland DM demand calculation", level=2)
         _log_info("=" * 80, level=2)
         for _, row in us_grass.iterrows():
-            _log_info(f"  {row['year']}年: 草地DM需求 = {row['grass_dm_kg']:>15,.0f} kg", level=2)
+            _log_info(f"  Year {row['year']}: grassland DM demand = {row['grass_dm_kg']:>15,.0f} kg", level=2)
     
     grass_req = grass_req.merge(pasture_yield, how='left', on='m49_code')
     
     # Check pasture_yield matching.
     missing_yield = grass_req['pasture_yield_kg_per_ha'].isna().sum()
     if missing_yield > 0:
-        logger.warning(f"[S3_2 WARN]  {missing_yield}/{len(grass_req)}行缺失pasture_yield数据！")
+        logger.warning(f"[S3_2 WARN] {missing_yield}/{len(grass_req)} rows missing pasture_yield data.")
         missing_countries = grass_req[grass_req['pasture_yield_kg_per_ha'].isna()]['country'].unique()
-        logger.warning(f"[S3_2 WARN] 缺失yield的国家样例: {list(missing_countries)[:10]}")
+        logger.warning(f"[S3_2 WARN] Sample countries missing yield: {list(missing_countries)[:10]}")
     
     grass_req['grass_tdm'] = grass_req['grass_dm_kg'] / 1000.0
     grass_req['grass_area_need_ha'] = grass_req['grass_dm_kg'] / grass_req['pasture_yield_kg_per_ha'].replace(0, np.nan)
@@ -409,32 +418,32 @@ def build_feed_demand_from_stock(*,
     # Check calculated areas.
     area_na_count = grass_req['grass_area_need_ha'].isna().sum()
     if area_na_count > 0:
-        logger.warning(f"[S3_2 WARN]  {area_na_count}/{len(grass_req)}行的grass_area_need_ha为NaN（可能pasture_yield=0或NaN）")
+        logger.warning(f"[S3_2 WARN] {area_na_count}/{len(grass_req)} rows have NaN grass_area_need_ha (pasture_yield may be 0 or NaN)")
     
     # Trace grassland area demand for the USA.
     us_grass_area = grass_req[grass_req['country'] == 'United States of America']
     if not us_grass_area.empty:
         _log_info("\n" + "=" * 80, level=2)
-        _log_info(" [美国数据流] Step 7: 草地面积需求计算 (DM ÷ yield)", level=2)
+        _log_info(" [US data flow] Step 7: grassland area demand calculation (DM / yield)", level=2)
         _log_info("=" * 80, level=2)
         for _, row in us_grass_area.iterrows():
             yield_val = row['pasture_yield_kg_per_ha']
             area_val = row['grass_area_need_ha']
             yield_str = f"{yield_val:,.0f}" if pd.notna(yield_val) else "NaN"
             area_str = f"{area_val:,.0f}" if pd.notna(area_val) else " NaN"
-            _log_info(f"  {row['year']}年: 草地单产={yield_str:>10s} kg/ha | 面积需求={area_str:>15s} ha", level=2)
+            _log_info(f"  Year {row['year']}: pasture yield={yield_str:>10s} kg/ha | area demand={area_str:>15s} ha", level=2)
     
     # Preserve M49_Country_Code by renaming m49_code to the standard column.
     grass_req['M49_Country_Code'] = grass_req['m49_code']
     grass_requirement = grass_req[['M49_Country_Code','country','iso3','year','grass_tdm','grass_area_need_ha']].copy()
     
-    _log_info(f"[S3_2 DEBUG]  grass_requirement生成完成: {len(grass_requirement)}行")
+    _log_info(f"[S3_2 DEBUG] grass_requirement generated: {len(grass_requirement)} rows")
     for yr in [2020, 2080]:
         yr_data = grass_requirement[grass_requirement['year'] == yr]
         if not yr_data.empty:
             total_area = yr_data['grass_area_need_ha'].sum()
             valid_area = yr_data['grass_area_need_ha'].notna().sum()
-            _log_info(f"[S3_2 DEBUG]   {yr}年: {len(yr_data)}行, 有效面积数据: {valid_area}行, 总面积: {total_area:,.0f} ha")
+            _log_info(f"[S3_2 DEBUG]   Year {yr}: {len(yr_data)} rows, valid area rows: {valid_area}, total area: {total_area:,.0f} ha")
 
     species_dm_detail = stock[['country','iso3','m49_code','year','commodity','species',
                                'stock_head','kg_dm_per_head','feed_efficiency_multiplier',
@@ -486,7 +495,7 @@ def _load_total_dm_per_head(xlsx_path: str, years: List[int], *, scheme: Optiona
         df.columns = [str(c).strip() for c in df.columns]
         required = {'Species','M49_Country_Code'}
         if not required.issubset(set(df.columns)):
-            raise KeyError("total_kgDM_per_head_GLEAM 表需包含新结构列: Species/M49_Country_Code/Yxxxx...")
+            raise KeyError("total_kgDM_per_head_GLEAM table requires columns: Species/M49_Country_Code/Yxxxx...")
         year_cols = [c for c in df.columns if isinstance(c, str) and c.startswith('Y') and c[1:].isdigit()]
         frames = []
         for col in year_cols:
@@ -511,7 +520,7 @@ def _load_total_dm_per_head(xlsx_path: str, years: List[int], *, scheme: Optiona
     df.columns = [str(c).strip() for c in df.columns]
     required = {'Species','M49_Country_Code','year','total_kgDM_per_head'}
     if not required.issubset(set(df.columns)):
-        raise KeyError("total_kgDM_per_head_IPCC 表需包含新结构列: Species/M49_Country_Code/year/total_kgDM_per_head")
+        raise KeyError("total_kgDM_per_head_IPCC table requires columns: Species/M49_Country_Code/year/total_kgDM_per_head")
     df['m49_code'] = _normalize_m49(df['M49_Country_Code'])
     df['year'] = pd.to_numeric(df['year'], errors='coerce').astype('Int64')
     df = df[df['year'].isin(years)]

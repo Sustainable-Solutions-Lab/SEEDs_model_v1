@@ -31,7 +31,7 @@ Optional external drivers
 -----------
 - coarse_transitions_df: iso3, year, and coarse transition columns in ha,
   supporting forest_to_cropland, forest_to_pasture, cropland_to_forest, pasture_to_forest,
-  `grassland_to_cropland`, `cropland_to_grassland`, `cropland_to_othernat`, `pasture_to_othernat`。
+  `grassland_to_cropland`, `cropland_to_grassland`, `cropland_to_othernat`, `pasture_to_othernat`.
   allocated within each country by source area (e.g. forest=primf+secdf), then converted to fine from-to combinations.
 - roundwood_supply_df: iso3, year, roundwood_m3 in m3/year; converted to tC and allocated by forest area.
 
@@ -55,6 +55,7 @@ Performance and memory
 
 """
 from __future__ import annotations
+from config_paths import get_data_path
 import os
 import re
 from typing import Optional, List, Tuple, Dict, Any
@@ -106,7 +107,7 @@ def load_params_from_excel(path: str) -> dict:
     - constants: param, value, unit, source, notes; only param and value are required.
 
     Returned dictionary keys:
-    - 'cveg', 'csoil'：dict[str,float]
+    - 'cveg', 'csoil': dict[str,float]
     - 'tau_veg', 'tau_soil'
     - 'hl_HWP': {'short','medium','long'}
     - 'alloc_HWP': {'short','medium','long'}
@@ -117,9 +118,9 @@ def load_params_from_excel(path: str) -> dict:
     """
     import os
     if not path:
-        path = os.path.join(get_src_base(), "LUCE_parameter.xlsx")
+        path = get_data_path('luc_param_xlsx')
     if not os.path.exists(path):
-        print(f"[WARN] 参数文件不存在: {path}，使用默认参数")
+        print(f"[WARN] Parameter file does not exist: {path}; using default parameters")
         return {
             'cveg': {'forest': 150.0, 'cropland': 5.0, 'pasture': 10.0},
             'csoil': {'forest': 80.0, 'cropland': 50.0, 'pasture': 70.0},
@@ -263,6 +264,9 @@ def _build_csoil_lookup(csoil_df: pd.DataFrame) -> Dict[str, Dict[Tuple[str, str
     if missing:
         raise KeyError(f"csoil sheet missing columns: {sorted(missing)}")
     lookup = {'forest': {}, 'cropland': {}, 'pasture': {}}
+    # Undisturbed natural-cover soil uses the workbook's climate/soil SOC reference.
+    if 'SOCref_tC_ha_0_30cm' in csoil_df:
+        lookup['othernat'] = {}
     for _, row in csoil_df.iterrows():
         land = _norm_key(row.get('land_type'))
         if land in ('pasture', 'grassland'):
@@ -281,6 +285,13 @@ def _build_csoil_lookup(csoil_df: pd.DataFrame) -> Dict[str, Dict[Tuple[str, str
         if key in lookup[land] and lookup[land][key] != value:
             raise ValueError(f"Duplicate csoil key with different values: {land} {key}")
         lookup[land][key] = value
+        if 'othernat' in lookup:
+            reference = float(row['SOCref_tC_ha_0_30cm'])
+            if not np.isfinite(reference) or reference < 0:
+                raise ValueError(f'Missing natural-cover SOC reference for {key}')
+            if key in lookup['othernat'] and lookup['othernat'][key] != reference:
+                raise ValueError(f'Inconsistent natural-cover SOC reference for {key}')
+            lookup['othernat'][key] = reference
     for key in ('forest', 'cropland', 'pasture'):
         if not lookup[key]:
             raise ValueError(f"csoil lookup for {key} is empty")
@@ -289,7 +300,7 @@ def _build_csoil_lookup(csoil_df: pd.DataFrame) -> Dict[str, Dict[Tuple[str, str
 
 def _load_dict_v3_region(dict_v3_path: Optional[str]) -> pd.DataFrame:
     if not dict_v3_path:
-        dict_v3_path = os.path.join(get_src_base(), "dict_v3.xlsx")
+        dict_v3_path = get_data_path('dict_v3_path')
     if not os.path.exists(dict_v3_path):
         raise FileNotFoundError(f"dict_v3.xlsx not found: {dict_v3_path}")
     usecols = [
@@ -430,6 +441,8 @@ def _build_country_luc_values(
                 'cropland': _lookup_csoil_value(csoil_lookup, 'cropland', attrs, m49),
                 'pasture': _lookup_csoil_value(csoil_lookup, 'pasture', attrs, m49),
             }
+            if csoil_lookup.get('othernat'):
+                csoil_by_m49[m49]['othernat'] = _lookup_csoil_value(csoil_lookup, 'othernat', attrs, m49)
         except KeyError as exc:
             _log_to_model(
                 "[LUC PARAM MISSING] "
@@ -546,7 +559,7 @@ def _build_iso_mask(mask_ds: xr.Dataset) -> xr.DataArray:
     id_array = np.nan_to_num(id_array, nan=0.0)
     id_int = id_array.astype(np.int64)
     try:
-        region_df = pd.read_excel(os.path.join(get_src_base(), 'dict_v3.xlsx'), 'region')
+        region_df = pd.read_excel(get_data_path('dict_v3_path'), 'region')
         region_df.columns = [str(c).strip() for c in region_df.columns]
         region_df = region_df[['Region_maskID', 'ISO3 Code']].dropna()
         region_df['Region_maskID'] = pd.to_numeric(region_df['Region_maskID'], errors='coerce').astype('Int64')
@@ -595,6 +608,7 @@ _COARSE_TO_FINE = {
     # Afforestation/reforestation: nonforest -> secdf, following secondary-forest conventions.
     'cropland_to_forest': {'from': ['crop', 'c3ann', 'c3per', 'c4ann', 'c4per', 'crop'], 'to': ['secdf']},
     'pasture_to_forest':  {'from': ['pastr', 'range'], 'to': ['secdf']},
+    'nonforest_to_forest': {'from': ['primn', 'secdn'], 'to': ['secdf']},
     'grassland_to_cropland': {'from': ['pastr', 'range'], 'to': ['crop', 'c3ann', 'c3per', 'c4ann', 'c4per', 'crop']},
     'cropland_to_grassland': {'from': ['crop', 'c3ann', 'c3per', 'c4ann', 'c4per', 'crop'], 'to': ['pastr']},
     'cropland_to_othernat': {'from': ['crop', 'c3ann', 'c3per', 'c4ann', 'c4per', 'crop'], 'to': ['secdn']},
@@ -777,17 +791,17 @@ def _to_year_lat_lon(arr: xr.DataArray, allow_year: bool = True) -> np.ndarray:
             target.append(axis)
             break
     if allow_year and 'year' not in dims:
-        raise ValueError("DataArray 缺少 year 维度")
+        raise ValueError("DataArray is missing 'year' dimension")
     if len(target) < (3 if allow_year else 2):
-        raise ValueError(f"DataArray 缺少 lat/lon 维度: {dims}")
+        raise ValueError(f"DataArray is missing lat/lon dimensions: {dims}")
     arr_t = arr.transpose(*target)
     data = np.asarray(arr_t.values)
     if allow_year:
         if data.ndim != 3:
-            raise ValueError("期望三维数组 (year, lat, lon)")
+            raise ValueError("Expected 3D array (year, lat, lon)")
     else:
         if data.ndim != 2:
-            raise ValueError("期望二维数组 (lat, lon)")
+            raise ValueError("Expected 2D array (lat, lon)")
     return data
 
 
@@ -1030,6 +1044,7 @@ def run_luc_bookkeeping(
                 for col in [
                     'forest_to_cropland', 'forest_to_pasture',
                     'cropland_to_forest', 'pasture_to_forest',
+                    'nonforest_to_forest',
                     'grassland_to_cropland', 'cropland_to_grassland',
                     'cropland_to_othernat', 'pasture_to_othernat',
                 ]:
@@ -1141,6 +1156,8 @@ def run_luc_emissions_future(
     shift_area_mode: Optional[str] = None,
     use_exponential_response: bool = True,
     report_years: Optional[list] = None,
+    response_config: Optional[Dict[str, Any]] = None,
+    historical_wood_harvest_ef_basis: str = 'gross_emissions',
 ) -> Dict[str, pd.DataFrame]:
     """
     Calculate LUC emissions only for future years (>2020), using either:
@@ -1167,14 +1184,63 @@ def run_luc_emissions_future(
         Path to dict_v3.xlsx.
     historical_wood_harvest_ef : dict, optional
         Historical wood-harvest emission factors: {M49_Country_Code: kt_CO2_per_m3}.
+    historical_wood_harvest_ef_basis : str
+        gross_emissions by default; signed_net_bookkeeping explicitly preserves
+        a source-qualified historical net Q * EF proxy, including negative fluxes.
     historical_forest_sink_ef : dict, optional
         Historical forest sink factors: {M49_Country_Code: kt_CO2_per_ha_per_yr}.
     shift_area_mode : str, optional
         Shifting cultivation area mode: 'abs' (total area) or 'delta_pos' (positive delta only).
     use_exponential_response : bool
         Whether to use exponential response; default True.
+    response_config : dict, optional
+        Explicit vegetation/soil cohort response profile. When supplied, its
+        kernels and timing replace the legacy land-transition response. None
+        retains the old branch. Additional annual/balance diagnostics use t C;
+        standard emissions retain kt CO2. Historical background and existing
+        forest accounting remain separate. Workbook tau values still define
+        the unchanged legacy shifting-input amplitude where shifting is enabled.
     """
+    # response_config=None reproduces the previous transition-response branch.
+    # An explicit profile selects dated transition and HWP cohorts.
+    # Existing-forest/background accounting remains separate. Carbon audits use t C.
     params = load_params_from_excel(param_excel)
+    response_diagnostics = {} if response_config is None else {
+        'carbon_response_annual': pd.DataFrame(),
+        'carbon_response_balances': pd.DataFrame(),
+        'carbon_response_metadata': pd.DataFrame(),
+    }
+    hwp_response_diagnostics = {} if response_config is None else {
+        'hwp_response_annual': pd.DataFrame(),
+        'hwp_response_balances': pd.DataFrame(),
+        'hwp_response_metadata': pd.DataFrame(),
+    }
+
+    if response_config is not None:
+        from luc_response_config import validate_response_config
+        from luc_conversion_schedule import integer_year
+        validate_response_config(
+            response_config, params=params,
+            require_hwp=roundwood_change_df is not None and not roundwood_change_df.empty,
+        )
+        years = [] if years is None else [integer_year(y, 'calculation year') for y in years]
+        if report_years is not None:
+            report_years = [integer_year(y, 'report year') for y in report_years]
+        # Validate before astype(int) or historical filtering can truncate/drop
+        # malformed dates. No annual activity is inferred by this validation.
+        for label, frame in (('land', luc_area_df), ('roundwood', roundwood_change_df),
+                             ('forest', forest_area_df)):
+            if frame is None or frame.empty:
+                continue
+            year_columns = [c for c in frame if str(c).strip().lower() == 'year']
+            if not year_columns and label == 'land':
+                year_columns = [c for c in frame if 'year' in str(c).lower()]
+            if len(year_columns) != 1:
+                raise ValueError(f'{label} inputs require one unambiguous year column')
+            supplied = [integer_year(y, f'{label} year') for y in frame[year_columns[0]]]
+            if any(y > 2020 and (not years or y > max(years)) for y in supplied):
+                raise ValueError(f'{label} input year is outside calculation years')
+
     report_year_set = None
     if report_years is not None:
         try:
@@ -1191,18 +1257,34 @@ def run_luc_emissions_future(
             return False
     
     # Load exponential-response parameters from constants.
-    tau_veg = params.get('tau_veg', 20.0)     # Vegetation carbon response timescale in years
-    tau_soil = params.get('tau_soil', 20.0)   # Soil carbon response timescale in years
+    checked_timescales = {}
+    for name in ('tau_veg', 'tau_soil'):
+        try:
+            value = float(params.get(name, 20.0))
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"LUC parameter {name} must be finite and positive") from exc
+        if not np.isfinite(value) or value <= 0:
+            raise ValueError(f"LUC parameter {name} must be finite and positive")
+        checked_timescales[name] = value
+    tau_veg = checked_timescales['tau_veg']
+    tau_soil = checked_timescales['tau_soil']
     
     # Calculate annual exponential response coefficients.
     # a = 1 - exp(-1/tau): annual fraction of adjustment toward equilibrium.
     a_veg = 1.0 - np.exp(-1.0 / tau_veg) if use_exponential_response else 1.0
     a_soil = 1.0 - np.exp(-1.0 / tau_soil) if use_exponential_response else 1.0
     
-    print(f"[LUC] 使用{'指数响应' if use_exponential_response else '即时转换'}模型")
-    if use_exponential_response:
-        print(f"[LUC]   tau_veg={tau_veg:.1f}年 ?? a_veg={a_veg:.4f}")
-        print(f"[LUC]   tau_soil={tau_soil:.1f}年 ?? a_soil={a_soil:.4f}")
+    if response_config is None:
+        print(f"[LUC] Using {'exponential response' if use_exponential_response else 'instantaneous transition'} model")
+        if use_exponential_response:
+            print(f"[LUC]   tau_veg={tau_veg:.1f} yr -> a_veg={a_veg:.4f}")
+            print(f"[LUC]   tau_soil={tau_soil:.1f} yr -> a_soil={a_soil:.4f}")
+    else:
+        response_kinds = {pool: spec.get('kind') for pool, spec in response_config.get('pools', {}).items()}
+        print(f"[LUC] cohort profile={response_config.get('profile_id')}; "
+              f"timing={response_config.get('timing')}; default pool responses={response_kinds}")
+        print("[LUC] workbook tau values remain the legacy shifting-amplitude inputs; "
+              "transition kernels use the explicit profile and any transition overrides")
     
     # HWP pool parameters
     hl_HWP = params.get('hl_HWP', {'short': 2.0, 'medium': 25.0, 'long': 35.0})
@@ -1212,10 +1294,10 @@ def run_luc_emissions_future(
     # HWP decay rate: k = ln(2) / half-life.
     k_HWP = {k: LN2 / hl for k, hl in hl_HWP.items()}
     
-    print(f"[LUC] HWP池参数:")
-    print(f"[LUC]   半衰期: short={hl_HWP['short']:.0f}yr, medium={hl_HWP['medium']:.0f}yr, long={hl_HWP['long']:.0f}yr")
-    print(f"[LUC]   分配: short={alloc_HWP['short']:.1%}, medium={alloc_HWP['medium']:.1%}, long={alloc_HWP['long']:.1%}")
-    print(f"[LUC]   frac_HWP={frac_HWP:.1%} (进入HWP的碳比例)")
+    print(f"[LUC] HWP pool parameters:")
+    print(f"[LUC]   Half-lives: short={hl_HWP['short']:.0f}yr, medium={hl_HWP['medium']:.0f}yr, long={hl_HWP['long']:.0f}yr")
+    print(f"[LUC]   Allocation: short={alloc_HWP['short']:.1%}, medium={alloc_HWP['medium']:.1%}, long={alloc_HWP['long']:.1%}")
+    print(f"[LUC]   frac_HWP={frac_HWP:.1%} (carbon fraction entering HWP)")
 
     # Shifting cultivation parameters, using the bookkeeping exponential-response logic
     enable_shift = int(params.get('enable_shift', 1)) == 1
@@ -1223,7 +1305,7 @@ def run_luc_emissions_future(
     harvest_intensity = float(params.get('harvest_intensity', 1.0))
     shift_area_mode = (shift_area_mode or 'abs').strip().lower()
     if shift_area_mode not in {'abs', 'delta_pos'}:
-        _log_to_model(f"[LUC SHIFT] 未识别 shift_area_mode={shift_area_mode!r}，回退为 'abs'")
+        _log_to_model(f"[LUC SHIFT] Unrecognized shift_area_mode={shift_area_mode!r}; falling back to 'abs'")
         shift_area_mode = 'abs'
     if use_exponential_response and tau_shift > 0:
         shift_veg_frac = 1.0 - np.exp(-tau_shift / max(tau_veg, 1e-6))
@@ -1239,7 +1321,7 @@ def run_luc_emissions_future(
         'Boreal': params.get('forest_c_sink_rate_Boreal', -0.8),
     }
     default_sink_rate = params.get('forest_c_sink_rate_Average', -2.5)
-    print(f"[LUC] 森林碳汇速率 (tC/ha/yr): Tropical={forest_sink_rates['Tropical']}, "
+    print(f"[LUC] Forest sink rates (tC/ha/yr): Tropical={forest_sink_rates['Tropical']}, "
           f"Temperate={forest_sink_rates['Temperate']}, Boreal={forest_sink_rates['Boreal']}, "
           f"Default={default_sink_rate}")
     
@@ -1251,7 +1333,7 @@ def run_luc_emissions_future(
     if not years:
         return {'future': pd.DataFrame(columns=[
             'M49_Country_Code', 'Region_label_new', 'year', 'Process', 'GHG', 'value'
-        ])}
+        ]), **response_diagnostics, **hwp_response_diagnostics}
     
     # Load country-M49 and forest-type mappings.
     m49_to_iso3 = {}
@@ -1289,17 +1371,21 @@ def run_luc_emissions_future(
         if 'M49_Country_Code' not in df_luc.columns:
             # Try other country columns.
             country_col = next((c for c in df_luc.columns if 'country' in c.lower()), None)
+            if country_col is None and response_config is not None and 'iso3' in df_luc:
+                country_col = 'iso3'
             if country_col:
                 # Assume ISO3 and attempt mapping to M49.
                 df_luc['M49_Country_Code'] = df_luc[country_col].apply(
                     lambda x: iso3_to_m49.get(str(x).strip(), str(x).strip())
                 )
             else:
-                print("[WARN] luc_area_df中无法识别国家标识")
+                print("[WARN] Unable to identify country identifier in luc_area_df")
                 df_luc['M49_Country_Code'] = 'UNK'
         
         # Ensure standardized M49_Country_Code strings.
         df_luc['M49_Country_Code'] = df_luc['M49_Country_Code'].apply(normalize_m49)
+        if response_config is not None and not df_luc['M49_Country_Code'].str.fullmatch(r"'\d{3}").all():
+            raise ValueError('Land inputs require valid M49 codes or mapped ISO3 countries')
         
         # Filter years.
         df_luc = df_luc[df_luc['year'].astype(int) > 2020]
@@ -1310,7 +1396,7 @@ def run_luc_emissions_future(
         )
         
         # Print input statistics.
-        print(f"[LUC DEBUG] 未来年份LUC面积变化数据: {len(df_luc)} 行")
+        print(f"[LUC DEBUG] Future LUC area change data: {len(df_luc)} rows")
         # Remove d_ prefixes from column names if present.
         rename_map = {}
         if 'd_cropland_ha' in df_luc.columns and 'cropland_ha' not in df_luc.columns:
@@ -1322,7 +1408,7 @@ def run_luc_emissions_future(
         
         if rename_map:
             df_luc = df_luc.rename(columns=rename_map)
-            print(f"[LUC DEBUG] 列名标准化: {rename_map}")
+            print(f"[LUC DEBUG] Standardized column names: {rename_map}")
 
         if enable_shift and tau_shift > 0 and shift_area_mode == 'abs':
             shift_abs_cols = {
@@ -1331,10 +1417,10 @@ def run_luc_emissions_future(
                 'pasture_abs_ha', 'pasture_area_ha'
             }
             if not any(col in df_luc.columns for col in shift_abs_cols):
-                _log_to_model("[LUC SHIFT] enable_shift=1 但未提供绝对面积列（cropland_abs_ha/grassland_abs_ha），shifting项将跳过")
+                _log_to_model("[LUC SHIFT] enable_shift=1 but absolute area columns (cropland_abs_ha/grassland_abs_ha) are missing; skipping shifting cultivation")
         
         if not df_luc.empty:
-            print(f"[LUC DEBUG] 列名: {list(df_luc.columns)}")
+            print(f"[LUC DEBUG] Columns: {list(df_luc.columns)}")
             for yr in df_luc['year'].unique():
                 if not _should_report_year(yr):
                     continue
@@ -1342,9 +1428,39 @@ def run_luc_emissions_future(
                 d_crop_sum = yr_data['cropland_ha'].sum() if 'cropland_ha' in yr_data.columns else 0
                 d_grass_sum = yr_data['grassland_ha'].sum() if 'grassland_ha' in yr_data.columns else 0
                 d_forest_sum = yr_data['forest_ha'].sum() if 'forest_ha' in yr_data.columns else 0
-                print(f"[LUC DEBUG] {yr}年全球汇总: d_cropland={d_crop_sum:,.0f} ha, d_grassland={d_grass_sum:,.0f} ha, d_forest={d_forest_sum:,.0f} ha")
+                print(f"[LUC DEBUG] Year {yr} global summary: d_cropland={d_crop_sum:,.0f} ha, d_grassland={d_grass_sum:,.0f} ha, d_forest={d_forest_sum:,.0f} ha")
         
-        if not df_luc.empty:
+        if not df_luc.empty and response_config is not None:
+            from luc_response_adapter import run_transition_response
+            cveg_lookup = params.get('cveg_lookup')
+            csoil_lookup = params.get('csoil_lookup')
+            if not cveg_lookup or not csoil_lookup:
+                raise ValueError("LUCE_parameter.xlsx missing cveg/csoil lookup data")
+            m49_list = sorted({str(x).strip() for x in df_luc['M49_Country_Code'].unique() if str(x).strip()})
+            cveg_by_m49, csoil_by_m49 = _build_country_luc_values(
+                m49_list, cveg_lookup, csoil_lookup, m49_attrs
+            )
+            cohort_result = run_transition_response(
+                df_luc, cveg_by_m49=cveg_by_m49, csoil_by_m49=csoil_by_m49,
+                params=params, years=years, response_config=response_config,
+                enable_shift=enable_shift, tau_shift=tau_shift,
+                harvest_intensity=harvest_intensity, shift_area_mode=shift_area_mode,
+                shift_veg_frac=shift_veg_frac, shift_soil_frac=shift_soil_frac,
+            )
+            records.extend(cohort_result['emissions'].to_dict('records'))
+            response_diagnostics = {
+                key: cohort_result[key] for key in (
+                    'carbon_response_annual', 'carbon_response_balances',
+                    'carbon_response_metadata',
+                )
+            }
+            _log_to_model(
+                "[LUC COHORT RESPONSE] "
+                f"profile={response_config['profile_id']}; timing={response_config['timing']}; "
+                "diagnostics=t C; standard emissions=kt CO2; HWP diagnostics reported separately"
+            )
+
+        if not df_luc.empty and response_config is None:
             # Summarize input data.
             emis_debug_stats = {}
 
@@ -1394,7 +1510,7 @@ def run_luc_emissions_future(
             years_in_data = sorted(df_luc['year'].unique())
             
             # Initialize annual logging statistics.
-            _log_to_model(f"\n[LUC诊断] 开始处理 {len(years_in_data)} 个年份: {years_in_data}")
+            _log_to_model(f"\n[LUC diag] Processing {len(years_in_data)} years: {years_in_data}")
             
             for year_val in years_in_data:
                 year_data = df_luc[df_luc['year'] == year_val]
@@ -1466,7 +1582,7 @@ def run_luc_emissions_future(
                     
                     # Print grassland changes for the USA (M49='840') as an example.
                     if m49 in ['840', "'840"] and _should_report_year(year_val):
-                        print(f"[LUC FUTURE DEBUG] {year_val}年 U.S. (M49={m49}): d_cropland={d_cropland:,.0f}, d_pasture={d_pasture:,.0f}, d_forest={d_forest:,.0f} ha")
+                        print(f"[LUC FUTURE DEBUG] Year {year_val} U.S. (M49={m49}): d_cropland={d_cropland:,.0f}, d_pasture={d_pasture:,.0f}, d_forest={d_forest:,.0f} ha")
                     
                     pool = get_pool(m49)
                     cveg_vals = cveg_by_m49.get(m49)
@@ -1784,7 +1900,7 @@ def run_luc_emissions_future(
             
             # Write detailed annual statistics to model.log.
             _log_to_model("\n" + "="*100)
-            _log_to_model("[De/Reforestation_crop 诊断报告] 年度排放与碳库状态")
+            _log_to_model("[De/Reforestation_crop diagnostic report] Annual emissions and carbon pool state")
             _log_to_model("="*100)
             
             for yr, stats in sorted(emis_debug_stats.items()):
@@ -1813,24 +1929,24 @@ def run_luc_emissions_future(
                 emit_veg_grass_to_crop = stats.get('emit_veg_grass_to_crop', 0)
                 emit_soil_grass_to_crop = stats.get('emit_soil_grass_to_crop', 0)
                 
-                _log_to_model(f"\n[{yr}年] 国家数={stats['count']}")
-                _log_to_model(f"  面积变化(全球汇总):")
-                _log_to_model(f"    耕地: {stats['d_cropland_sum']:>15,.0f} ha")
-                _log_to_model(f"    草地: {d_pasture:>15,.0f} ha")
-                _log_to_model(f"    森林: {stats['d_forest_sum']:>15,.0f} ha")
-                _log_to_model(f"  碳库状态(待释放/吸收, kt CO2):")
-                _log_to_model(f"    Crop-植被池: {pool_veg_crop:>12,.0f}  |  Crop-土壤池: {pool_soil_crop:>12,.0f}")
-                _log_to_model(f"    Pasture-植被池: {pool_veg_pasture:>12,.0f}  |  Pasture-土壤池: {pool_soil_pasture:>12,.0f}")
-                _log_to_model(f"  本年排放组分(kt CO2):")
-                _log_to_model(f"    Crop-植被排放: {emit_veg_crop:>12,.0f}  |  Crop-土壤排放: {emit_soil_crop:>12,.0f}")
-                _log_to_model(f"    Pasture-植被排放: {emit_veg_pasture:>12,.0f}  |  Pasture-土壤排放: {emit_soil_pasture:>12,.0f}")
-                _log_to_model(f"  总排放(kt CO2):")
+                _log_to_model(f"\n[Year {yr}] Countries={stats['count']}")
+                _log_to_model(f"  Area change (global total):")
+                _log_to_model(f"    Cropland: {stats['d_cropland_sum']:>15,.0f} ha")
+                _log_to_model(f"    Grassland: {d_pasture:>15,.0f} ha")
+                _log_to_model(f"    Forest: {stats['d_forest_sum']:>15,.0f} ha")
+                _log_to_model(f"  Carbon pool state (pending release/uptake, kt CO2):")
+                _log_to_model(f"    Crop-veg pool: {pool_veg_crop:>12,.0f}  |  Crop-soil pool: {pool_soil_crop:>12,.0f}")
+                _log_to_model(f"    Pasture-veg pool: {pool_veg_pasture:>12,.0f}  |  Pasture-soil pool: {pool_soil_pasture:>12,.0f}")
+                _log_to_model(f"  Annual emission components (kt CO2):")
+                _log_to_model(f"    Crop-veg emissions: {emit_veg_crop:>12,.0f}  |  Crop-soil emissions: {emit_soil_crop:>12,.0f}")
+                _log_to_model(f"    Pasture-veg emissions: {emit_veg_pasture:>12,.0f}  |  Pasture-soil emissions: {emit_soil_pasture:>12,.0f}")
+                _log_to_model(f"  Total emissions (kt CO2):")
                 _log_to_model(f"    De/Reforestation_crop: {stats['emis_crop_sum']:>15,.0f}")
                 _log_to_model(f"    De/Reforestation_pasture: {emis_pasture:>15,.0f}")
                 _log_to_model(f"    Ag land abandonment_crop: {emis_abandonment_crop:>15,.0f}")
                 _log_to_model(f"    Ag land abandonment_pasture: {emis_abandonment_pasture:>15,.0f}")
                 _log_to_model(f"    Total incl. abandonment: {stats['emis_crop_sum'] + emis_pasture + emis_abandonment_crop + emis_abandonment_pasture:>15,.0f}")
-                _log_to_model(f"    合计: {stats['emis_crop_sum'] + emis_pasture:>15,.0f}")
+                _log_to_model(f"    Total: {stats['emis_crop_sum'] + emis_pasture:>15,.0f}")
             
             # Log remaining pool stocks and key indicators.
             if use_exponential_response:
@@ -1857,13 +1973,13 @@ def run_luc_emissions_future(
                 total_remaining_kt_co2 = (total_remaining_veg + total_remaining_soil) * TC2CO2 / 1000.0
                 
                 _log_to_model("\n" + "="*100)
-                _log_to_model("[碳库剩余状态] 指数响应模型累积效应")
+                _log_to_model("[Remaining carbon pool] Exponential response cumulative effect")
                 _log_to_model("="*100)
-                _log_to_model(f"  全球碳库剩余(待释放/吸收):")
-                _log_to_model(f"    植被池: {total_remaining_veg:>15,.0f} tC ({total_remaining_veg * TC2CO2 / 1000:>12,.0f} kt CO2)")
-                _log_to_model(f"    土壤池: {total_remaining_soil:>15,.0f} tC ({total_remaining_soil * TC2CO2 / 1000:>12,.0f} kt CO2)")
-                _log_to_model(f"    合计:   {total_remaining_veg + total_remaining_soil:>15,.0f} tC ({total_remaining_kt_co2:>12,.0f} kt CO2)")
-                _log_to_model(f"\n  说明: 碳库剩余表示尚未释放完的历史毁林碳，未来年份将继续释放")
+                _log_to_model(f"  Global remaining carbon pools (pending release/uptake):")
+                _log_to_model(f"    Veg pool:  {total_remaining_veg:>15,.0f} tC ({total_remaining_veg * TC2CO2 / 1000:>12,.0f} kt CO2)")
+                _log_to_model(f"    Soil pool: {total_remaining_soil:>15,.0f} tC ({total_remaining_soil * TC2CO2 / 1000:>12,.0f} kt CO2)")
+                _log_to_model(f"    Total:     {total_remaining_veg + total_remaining_soil:>15,.0f} tC ({total_remaining_kt_co2:>12,.0f} kt CO2)")
+                _log_to_model(f"\n  Note: remaining pool represents unreleased deforestation carbon that will continue emitting in future years")
             
             # Log internal carbon-pool response pathways.
             if False and len(emis_debug_stats) >= 2:
@@ -1877,21 +1993,21 @@ def run_luc_emissions_future(
                 if first_emis > 0:
                     ratio = last_emis / first_emis
                     _log_to_model("\n" + "="*100)
-                    _log_to_model("[内部碳池响应路径分析] De/Reforestation_crop（不含historical-background direct emissions）")
+                    _log_to_model("[Internal carbon-pool path analysis] De/Reforestation_crop (excluding historical-background direct emissions)")
                     _log_to_model("="*100)
-                    _log_to_model(f"  首个内部未来记账年({first_year}): {first_emis:>15,.0f} kt CO2")
-                    _log_to_model(f"  最后内部未来记账年({last_year}): {last_emis:>15,.0f} kt CO2")
-                    _log_to_model(f"  末年/首年比率: {ratio:>15.2f}x")
-                    _log_to_model(f"\n  解释:")
+                    _log_to_model(f"  First internal future accounting year ({first_year}): {first_emis:>15,.0f} kt CO2")
+                    _log_to_model(f"  Last internal future accounting year ({last_year}): {last_emis:>15,.0f} kt CO2")
+                    _log_to_model(f"  Last/first year ratio: {ratio:>15.2f}x")
+                    _log_to_model(f"\n  Interpretation:")
                     if ratio > 5:
-                        _log_to_model(f"    内部碳池响应显著增长! 可能原因:")
-                        _log_to_model(f"       1. 毁林速率加速（检查d_cropland面积变化趋势）")
-                        _log_to_model(f"       2. 碳库持续累积效应（指数响应模型特性）")
-                        _log_to_model(f"       3. 内部年度路径或碳池累积导致末年响应高；{first_year}不是基准年")
+                        _log_to_model(f"    Internal carbon-pool response increased markedly. Possible causes:")
+                        _log_to_model(f"       1. Accelerating deforestation rate (check d_cropland trend)")
+                        _log_to_model(f"       2. Ongoing carbon-pool accumulation (exponential response dynamics)")
+                        _log_to_model(f"       3. Internal annual path or pool buildup lifts terminal response; {first_year} is not the base year")
                     elif ratio > 2:
-                        _log_to_model(f"     排放增长在合理范围内（碳库累积效应）")
+                        _log_to_model(f"     Emissions growth is within a reasonable range (carbon-pool accumulation)")
                     else:
-                        _log_to_model(f"     排放基本稳定或减少")
+                        _log_to_model(f"     Emissions are broadly stable or declining")
             
             _log_to_model("\n" + "="*100)
     
@@ -1915,136 +2031,170 @@ def run_luc_emissions_future(
                     lambda x: iso3_to_m49.get(str(x).strip(), str(x).strip())
                 )
             else:
-                print("[WARN] roundwood_change_df中无法识别国家标识")
+                print("[WARN] Unable to identify country identifier in roundwood_change_df")
                 df_rw['M49_Country_Code'] = 'UNK'
         
         # Ensure standardized M49_Country_Code strings.
         df_rw['M49_Country_Code'] = df_rw['M49_Country_Code'].apply(normalize_m49)
+        if response_config is not None and not df_rw['M49_Country_Code'].str.fullmatch(r"'\d{3}").all():
+            raise ValueError('Roundwood inputs require valid M49 codes or mapped ISO3 countries')
         
         df_rw = df_rw[df_rw['year'].astype(int) > 2020]
         
         if not df_rw.empty:
-            # Wood-harvest parameters
-            rho = params.get('rho_wood', 0.5)       # tDM/m³
-            cf = params.get('cf_wood', 0.5)         # tC/tDM
-            pi_agb = params.get('pi_agb', 0.7)      # AGB share
-            
-            use_hist_ef = historical_wood_harvest_ef is not None and len(historical_wood_harvest_ef) > 0
-            if use_hist_ef:
-                print(f"[INFO] 使用历史排放因子计算未来Wood harvest (共{len(historical_wood_harvest_ef)}个国家)")
+            if response_config is not None:
+                from luc_hwp_response import simulate_hwp
+                if 'hwp_input_policy' not in response_config:
+                    raise ValueError('The cohort response profile requires an explicit hwp_input_policy')
+                hwp_hist_efs = {}
+                for country_key, factor in (historical_wood_harvest_ef or {}).items():
+                    normalized_key = normalize_m49(country_key)
+                    if normalized_key in hwp_hist_efs and hwp_hist_efs[normalized_key] != factor:
+                        raise ValueError(f'Conflicting historical wood EFs for {normalized_key}')
+                    hwp_hist_efs[normalized_key] = factor
+                hwp_response_result = simulate_hwp(
+                    df_rw,
+                    start_year=2021,
+                    end_year=max(years),
+                    timing=response_config['timing'],
+                    historical_efs=hwp_hist_efs,
+                    historical_ef_basis=historical_wood_harvest_ef_basis,
+                    params=params,
+                    missing_year_policy=response_config['hwp_input_policy'],
+                )
+                records.extend(hwp_response_result['records'])
+                hwp_response_annual = pd.DataFrame(hwp_response_result['annual'])
+                hwp_response_balances = pd.DataFrame(hwp_response_result['balances'])
+                hwp_response_metadata = pd.DataFrame([hwp_response_result['metadata']])
+                hwp_response_diagnostics.update({
+                    'hwp_response_annual': hwp_response_annual,
+                    'hwp_response_balances': hwp_response_balances,
+                    'hwp_response_metadata': hwp_response_metadata,
+                })
+                for warning in hwp_response_result['metadata']['warnings']:
+                    print(f'[LUC HWP] {warning}')
             else:
-                print(f"[INFO] 使用理论公式计算Wood harvest (rho={rho}, cf={cf}, pi_agb={pi_agb})")
+                # Wood-harvest parameters
+                rho = params.get('rho_wood', 0.5)       # tDM/m³
+                cf = params.get('cf_wood', 0.5)         # tC/tDM
+                pi_agb = params.get('pi_agb', 0.7)      # AGB share
             
-            print(f"[LUC] HWP池模型: frac_HWP={frac_HWP:.1%}进入产品池, {1-frac_HWP:.1%}即时排放")
+                use_hist_ef = historical_wood_harvest_ef is not None and len(historical_wood_harvest_ef) > 0
+                if use_hist_ef:
+                    print(f"[INFO] Computing future Wood harvest using historical EF ({len(historical_wood_harvest_ef)} countries)")
+                else:
+                    print(f"[INFO] Computing Wood harvest using theoretical formula (rho={rho}, cf={cf}, pi_agb={pi_agb})")
             
-            # Process years in order to accumulate HWP pool states.
-            years_in_rw = sorted(df_rw['year'].unique())
-            hwp_emit_total = 0.0
-            inst_emit_total = 0.0
+                print(f"[LUC] HWP pool model: frac_HWP={frac_HWP:.1%} to product pools, {1-frac_HWP:.1%} instantaneous release")
             
-            for year_val in years_in_rw:
-                year_data = df_rw[df_rw['year'] == year_val]
-                year_hwp_emit = 0.0
-                year_inst_emit = 0.0
+                # Process years in order to accumulate HWP pool states.
+                years_in_rw = sorted(df_rw['year'].unique())
+                hwp_emit_total = 0.0
+                inst_emit_total = 0.0
+            
+                for year_val in years_in_rw:
+                    year_data = df_rw[df_rw['year'] == year_val]
+                    year_hwp_emit = 0.0
+                    year_inst_emit = 0.0
                 
-                for _, row in year_data.iterrows():
-                    m49 = str(row['M49_Country_Code']).strip()
-                    roundwood_m3 = float(row.get('roundwood_m3', 0.0))
+                    for _, row in year_data.iterrows():
+                        m49 = str(row['M49_Country_Code']).strip()
+                        roundwood_m3 = float(row.get('roundwood_m3', 0.0))
                     
-                    if roundwood_m3 > 0:
-                        # Calculate emissions using one of two modes.
-                        if use_hist_ef and historical_wood_harvest_ef and m49 in historical_wood_harvest_ef:
-                            # Historical EF mode
-                            # Historical EF = historical emissions (kt CO2) / production (m3).
-                            # This factor already captures actual emissions patterns; no further HWP split is needed.
-                            # Future emissions = future production * EF.
-                            ef_kt_per_m3 = historical_wood_harvest_ef[m49]
-                            instant_emit_kt = roundwood_m3 * ef_kt_per_m3  # Result directly in kt CO2
-                            year_inst_emit += instant_emit_kt
-                            # Do not calculate HWP pools in historical EF mode; the factor already includes the full emissions pattern.
-                        else:
-                            # Theoretical formula mode
-                            # HWP pool partitioning is required.
-                            # Formula: m3 * tDM/m3 * tC/tDM * AGB share = tC.
-                            harvested_tc = roundwood_m3 * rho * cf * pi_agb
+                        if roundwood_m3 > 0:
+                            # Calculate emissions using one of two modes.
+                            if use_hist_ef and historical_wood_harvest_ef and m49 in historical_wood_harvest_ef:
+                                # Historical EF mode
+                                # Historical EF = historical emissions (kt CO2) / production (m3).
+                                # This factor already captures actual emissions patterns; no further HWP split is needed.
+                                # Future emissions = future production * EF.
+                                ef_kt_per_m3 = historical_wood_harvest_ef[m49]
+                                instant_emit_kt = roundwood_m3 * ef_kt_per_m3  # Result directly in kt CO2
+                                year_inst_emit += instant_emit_kt
+                                # Do not calculate HWP pools in historical EF mode; the factor already includes the full emissions pattern.
+                            else:
+                                # Theoretical formula mode
+                                # HWP pool partitioning is required.
+                                # Formula: m3 * tDM/m3 * tC/tDM * AGB share = tC.
+                                harvested_tc = roundwood_m3 * rho * cf * pi_agb
                             
-                            # Allocate part to HWP pools and emit the rest immediately.
-                            to_hwp_tc = harvested_tc * frac_HWP        # Carbon entering product pools
-                            instant_tc = harvested_tc * (1 - frac_HWP) # Carbon emitted immediately
+                                # Allocate part to HWP pools and emit the rest immediately.
+                                to_hwp_tc = harvested_tc * frac_HWP        # Carbon entering product pools
+                                instant_tc = harvested_tc * (1 - frac_HWP) # Carbon emitted immediately
                             
-                            # Allocate to_hwp_tc among the three pools.
-                            hwp_pool = get_hwp_pool(m49)
-                            for pool_name, alloc_ratio in alloc_HWP.items():
-                                hwp_pool[pool_name] += to_hwp_tc * alloc_ratio
+                                # Allocate to_hwp_tc among the three pools.
+                                hwp_pool = get_hwp_pool(m49)
+                                for pool_name, alloc_ratio in alloc_HWP.items():
+                                    hwp_pool[pool_name] += to_hwp_tc * alloc_ratio
                             
-                            # Immediate emissions: tC -> kt CO2.
-                            inst_emit_kt = instant_tc * TC2CO2 / 1000.0
-                            year_inst_emit += inst_emit_kt
+                                # Immediate emissions: tC -> kt CO2.
+                                inst_emit_kt = instant_tc * TC2CO2 / 1000.0
+                                year_inst_emit += inst_emit_kt
                 
-                # HWP decay emissions
-                # Decay all countries' HWP pools once per year.
-                # Include HWP emissions in Wood harvest, without a separate HWP decay process.
-                hwp_by_country = {}  # Store each country's HWP emissions.
-                for m49, hwp_pool in hwp_pools.items():
-                    hwp_emit_m49 = 0.0
-                    for pool_name in ['short', 'medium', 'long']:
-                        # Annual emissions = pool * (1 - exp(-k)).
-                        k = k_HWP[pool_name]
-                        pool_val = hwp_pool[pool_name]
-                        emit_tc = pool_val * (1 - np.exp(-k))
-                        hwp_pool[pool_name] -= emit_tc  # Update pool stocks.
-                        hwp_emit_m49 += emit_tc
+                    # HWP decay emissions
+                    # Decay all countries' HWP pools once per year.
+                    # Include HWP emissions in Wood harvest, without a separate HWP decay process.
+                    hwp_by_country = {}  # Store each country's HWP emissions.
+                    for m49, hwp_pool in hwp_pools.items():
+                        hwp_emit_m49 = 0.0
+                        for pool_name in ['short', 'medium', 'long']:
+                            # Annual emissions = pool * (1 - exp(-k)).
+                            k = k_HWP[pool_name]
+                            pool_val = hwp_pool[pool_name]
+                            emit_tc = pool_val * (1 - np.exp(-k))
+                            hwp_pool[pool_name] -= emit_tc  # Update pool stocks.
+                            hwp_emit_m49 += emit_tc
                     
-                    if hwp_emit_m49 > 0.001:  # tC
-                        hwp_emit_kt = hwp_emit_m49 * TC2CO2 / 1000.0  # kt CO2
-                        year_hwp_emit += hwp_emit_kt
-                        hwp_by_country[m49] = hwp_emit_kt  # Store temporarily for later merging into Wood harvest.
+                        if hwp_emit_m49 > 0.001:  # tC
+                            hwp_emit_kt = hwp_emit_m49 * TC2CO2 / 1000.0  # kt CO2
+                            year_hwp_emit += hwp_emit_kt
+                            hwp_by_country[m49] = hwp_emit_kt  # Store temporarily for later merging into Wood harvest.
                 
-                # Record Wood harvest as immediate emissions plus HWP emissions.
-                # First collect immediate emissions for all countries.
-                instant_by_country = {}
-                for _, row in year_data.iterrows():
-                    m49 = str(row['M49_Country_Code']).strip()
-                    roundwood_m3 = float(row.get('roundwood_m3', 0.0))
+                    # Record Wood harvest as immediate emissions plus HWP emissions.
+                    # First collect immediate emissions for all countries.
+                    instant_by_country = {}
+                    for _, row in year_data.iterrows():
+                        m49 = str(row['M49_Country_Code']).strip()
+                        roundwood_m3 = float(row.get('roundwood_m3', 0.0))
                     
-                    if roundwood_m3 > 0:
-                        # Calculate country emissions consistently with the logic above.
-                        if use_hist_ef and historical_wood_harvest_ef and m49 in historical_wood_harvest_ef:
-                            # Historical EF mode: calculate directly from the EF.
-                            ef_kt_per_m3 = historical_wood_harvest_ef[m49]
-                            instant_kt = roundwood_m3 * ef_kt_per_m3  # Result directly in kt CO2
-                        else:
-                            # Theoretical mode: split into HWP pools.
-                            harvested_tc = roundwood_m3 * rho * cf * pi_agb
-                            instant_kt = harvested_tc * (1 - frac_HWP) * TC2CO2 / 1000.0
+                        if roundwood_m3 > 0:
+                            # Calculate country emissions consistently with the logic above.
+                            if use_hist_ef and historical_wood_harvest_ef and m49 in historical_wood_harvest_ef:
+                                # Historical EF mode: calculate directly from the EF.
+                                ef_kt_per_m3 = historical_wood_harvest_ef[m49]
+                                instant_kt = roundwood_m3 * ef_kt_per_m3  # Result directly in kt CO2
+                            else:
+                                # Theoretical mode: split into HWP pools.
+                                harvested_tc = roundwood_m3 * rho * cf * pi_agb
+                                instant_kt = harvested_tc * (1 - frac_HWP) * TC2CO2 / 1000.0
                         
-                        if instant_kt > 0.001:
-                            instant_by_country[m49] = instant_kt
+                            if instant_kt > 0.001:
+                                instant_by_country[m49] = instant_kt
                 
-                # Combine immediate and HWP emissions under Wood harvest.
-                all_countries = set(instant_by_country.keys()) | set(hwp_by_country.keys())
-                for m49 in all_countries:
-                    instant_kt = instant_by_country.get(m49, 0.0)
-                    hwp_kt = hwp_by_country.get(m49, 0.0)
-                    total_kt = instant_kt + hwp_kt
+                    # Combine immediate and HWP emissions under Wood harvest.
+                    all_countries = set(instant_by_country.keys()) | set(hwp_by_country.keys())
+                    for m49 in all_countries:
+                        instant_kt = instant_by_country.get(m49, 0.0)
+                        hwp_kt = hwp_by_country.get(m49, 0.0)
+                        total_kt = instant_kt + hwp_kt
                     
-                    if total_kt > 0.001:
-                        records.append({
-                            'M49_Country_Code': m49,
-                            'year': year_val,
-                            'Process': 'Wood harvest',  # Immediate emissions + HWP emissions
-                            'Item': 'Roundwood',
-                            'GHG': 'CO2',
-                            'value': total_kt,
-                        })
+                        if total_kt > 0.001:
+                            records.append({
+                                'M49_Country_Code': m49,
+                                'year': year_val,
+                                'Process': 'Wood harvest',  # Immediate emissions + HWP emissions
+                                'Item': 'Roundwood',
+                                'GHG': 'CO2',
+                                'value': total_kt,
+                            })
                 
-                hwp_emit_total += year_hwp_emit
-                inst_emit_total += year_inst_emit
-                print(f"[LUC] {year_val}年 Wood harvest: 即时排放={year_inst_emit:,.0f} kt, HWP池排放={year_hwp_emit:,.0f} kt")
+                    hwp_emit_total += year_hwp_emit
+                    inst_emit_total += year_inst_emit
+                    print(f"[LUC] Year {year_val} Wood harvest: instantaneous={year_inst_emit:,.0f} kt, HWP pool={year_hwp_emit:,.0f} kt")
             
-            # Print remaining HWP stocks.
-            total_hwp_remaining = sum(sum(p.values()) for p in hwp_pools.values())
-            print(f"[LUC] HWP池最终剩余: {total_hwp_remaining:,.0f} tC (将在后续年份继续释放)")
+                # Print remaining HWP stocks.
+                total_hwp_remaining = sum(sum(p.values()) for p in hwp_pools.values())
+                print(f"[LUC] Remaining HWP pool at end: {total_hwp_remaining:,.0f} tC (continues releasing in subsequent years)")
     
     # Forest process: match sink rates to each country's forest type.
     # Forest sinks represent annual uptake by existing forests, as negative emissions.
@@ -2065,7 +2215,7 @@ def run_luc_emissions_future(
                     lambda x: iso3_to_m49.get(str(x).strip(), str(x).strip())
                 )
             else:
-                print("[WARN] forest_area_df中无法识别国家标识")
+                print("[WARN] Unable to identify country identifier in forest_area_df")
                 df_forest['M49_Country_Code'] = 'UNK'
         
         df_forest['M49_Country_Code'] = df_forest['M49_Country_Code'].apply(normalize_m49)
@@ -2083,14 +2233,18 @@ def run_luc_emissions_future(
                     break
             
             if forest_col:
+                if response_config is not None:
+                    areas = pd.to_numeric(df_forest[forest_col], errors='coerce')
+                    if not np.isfinite(areas).all() or (areas < 0).any():
+                        raise ValueError('Existing-forest areas must be finite and nonnegative')
                 use_hist_sink_ef = historical_forest_sink_ef is not None and len(historical_forest_sink_ef) > 0
                 if use_hist_sink_ef:
-                    print(f"[INFO] 使用历史排放因子计算未来Forest碳汇 (共{len(historical_forest_sink_ef)}个国家)")
+                    print(f"[INFO] Computing future Forest sink using historical EF ({len(historical_forest_sink_ef)} countries)")
                     # Print historical EF examples.
                     sample_efs = list(historical_forest_sink_ef.items())[:5]
-                    print(f"[DEBUG] 历史Forest EF样本: {sample_efs}")
+                    print(f"[DEBUG] Historical Forest EF sample: {sample_efs}")
                 else:
-                    print(f"[INFO] 按国家森林类型计算Forest碳汇:")
+                    print(f"[INFO] Computing Forest sink by country forest type:")
                     print(f"[INFO]   Tropical={forest_sink_rates['Tropical']}, Temperate={forest_sink_rates['Temperate']}, "
                           f"Boreal={forest_sink_rates['Boreal']}, Default={default_sink_rate} tC/ha/yr")
                 
@@ -2156,30 +2310,30 @@ def run_luc_emissions_future(
                         })
                 
                 # Print forest-type usage counts.
-                print(f"[LUC] 森林类型使用统计: {forest_type_usage}")
-                print(f"[LUC] 总森林面积(所有年份累计): {total_forest_area:,.0f} ha")
+                print(f"[LUC] Forest type usage stats: {forest_type_usage}")
+                print(f"[LUC] Total forest area (summed across years): {total_forest_area:,.0f} ha")
                 if total_forest_area_restored_excluded > 0:
                     print(
                         "[LUC] Forest process excludes restored/new forest area already "
                         f"accounted by Ag land abandonment pools: {total_forest_area_restored_excluded:,.0f} ha"
                     )
-                print(f"[LUC]   其中: 使用历史EF={total_forest_area_hist_ef:,.0f} ha, 使用默认速率={total_forest_area_default:,.0f} ha")
-                print(f"[LUC] 碳汇分解: 历史EF={total_sink_hist_ef:,.0f} kt, 默认速率={total_sink_default:,.0f} kt")
+                print(f"[LUC]   Breakdown: historical EF={total_forest_area_hist_ef:,.0f} ha, default rate={total_forest_area_default:,.0f} ha")
+                print(f"[LUC] Sink breakdown: historical EF={total_sink_hist_ef:,.0f} kt, default rate={total_sink_default:,.0f} kt")
                 
                 # Print M49 matching statistics.
                 if use_hist_sink_ef and historical_forest_sink_ef and unmatched_m49s:
-                    print(f"[LUC DEBUG] 未匹配历史EF的M49数量: {len(unmatched_m49s)}")
+                    print(f"[LUC DEBUG] M49 count without historical EF match: {len(unmatched_m49s)}")
                     hist_ef_m49s = set(historical_forest_sink_ef.keys())
-                    print(f"[LUC DEBUG] 历史EF M49样本: {list(hist_ef_m49s)[:5]}")
-                    print(f"[LUC DEBUG] 未匹配M49样本: {list(unmatched_m49s)[:5]}")
+                    print(f"[LUC DEBUG] Historical EF M49 sample: {list(hist_ef_m49s)[:5]}")
+                    print(f"[LUC DEBUG] Unmatched M49 sample: {list(unmatched_m49s)[:5]}")
                 
                 # Print forest sink statistics.
                 forest_records = [r for r in records if r['Process'] == 'Forest']
                 if forest_records:
                     total_sink = sum(r['value'] for r in forest_records)
-                    print(f"[LUC] Forest碳汇计算完成: {len(forest_records)} 条记录, 总计 {total_sink:,.0f} kt CO2")
+                    print(f"[LUC] Forest sink calculation complete: {len(forest_records)} records, total {total_sink:,.0f} kt CO2")
             else:
-                print(f"[WARN] forest_area_df中无森林面积列，可用列: {list(df_forest.columns)}")
+                print(f"[WARN] No forest area column found in forest_area_df; available columns: {list(df_forest.columns)}")
     
     # Convert to standard format.
     if records:
@@ -2253,7 +2407,7 @@ def run_luc_emissions_future(
             region_map = dict(zip(region_df['M49_Country_Code'], region_df['Region_label_new']))
             df_future['Region_label_new'] = df_future['M49_Country_Code'].map(region_map).fillna('Unknown')
         except Exception as e:
-            print(f"[WARN] 无法加载Region_label_new映射: {e}")
+            print(f"[WARN] Failed to load Region_label_new mapping: {e}")
             df_future['Region_label_new'] = 'Unknown'
     else:
         df_future['Region_label_new'] = 'Unknown'
@@ -2261,4 +2415,4 @@ def run_luc_emissions_future(
     # Preserve M49_Country_Code as strings in its original format.
     df_future['M49_Country_Code'] = df_future['M49_Country_Code'].astype(str)
     
-    return {'future': df_future}
+    return {'future': df_future, **response_diagnostics, **hwp_response_diagnostics}

@@ -11,11 +11,14 @@ The merge recomputes reduction columns against the merged baseline row, so
 country-only batches do not need to carry their own baseline scenario.
 """
 from __future__ import annotations
+from response_identity import validate_batch_response_directories
+from batch_run_validation import BatchRunValidator, SUCCESS_STATUSES, reject_conflicting_rows, text_value
 
 import argparse
 import copy
 import csv
 import os
+import re
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -26,14 +29,9 @@ from S1_0_schema import ScenarioConfig
 from S2_0_load_data import DataPaths, build_universe_from_dict_v3
 
 
-CONFIG = {
-    "output_dir": "",  # empty -> <NZF_OUTPUT_DIR>/Max_Emission_Reduction_Potential
-    "batches_subdir": "batches",
-    "merged_subdir": "merged",
-    "total_batches": 0,  # 0/None -> auto-detect
-    "batch_tags": [],
-    "strict": True,
-}
+from run_settings import workflow_config
+
+CONFIG = workflow_config("S5_6_2_merge_batches")
 
 
 def _parse_int(raw: object, *, name: str) -> int:
@@ -103,6 +101,16 @@ def _resolve_batch_tags(root: Path, cfg: Dict[str, object]) -> Tuple[Path, List[
     tags = sorted(p.name for p in batches_root.iterdir() if p.is_dir())
     if not tags:
         raise FileNotFoundError(f"No S5.6 batch directories found under: {batches_root}")
+    parsed = [re.fullmatch(r'batch_(\d+)_of_(\d+)', tag) for tag in tags]
+    if all(parsed):
+        counts = {int(match.group(2)) for match in parsed}
+        if len(counts) != 1:
+            raise ValueError('Inconsistent total batch counts; specify an explicit batch selection')
+        count = counts.pop()
+        if count < 1 or any(not 1 <= int(match.group(1)) <= count for match in parsed):
+            raise ValueError('Invalid batch index or total')
+        # Include missing declared siblings, so strictness is applied and audited.
+        tags = [_batch_tag(i, count) for i in range(1, count+1)]
     return batches_root, tags
 
 
@@ -221,6 +229,7 @@ def main() -> None:
     merged_dir = root / str(cfg.get("merged_subdir", "merged") or "merged")
     batches_root, tags = _resolve_batch_tags(root, cfg)
     strict = bool(cfg.get("strict", True))
+    validator = BatchRunValidator()
 
     status_frames: List[pd.DataFrame] = []
     design_frames: List[pd.DataFrame] = []
@@ -232,26 +241,32 @@ def main() -> None:
         design_path = batch_dir / "strategy_design_long.csv"
         if not batch_dir.exists():
             msg = f"missing batch dir: {batch_dir}"
-            if strict:
-                raise FileNotFoundError(msg)
+            validator.reject({}, batch_dir, msg)
             print(f"[S5_6_MERGE][WARN] {msg}")
             continue
         status = _read_csv_safe(status_path)
         design = _read_csv_safe(design_path)
         if status.empty:
             msg = f"missing or empty scenario_status.csv in {batch_dir}"
-            if strict:
-                raise FileNotFoundError(msg)
+            validator.reject({}, batch_dir, msg)
             print(f"[S5_6_MERGE][WARN] {msg}")
         else:
-            status_frames.append(_with_batch_meta(status, tag=tag, index=idx, count=count, batch_dir=batch_dir))
-        if design.empty:
-            msg = f"missing or empty strategy_design_long.csv in {batch_dir}"
-            if strict:
-                raise FileNotFoundError(msg)
-            print(f"[S5_6_MERGE][WARN] {msg}")
-        else:
-            design_frames.append(_with_batch_meta(design, tag=tag, index=idx, count=count, batch_dir=batch_dir))
+            accepted = []
+            for row in status.to_dict('records'):
+                if text_value(row.get('run_status')).lower() not in SUCCESS_STATUSES:
+                    validator.reject(row, batch_dir, 'status_not_completed')
+                    continue
+                rows = (design[design.scenario_id.astype(str).eq(text_value(row.get('scenario_id')))].to_dict('records')
+                        if 'scenario_id' in design else [])
+                checked = validator.validate(row, batch_dir,
+                    total_column='afolu_emissions_gt_co2eq_yr', design_rows=rows,
+                    max_gap_rate=float(maxred.CONFIG.get('market_gap_max_rate', 0.05)))
+                if checked is not None:
+                    accepted.append(checked)
+            if accepted:
+                status_frames.append(_with_batch_meta(pd.DataFrame(accepted), tag=tag, index=idx, count=count, batch_dir=batch_dir))
+            if not design.empty:
+                design_frames.append(_with_batch_meta(design, tag=tag, index=idx, count=count, batch_dir=batch_dir))
         manifest_rows.append(
             {
                 "batch_index": idx,
@@ -263,14 +278,32 @@ def main() -> None:
             }
         )
 
-    if not status_frames:
-        raise RuntimeError("No S5.6 batch status rows found.")
-
-    status_all = pd.concat(status_frames, ignore_index=True)
+    status_all = pd.concat(status_frames, ignore_index=True) if status_frames else pd.DataFrame(columns=[
+        'scenario_id', 'run_id', 'resume_fingerprint', 'run_status', 'scope', 'strategy_name', 'country',
+        'scenario_dir', 'afolu_emissions_gt_co2eq_yr', 'batch_dir'])
+    status_all = reject_conflicting_rows(status_all, validator, key='scenario_id',
+        value_columns=['resume_fingerprint', 'afolu_emissions_gt_co2eq_yr'])
     status_merged = _deduplicate_status(status_all)
     valid_ids = status_merged["scenario_id"].astype(str).tolist() if "scenario_id" in status_merged.columns else []
     design_all = pd.concat(design_frames, ignore_index=True) if design_frames else pd.DataFrame()
+    if not design_all.empty and not status_merged.empty:
+        join_keys = ['scenario_id', 'run_id', 'resume_fingerprint', 'batch_dir']
+        if set(join_keys).issubset(design_all.columns):
+            design_all = design_all.merge(status_merged[join_keys], on=join_keys, how='inner', validate='many_to_one')
+        else:
+            design_all = pd.DataFrame(columns=['scenario_id'])
+    else:
+        design_all = pd.DataFrame(columns=['scenario_id'])
     design_merged = _deduplicate_design(design_all, valid_ids)
+
+    validator.finish(merged_dir, strict=strict, extra={'accepted_scenarios': len(status_merged), 'expected_batches': len(tags)})
+    if not status_merged.empty:
+        try:
+            validate_batch_response_directories(status_merged.batch_dir.unique().tolist(), output_dir=merged_dir,
+                run_directories=status_merged.scenario_dir.unique().tolist())
+        except ValueError as exc:
+            validator.reject({}, merged_dir, str(exc))
+            validator.finish(merged_dir, strict=True)
 
     _ensure_dir(merged_dir)
     _write_csv(pd.DataFrame(manifest_rows), merged_dir / "batch_merge_manifest.csv")
@@ -282,6 +315,7 @@ def main() -> None:
     universe = build_universe_from_dict_v3(paths.dict_v3_path, scfg)
     summary_cfg = copy.deepcopy(maxred.CONFIG)
     summary_cfg["output_dir"] = str(merged_dir)
+    summary_cfg['year'] = validator.target_year or summary_cfg.get('year', 2080)
     maxred._write_summary_outputs(
         status_df=status_merged,
         design_df=design_merged,

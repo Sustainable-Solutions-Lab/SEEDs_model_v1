@@ -67,29 +67,22 @@ def _persistent_cache_enabled() -> bool:
 
 
 def get_runtime_cache_dir() -> Path:
-    override = os.environ.get("NZF_RUNTIME_CACHE_DIR", "").strip()
-    if override:
-        return Path(override).expanduser().resolve()
-    if os.name == "nt":
-        base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
-    elif sys.platform == "darwin":
-        base = Path.home() / "Library" / "Caches"
-    else:
-        base = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
-    return base / "nzf_model" / f"runtime_cache_v{_CACHE_FORMAT_VERSION}"
+    from run_settings import settings
+    return Path(settings("roots", "CACHE_ROOT"))
 
 
 def _persistent_excel_cache_path(
     abs_path: str,
     args: Tuple[Any, ...],
     kwargs: Dict[str, Any],
+    content_sha256: Optional[str] = None,
 ) -> Path:
+    file_key = ("content_sha256", content_sha256) if content_sha256 else (abs_path, _file_signature(abs_path))
     payload = (
         _CACHE_FORMAT_VERSION,
         sys.version_info[:2],
         pd.__version__,
-        abs_path,
-        _file_signature(abs_path),
+        *file_key,
         _freeze(args),
         _freeze(kwargs),
     )
@@ -145,11 +138,12 @@ def _read_excel_persistent(
     abs_path: str,
     args: Tuple[Any, ...],
     kwargs: Dict[str, Any],
+    content_sha256: Optional[str] = None,
 ) -> Any:
     if not _persistent_cache_enabled() or _contains_callable((args, kwargs)):
         return pd.read_excel(abs_path, *args, **kwargs)
 
-    cache_path = _persistent_excel_cache_path(abs_path, args, kwargs)
+    cache_path = _persistent_excel_cache_path(abs_path, args, kwargs, content_sha256)
     found, value = _read_pickle_entry(cache_path)
     if found:
         return value
@@ -216,6 +210,7 @@ def read_excel_cached(
     path: str,
     *args: Any,
     copy: bool = True,
+    content_sha256: Optional[str] = None,
     **kwargs: Any,
 ) -> Any:
     abs_path = str(Path(path).resolve())
@@ -225,12 +220,12 @@ def read_excel_cached(
         key = (
             "excel",
             abs_path,
-            _file_signature(abs_path),
+            content_sha256 or _file_signature(abs_path),
             _freeze(args),
             _freeze(kwargs),
         )
         if key not in _EXCEL_CACHE:
-            _EXCEL_CACHE[key] = _read_excel_persistent(abs_path, args, kwargs)
+            _EXCEL_CACHE[key] = _read_excel_persistent(abs_path, args, kwargs, content_sha256)
         value = _EXCEL_CACHE[key]
     if not copy:
         return value

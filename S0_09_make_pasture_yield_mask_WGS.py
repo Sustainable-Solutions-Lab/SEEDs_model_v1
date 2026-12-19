@@ -7,20 +7,23 @@ Use the original vector-rasterization mask logic to match the reference GeoTIFF 
 
 Dependencies: GDAL (osgeo.gdal/ogr/osr), preferably >=3.4.
 """
+from config_paths import get_data_path
 
 import os
 import tempfile
 from osgeo import gdal, ogr, osr
+from pathlib import Path
+from config_paths import get_src_base
 
 # Paths to check
 # Reference raster defines CRS, extent, and resolution; target cell size is 1/12 degree.
 ref_tif_path = r"..\\..\\input\\Land\\Feed_pasture\\pastures_coi_Area_ha.tif"  
 # World boundaries with ID1, e.g. Shapefile or GPKG
 # Use ID1 as in the original script; otherwise a binary mask with land=1 and ocean=0.
-shp_path = r"..\\..\\src\\World_map\\polygon\\World_polygon.shp"  # Replace with your actual path.
+shp_path = get_data_path('world_polygon_shp')  # Replace with your actual path.
 
 # Select GTiff/NetCDF output automatically by file extension.
-out_mask_path = r"..\\..\\src\\mask_pastureYield_0083d.nc"
+out_mask_path = get_data_path('mask_pastureyield_0083d_nc')
 
 
 ATTRIBUTE_FIELD = "ID1"       # Prefer ID1 values, as in the original script.
@@ -32,10 +35,10 @@ FORCE_UTF8 = False            # Set False to suppress non-UTF-8 warnings.
 def _open_vector(vpath):
     vds = gdal.OpenEx(vpath, gdal.OF_VECTOR)
     if vds is None:
-        raise RuntimeError(f"无法打开矢量文件：{vpath}")
+        raise RuntimeError(f"Failed to open vector file: {vpath}")
     lyr = vds.GetLayer(0)
     if lyr is None:
-        raise RuntimeError(f"矢量文件无有效图层：{vpath}")
+        raise RuntimeError(f"Vector file has no valid layer: {vpath}")
     return vds, lyr
 
 def _srs_from_wkt(wkt):
@@ -95,10 +98,10 @@ def _vector_reproject_to(vds, target_srs):
 
     vds2 = gdal.VectorTranslate(gpkg_path, vds, options=opts)
     if vds2 is None:
-        raise RuntimeError("VectorTranslate 失败（重投影矢量失败）。")
+        raise RuntimeError("VectorTranslate failed (vector reprojection failed).")
     lyr2 = vds2.GetLayer(0)
     if lyr2 is None:
-        raise RuntimeError("重投影后的矢量缺少图层。")
+        raise RuntimeError("Reprojected vector file is missing layers.")
     return gpkg_path, vds2, lyr2, tmp_dir
 
 def _layer_has_field(lyr, field_name):
@@ -119,7 +122,7 @@ def _choose_driver(path):
         return "NetCDF", [
             "FORMAT=NC4", "COMPRESS=DEFLATE", "ZLEVEL=4"
         ]
-    raise RuntimeError(f"暂不支持的输出格式：{path}")
+    raise RuntimeError(f"Unsupported output format: {path}")
 
 def main():
     if not FORCE_UTF8:
@@ -130,20 +133,20 @@ def main():
     # 1) Open the reference raster and read grid parameters.
     rds = gdal.Open(ref_tif_path, gdal.GA_ReadOnly)
     if rds is None:
-        raise RuntimeError(f"无法打开参考栅格：{ref_tif_path}")
+        raise RuntimeError(f"Failed to open reference raster: {ref_tif_path}")
     gt = rds.GetGeoTransform()
     proj_wkt = rds.GetProjection()
     cols, rows = rds.RasterXSize, rds.RasterYSize
     px_w, px_h = gt[1], abs(gt[5])
     srs_raster = _srs_from_wkt(proj_wkt)
     if srs_raster is None:
-        raise RuntimeError("参考栅格缺少投影信息（Projection WKT 为空）。")
+        raise RuntimeError("Reference raster is missing projection information (Projection WKT is empty).")
 
     # Report whether cell size is close to 1/12 degree.
     try:
         approx_1_12 = abs(px_w - (1.0/12.0)) < 1e-6 and abs(px_h - (1.0/12.0)) < 1e-6
         if not approx_1_12:
-            print(f"[警告] 参考栅格像元大小为 ({px_w}, {px_h})，并非严格1/12°；将仍以参考栅格为准对齐输出。")
+            print(f"[WARN] Reference raster pixel size is ({px_w}, {px_h}), not strictly 1/12 deg; aligning output to reference raster.")
     except Exception:
         pass
 
@@ -151,14 +154,14 @@ def main():
     vds, lyr = _open_vector(shp_path)
     gpkg_path, vds2, lyr2, tmp_dir = _vector_reproject_to(vds, srs_raster)
     if lyr2 is None:
-        raise RuntimeError("矢量图层打开失败。")
+        raise RuntimeError("Failed to open vector layer.")
 
     # 3) Create an output raster matching the reference.
     drv_name, creation_opts = _choose_driver(out_mask_path)
     drv = gdal.GetDriverByName(drv_name)
     ods = drv.Create(out_mask_path, cols, rows, 1, gdal.GDT_Int32, options=creation_opts)
     if ods is None:
-        raise RuntimeError(f"无法创建输出：{out_mask_path}")
+        raise RuntimeError(f"Failed to create output: {out_mask_path}")
     ods.SetGeoTransform(gt)
     ods.SetProjection(proj_wkt)
     band = ods.GetRasterBand(1)
@@ -181,7 +184,7 @@ def main():
         mode = "BINARY(0/1)"
 
     if err != 0:
-        raise RuntimeError(f"RasterizeLayer 失败（mode={mode}）。")
+        raise RuntimeError(f"RasterizeLayer failed (mode={mode}).")
 
     # 5) Optionally build pyramids for quick viewing.
     if drv_name == "GTiff":
@@ -201,9 +204,9 @@ def main():
         except Exception:
             pass
 
-    print("完成：", out_mask_path)
-    print(f"与参考一致：size=({cols},{rows}), pixel=({px_w},{px_h}), CRS={srs_raster.GetAttrValue('AUTHORITY',1) or 'WKT'}")
-    print(f"栅格化方式：{mode}；NoData={NODATA_VALUE}；ALL_TOUCHED={ALL_TOUCHED}")
+    print("Done:", out_mask_path)
+    print(f"Aligned with reference: size=({cols},{rows}), pixel=({px_w},{px_h}), CRS={srs_raster.GetAttrValue('AUTHORITY',1) or 'WKT'}")
+    print(f"Rasterization mode: {mode}; NoData={NODATA_VALUE}; ALL_TOUCHED={ALL_TOUCHED}")
 
 if __name__ == "__main__":
     # Configure GDAL/PROJ data paths if needed, especially for Windows paths containing Chinese characters.

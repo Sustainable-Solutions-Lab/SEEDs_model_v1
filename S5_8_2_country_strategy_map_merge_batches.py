@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Merge S5.8 country-by-strategy batch outputs."""
 from __future__ import annotations
+from response_identity import validate_batch_response_directories
 
 import argparse
 import csv
@@ -15,20 +16,9 @@ import S5_8_1_country_strategy_map_sensitivity as s58
 from S5_cost_summary_outputs import write_sensitivity_cost_summaries
 
 
-CONFIG = {
-    "output_dir": "",
-    "batches_subdir": "batches",
-    "merged_subdir": "merged",
-    "total_batches": 0,
-    "batch_tags": [],
-    # Normal merge writes all available outputs and diagnostics.
-    # Use --strict when an incomplete or unusable grid must stop the command.
-    "strict": False,
-    "reference_tolerance_gt": 1e-9,
-    "baseline_scenario_id": str(
-        s58.CONFIG.get("baseline_scenario_id") or "BASE_S5_8_REFERENCE"
-    ),
-}
+from run_settings import workflow_config
+
+CONFIG = workflow_config("S5_8_2_country_strategy_map_merge_batches")
 
 
 def _parse_int(raw: object, *, name: str) -> int:
@@ -376,6 +366,7 @@ def main() -> None:
     root = _root_output_dir(cfg.get("output_dir", ""))
     merged_dir = root / str(cfg.get("merged_subdir", "merged") or "merged")
     batches_root, tags = _resolve_batch_tags(root, cfg)
+    validate_batch_response_directories([batches_root / tag for tag in tags], output_dir=merged_dir)
     strict = bool(cfg.get("strict", True))
     paths = s58.s56.DataPaths()
     database_identity = s58.s57._cost_database_identity(paths)

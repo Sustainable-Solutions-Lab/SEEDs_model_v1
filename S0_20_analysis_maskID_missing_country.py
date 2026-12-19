@@ -12,15 +12,18 @@ Script functionality:
 2. Calculate geometric center coordinates for listed unknown mask IDs.
 3. Query geopy online to identify and print country names.
 """
+from config_paths import get_data_path
 
 import numpy as np
 import netCDF4 as nc
 import time
 from geopy.geocoders import Nominatim
 from geopy.exc import GeocoderTimedOut
+from pathlib import Path
+from config_paths import get_src_base
 
 # Settings
-nc_path = r"..\..\src\mask_LUH2_025d.nc"  # NetCDF file path
+nc_path = get_data_path('mask_luh2_025d_nc')  # NetCDF file path
 # Enter IDs marked #N/A in the Excel screenshot.
 target_ids = [2, 5, 8, 16, 21, 33, 36, 49, 79, 
               131, 132, 146, 147, 165, 173, 181, 187, 212]
@@ -37,12 +40,12 @@ def get_location_name(geolocator, lat, lon, retries=3):
                 return location.raw.get('address', {})
             return None
         except (GeocoderTimedOut, Exception) as e:
-            print(f"    (连接超时，正在重试 {i+1}/{retries}...)")
+            print(f"    (Connection timed out, retrying {i+1}/{retries}...)")
             time.sleep(1)
     return None
 
 def main():
-    print(f"正在读取文件: {nc_path} ...")
+    print(f"Reading file: {nc_path} ...")
     ds = nc.Dataset(nc_path)
     
     # Read variables.
@@ -66,7 +69,7 @@ def main():
         rows, cols = np.where(mask_arr == uid)
         
         if len(rows) == 0:
-            print(f"{uid:<8} | {'Empty':<10} | {'Empty':<10} | (该 ID 在地图中未找到像素)")
+            print(f"{uid:<8} | {'Empty':<10} | {'Empty':<10} | (no pixels found for this ID on map)")
             continue
 
         # 2. Calculate the center as a simple arithmetic mean.
@@ -93,7 +96,7 @@ def main():
 
     ds.close()
     print("-" * 95)
-    print("完成。请根据上述英文名更新您的 Excel 映射表。")
+    print("Done. Update your Excel mapping table with the English names above.")
 
 if __name__ == "__main__":
     main()

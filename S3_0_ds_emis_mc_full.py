@@ -18,6 +18,7 @@ This file intentionally does not depend on nzf_schema; it works with S1_0_schema
 """
 
 from __future__ import annotations
+from config_paths import get_data_path
 from typing import Dict, Tuple, Any, Optional, List
 from pathlib import Path
 import logging
@@ -237,7 +238,7 @@ def build_model(
     missing_roundwood = [c for c in countries_all if (c, 'Roundwood') not in hist_max_by_comm]
     try:
         logging.getLogger(__name__).info(
-            "[NZF] Roundwood 基准产量缺失国家: %d / %d, 示例: %s",
+            "[NZF] Countries missing Roundwood base production: %d / %d, sample: %s",
             len(missing_roundwood), len(countries_all), missing_roundwood[:5])
     except Exception:
         pass
@@ -260,7 +261,7 @@ def build_model(
     dict_v3_path = None
     try:
         from config_paths import get_src_base
-        dict_v3_path = str(Path(get_src_base()) / 'dict_v3.xlsx')
+        dict_v3_path = get_data_path('dict_v3_path')
     except Exception:
         dict_v3_path = None
 
@@ -324,17 +325,17 @@ def build_model(
         if not nutrition_profile_xlsx:
             try:
                 from config_paths import get_input_base
-                nutrition_profile_xlsx = str(Path(get_input_base()) / 'Driver' / 'Nutrition' / 'Nutrition_profile_rescaled.xlsx')
+                nutrition_profile_xlsx = get_data_path('nutrition_profile_rescaled_xlsx')
             except Exception:
                 nutrition_profile_xlsx = None
         pop_for_nutrition = nutrition_population_by_country_year or population_by_country_year
         if not pop_for_nutrition:
-            raise ValueError("营养驱动需求需要 population_by_country_year")
+            raise ValueError("Nutrition-driven demand requires population_by_country_year")
         try:
             if not dict_v3_path:
                 try:
                     from config_paths import get_src_base
-                    dict_v3_path = str(Path(get_src_base()) / 'dict_v3.xlsx')
+                    dict_v3_path = get_data_path('dict_v3_path')
                 except Exception:
                     dict_v3_path = None
             from S3_0_ds_linear_regional import build_nutrition_demand_map, _load_nonfood_commodities
@@ -355,10 +356,10 @@ def build_model(
             )
             nonfood_commodities = _load_nonfood_commodities(dict_v3_path)
         except Exception as e:
-            logging.getLogger(__name__).warning(f"[NZF] 营养驱动需求构建失败: {e}")
+            logging.getLogger(__name__).warning(f"[NZF] Failed to build nutrition-driven demand: {e}")
             nutrition_demand_map = {}
         if not nutrition_demand_map:
-            msg = f"[NZF] 营养驱动需求为空，demand_method={method}"
+            msg = f"[NZF] Nutrition-driven demand is empty; demand_method={method}"
             if strict_nutrition:
                 raise ValueError(msg)
             logging.getLogger(__name__).warning(msg)
@@ -371,7 +372,7 @@ def build_model(
     if method == 'elasticity' and (waste_reduction_by or losses_ratio_by):
         try:
             from config_paths import get_input_base
-            comp_path = str(Path(get_input_base()) / 'Production_Trade' / 'Demand_composition.xlsx')
+            comp_path = get_data_path('demand_composition')
             from S3_0_ds_linear_regional import (
                 _load_demand_composition_losses_ratio,
                 _load_item_demand_extra_and_map,
@@ -504,7 +505,7 @@ def build_model(
         # NOTE: D0_raw already defined above for adaptive variable bounds
         if method == 'nutrition' and j not in nonfood_commodities:
             if profile_demand is None:
-                raise ValueError(f"[NZF] 营养需求缺失: {(i, j, t)}")
+                raise ValueError(f"[NZF] Missing nutrition demand: {(i, j, t)}")
             cd = m.addConstr(Qd[i, j, t] == float(profile_demand), name=f"demand_nutrition[{i},{j},{t}]")
         else:
             eps_d = float(getattr(n, 'eps_demand', 0.0) or 0.0)
@@ -901,6 +902,7 @@ def build_model(
         constr_supply=constr_supply, constr_demand=constr_demand,
         constr_Edef=constr_Edef, proc_cap_constr=proc_cap_constr, proc_cap_basecoeff=proc_cap_basecoeff,
         e0_by_node=e0_by_node, nutri_constr=nutri_constr, landU_constr=landU_constr,
+        nutrition_rhs=dict(nutrition_rhs or {}), nutrient_per_unit_by_comm=nutrient_per_unit_by_comm,
         land_slack=land_slack,
         growth_constr_upper=growth_constr_upper, growth_constr_lower=growth_constr_lower,
         stock=stock, excess=excess, shortage=shortage,
@@ -1097,10 +1099,13 @@ def apply_sample_updates(cache: ModelCache,
 
     # Update nutrition & land RHS
     if nutrition_rhs:
-        for (i, t), con in (getattr(cache.model, '_nzf_cache', {}).get('nutri_constr', {}) or {}).items():
+        metadata = getattr(cache.model, '_nzf_cache', {})
+        scales = metadata.get('nutrition_row_scale', {})
+        for (i, t), con in (metadata.get('nutri_constr', {}) or {}).items():
             rhs = nutrition_rhs.get((i, t))
             if rhs is not None:
-                con.RHS = float(rhs)
+                con.RHS = float(rhs) / scales.get((i, t), 1.)
+                metadata.setdefault('nutrition_rhs', {})[(i, t)] = float(rhs)
     if land_limits:
         for (i, t), con in (getattr(cache.model, '_nzf_cache', {}).get('landU_constr', {}) or {}).items():
             lim = land_limits.get((i, t))

@@ -10,7 +10,7 @@ User-specified interpretation:
 Each cell is e_{x,y} = d ln Q_x / d ln P_y.
 
 Input 1: sign matrix.
-  ../../input/Driver/Elasticity/Item_demand_supplu_cross_prodchain_signs.xlsx
+  input/Driver/Elasticity/Item_demand_supplu_cross_prodchain_signs.xlsx
     - demand_cross_signs
     - supply_cross_signs
   Codes:
@@ -21,13 +21,13 @@ Input 1: sign matrix.
   Force diagonal entries x==y to zero.
 
 Input 2: original elasticity workbook read from retired_raw_unused.
-  ../../input/Driver/Elasticity/retired_raw_unused/Elasticity_v3_processed_filled_by_region.xlsx
+  input/Driver/Elasticity/retired_raw_unused/Elasticity_v3_processed_filled_by_region_20261017.xlsx
   Only two sheets are modified:
     - Demand_Cross_mean
     - Supply_Cross_mean
 
 Output the full workbook, preserving all sheets except the two corrected tables.
-  ../../input/Driver/Elasticity/Elasticity_v3_processed_filled_by_region.xlsx
+  input/Driver/Elasticity/Elasticity_v3_processed_filled_by_region.xlsx
 """
 
 from __future__ import annotations
@@ -241,17 +241,17 @@ def main():
     parser = argparse.ArgumentParser(description="Revise cross-price elasticity signs using a sign matrix workbook.")
     parser.add_argument(
         "--signs",
-        default="../../input/Driver/Elasticity/Item_demand_supplu_cross_prodchain_signs.xlsx",
+        default="input/Driver/Elasticity/Item_demand_supplu_cross_prodchain_signs.xlsx",
         help="Signs workbook path",
     )
     parser.add_argument(
         "--elasticity",
-        default="../../input/Driver/Elasticity/retired_raw_unused/Elasticity_v3_processed_filled_by_region.xlsx",
-        help="Source elasticity workbook path (read from retired_raw_unused)",
+        default="input/Driver/Elasticity/retired_raw_unused/Elasticity_v3_processed_filled_by_region_20261017.xlsx",
+        help="Latest production elasticity workbook path (read from retired_raw_unused)",
     )
     parser.add_argument(
         "--out",
-        default="../../input/Driver/Elasticity/Elasticity_v3_processed_filled_by_region.xlsx",
+        default="input/Driver/Elasticity/Elasticity_v3_processed_filled_by_region.xlsx",
         help="Output path (FULL workbook). Only two target sheets are modified.",
     )
     args = parser.parse_args()

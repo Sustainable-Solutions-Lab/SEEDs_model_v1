@@ -17,6 +17,7 @@ Main outputs under <output_dir>/structure or <output_dir>/merged_structure:
   - structure_quartile_histogram_top.csv
 """
 from __future__ import annotations
+from config_paths import workflow_output
 
 import argparse
 import copy
@@ -27,6 +28,7 @@ from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
+from luc_process_labels import ITEM_BY_PROCESS
 
 import S5_4_1_monte_carlo_full_variables as fullmc
 from config_paths import get_results_base
@@ -42,82 +44,9 @@ from SP_M1a_Figure_pie_structure_pre import (
 )
 
 
-CONFIG = {
-    "run_mc": True,
-    "postprocess": True,
-    "postprocess_scope": "active",  # active | all_batches | root
-    "seed": fullmc.CONFIG.get("seed", 42),
-    "samples": fullmc.CONFIG.get("samples", 20000),
-    "year": 2080,
-    "output_dir": "",  # empty -> <NZF_OUTPUT_DIR>/MC_Region_Item_Process_Importance
-    "resume": False,
-    "clear_existing_run_dirs_when_no_resume": True,
-    "max_runs": None,
-    "batch": {
-        "enabled": True,
-        "total_batches": 200,
-        "batch_index": 1,  # 1-based; usually overridden by S5_5_2 wrapper or RIPMC_BATCH_INDEX.
-        "assignment": "round_robin",  # 'round_robin' | 'contiguous'
-        "batches_subdir": "batches",
-    },
-    "sampling": copy.deepcopy(fullmc.CONFIG.get("sampling", {})),
-    "nutrition_profile_sheet": "low_land_new",
-    "write_every_n_runs": 1,
-    "unit_scale_gt": 1e-6,  # emissions_summary_By_Country_Process_Item is in kt CO2eq
-    "invalid_total_co2eq_gt_values": (1.264874,),
-    "structure_subdir": "structure",
-    "merged_structure_subdir": "merged_structure",
-    "flush_every_n_runs": 10,
-    "target_emissions_gt": [float(x) for x in range(-3, 19)],
-    "target_nearest_n": 200,
-    "target_window_gt": 0.25,
-    "top_n_for_stack": {
-        "Region": 10,
-        "Item": 15,
-        "Process": 12,
-        "Region-Item": 25,
-        "Region-Process": 25,
-        "Process-Item": 25,
-        "Region-Item-Process": 40,
-    },
-    "quartile_rank_metric_mode": "absolute",  # ratio | absolute
-    "quartile_rank_metric_mode_by_panel": {
-        "ruminate_intake": "absolute",
-    },
-    "quartile_panels": ["yield", "emission_factor", "ruminate_intake", "luc_land_intensity"],
-    "histogram_bins": 120,
-    "top_n_for_quartile_histogram": {
-        "Region": 8,
-        "Item": 10,
-        "Process": 10,
-        "Region-Item": 12,
-        "Region-Process": 12,
-        "Process-Item": 12,
-        "Region-Item-Process": 15,
-    },
-    "luc_land_intensity_processes": (
-        "De/Reforestation_crop",
-        "De/Reforestation_pasture",
-        "Forest",
-        "Wood harvest",
-    ),
-    "override_cfg": {
-        "nutrition_profile_sheet": "low_land_new",
-        "cost_calculation_method": "off",
-        "debug_level": 0,
-        "domestic_supply_simulation_mode": "hard_equation",
-        "supply_curtailment_enabled": False,
-        "supply_curtailment_penalty": 1e10,
-        "trade_cap_exempt_all_pairs": True,
-        "batch_mode": True,
-        "linear_enable_infeasible_iis": False,
-        "linear_enable_violation_iis": False,
-        "linear_enable_output_diagnostics": False,
-        "linear_enable_verbose_logging": False,
-        "linear_solver_method": 1,
-        "linear_solver_threads": 4,
-    },
-}
+from run_settings import workflow_config
+
+CONFIG = workflow_config("S5_5_1_Region-Item-Process_Importance_Gen")
 
 GROUPINGS: Dict[str, Tuple[str, ...]] = {
     "Region": ("Region_emisSum",),
@@ -136,15 +65,9 @@ GROUP_LABELS = {
 }
 
 LUC_AREA_BASE_YEAR = 2020
-LUC_CROP_ITEM_ALLOCATION_PROCESSES = {
-    "De/Reforestation_crop",
-    "Ag land abandonment_crop",
-    "Grassland conversion_crop",
-}
-LUC_PASTURE_ITEM_ALLOCATION_PROCESSES = {
-    "De/Reforestation_pasture",
-    "Ag land abandonment_pasture",
-}
+from luc_process_labels import CROP_ALLOCATION_PROCESSES, PASTURE_ALLOCATION_PROCESSES
+LUC_CROP_ITEM_ALLOCATION_PROCESSES = CROP_ALLOCATION_PROCESSES
+LUC_PASTURE_ITEM_ALLOCATION_PROCESSES = PASTURE_ALLOCATION_PROCESSES
 LUC_ITEM_ALLOCATION_PROCESSES = (
     LUC_CROP_ITEM_ALLOCATION_PROCESSES | LUC_PASTURE_ITEM_ALLOCATION_PROCESSES
 )
@@ -219,7 +142,7 @@ def _root_output_dir(cfg: Dict[str, object]) -> Path:
     raw = str(cfg.get("output_dir", "") or "").strip()
     if raw:
         return Path(raw)
-    return Path(get_results_base()) / "MC_Region_Item_Process_Importance"
+    return workflow_output('s55')
 
 
 def _fullmc_cfg(cfg: Dict[str, object]) -> Dict[str, object]:
@@ -237,7 +160,7 @@ def _fullmc_cfg(cfg: Dict[str, object]) -> Dict[str, object]:
     out["batch"] = copy.deepcopy(cfg.get("batch", {}) or {})
     out["sampling"] = copy.deepcopy(cfg.get("sampling", {}) or {})
     out["nutrition_profile_sheet"] = str(cfg.get("nutrition_profile_sheet", "low_land_new") or "low_land_new")
-    out["write_every_n_runs"] = int(cfg.get("write_every_n_runs", 1) or 1)
+    out["write_every_n_runs"] = int(cfg.get("write_every_n_runs", 10) or 10)
     out["save_per_run_dirs"] = True
     out["fast_emis_only"] = False
     out["override_cfg"] = {
@@ -532,7 +455,7 @@ def _allocate_luc_emissions_to_items(
             continue
 
         diag["luc_allocation_input_rows"] += 1
-        if process.startswith("Ag land abandonment"):
+        if process.startswith(("Agland abandonment", "Ag land abandonment")):
             diag["luc_allocation_ag_abandonment_input_rows"] += 1
 
         m49 = str(row.get("M49_Country_Code", "") or "").strip()
@@ -593,7 +516,7 @@ def _allocate_luc_emissions_to_items(
             diag["luc_allocation_crop_split_rows"] += 1
         else:
             diag["luc_allocation_pasture_split_rows"] += 1
-        if process.startswith("Ag land abandonment"):
+        if process.startswith(("Agland abandonment", "Ag land abandonment")):
             diag["luc_allocation_ag_abandonment_split_rows"] += 1
         diag[f"luc_allocation_weight_{weight_mode}_rows"] += 1
 

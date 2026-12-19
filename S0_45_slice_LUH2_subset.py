@@ -25,10 +25,10 @@ COMPRESSION = dict(zlib=True, complevel=4)
 
 def _slice_dataset(src: Path, dst: Path, year_range: Tuple[int, int]) -> None:
     if not src.exists():
-        print(f"[WARN] 源文件不存在：{src}")
+        print(f"[WARN] Source file does not exist: {src}")
         return
 
-    print(f"[INFO] 读取 {src} ...")
+    print(f"[INFO] Reading {src} ...")
     ds = xr.open_dataset(src, chunks=CHUNKS if "time" in CHUNKS else None)
     try:
         years = year_range
@@ -37,31 +37,31 @@ def _slice_dataset(src: Path, dst: Path, year_range: Tuple[int, int]) -> None:
         elif "time" in ds.coords:
             sliced = ds.sel(time=slice(f"{years[0]}-01-01", f"{years[1]}-12-31"))
         else:
-            raise ValueError("数据集中缺少 year/time 维度，无法切片")
+            raise ValueError("Dataset is missing year/time dimension; cannot slice")
 
-        print(f"[INFO] 裁剪后形状：{sliced.dims}")
+        print(f"[INFO] Sliced dimensions: {sliced.dims}")
         sliced = sliced.load()
 
         encoding = {var: COMPRESSION for var in sliced.data_vars}
         tmp_path = dst.with_suffix(dst.suffix + ".tmp")
-        print(f"[INFO] 写出 {dst} ...")
+        print(f"[INFO] Writing {dst} ...")
         sliced.to_netcdf(tmp_path, encoding=encoding)
         os.replace(tmp_path, dst)
-        print(f"[INFO] 完成：{dst}")
+        print(f"[INFO] Done: {dst}")
     finally:
         ds.close()
 
 
 def main(argv: Iterable[str] | None = None) -> None:
-    ap = argparse.ArgumentParser(description="切片 LUH2 states/transitions 到 2010-2020")
+    ap = argparse.ArgumentParser(description="Slice LUH2 states/transitions to 2010-2020")
     ap.add_argument("--states", type=Path, default=DEFAULT_STATES,
-                    help="原始 LUH2 states 文件路径")
+                    help="Path to raw LUH2 states file")
     ap.add_argument("--transitions", type=Path, default=DEFAULT_TRANSITIONS,
-                    help="原始 LUH2 transitions 文件路径")
+                    help="Path to raw LUH2 transitions file")
     ap.add_argument("--out-dir", type=Path, default=None,
-                    help="输出目录（默认与源文件相同）")
-    ap.add_argument("--start", type=int, default=YEAR_RANGE[0], help="开始年份")
-    ap.add_argument("--end", type=int, default=YEAR_RANGE[1], help="结束年份（含）")
+                    help="Output directory (defaults to source file directory)")
+    ap.add_argument("--start", type=int, default=YEAR_RANGE[0], help="Start year")
+    ap.add_argument("--end", type=int, default=YEAR_RANGE[1], help="End year (inclusive)")
     args = ap.parse_args(list(argv) if argv is not None else None)
 
     year_range = (min(args.start, args.end), max(args.start, args.end))

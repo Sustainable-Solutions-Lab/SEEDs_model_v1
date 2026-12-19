@@ -1115,9 +1115,9 @@ def _expand_luc_country_to_commodity(
             expanded_rows.append(row)
             continue
 
-        if process == "De/Reforestation_crop":
+        if process in {"De/Reforestation_crop", "Deforestation_crop", "Reforestation_crop"}:
             alloc = crop_lookup.get((str(m49), year_int))
-        elif process == "De/Reforestation_pasture":
+        elif process in {"De/Reforestation_pasture", "Deforestation_pasture", "Reforestation_pasture"}:
             alloc = pasture_lookup.get((str(m49), year_int))
         else:
             expanded_rows.append(row)
@@ -1874,6 +1874,8 @@ def _build_lulucf_history_detail(
     lulucf_long["Process"] = _clean_string(lulucf_long["Land Category"])
     lulucf_long["GHG"] = _clean_string(lulucf_long["GHG"]).str.upper()
     lulucf_long["Source_Module"] = "LULUCF"
+    from luc_process_labels import normalize_historical_labels, FOREST_CONVERSION_PROCESSES
+    lulucf_long = normalize_historical_labels(lulucf_long)
 
     valid_processes = {
         "Wood harvest",
@@ -1883,6 +1885,7 @@ def _build_lulucf_history_detail(
         "Savanna fire",
         "Peatlands fire",
     }
+    valid_processes.update(FOREST_CONVERSION_PROCESSES)
     lulucf_long = lulucf_long[lulucf_long["Process"].isin(valid_processes)].copy()
     before_alloc = lulucf_long.copy()
     lulucf_long = _expand_luc_country_to_commodity(
@@ -1894,7 +1897,7 @@ def _build_lulucf_history_detail(
     _validate_luc_group_conservation(before_alloc, lulucf_long)
 
     valid_mask = pd.Series(True, index=lulucf_long.index)
-    split_processes = {"De/Reforestation_crop", "De/Reforestation_pasture"}
+    split_processes = {"De/Reforestation_crop", "De/Reforestation_pasture", "Deforestation_crop", "Deforestation_pasture", "Reforestation_crop", "Reforestation_pasture"}
     for process in valid_processes - split_processes:
         valid_items = valid_items_by_process.get(process, set())
         if valid_items:
@@ -2022,7 +2025,7 @@ def _build_luc_validation_2020(
     summary_by_ctry_proc_item: pd.DataFrame,
     main_summary_path: Path,
 ) -> pd.DataFrame:
-    split_processes = {"De/Reforestation_crop", "De/Reforestation_pasture"}
+    split_processes = {"De/Reforestation_crop", "De/Reforestation_pasture", "Deforestation_crop", "Deforestation_pasture", "Reforestation_crop", "Reforestation_pasture"}
     if summary_by_ctry_proc_item.empty or not main_summary_path.exists():
         return pd.DataFrame()
 

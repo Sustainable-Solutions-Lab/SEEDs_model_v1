@@ -45,8 +45,9 @@ V2_AXIS_COLS = [
 PALE_RESULT_COLS = list(getattr(panel_v2, "PALE_RESULT_COLS", []))
 
 
-CONFIG = copy.deepcopy(summary_base.CONFIG)
-CONFIG["panel_root_dir"] = str(panel_v2.CONFIG.get("output_dir", "") or "")
+from run_settings import workflow_config
+
+CONFIG = workflow_config("S5_3_2_panel_data_summary_v2")
 _ORIG_PARSE_SCENARIO_ID = summary_base._parse_scenario_id
 _ORIG_NORMALISE_PANEL_RESULTS = summary_base._normalise_panel_results
 

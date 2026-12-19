@@ -5,6 +5,7 @@
 # Attaches Region_label_new and Region_agg1..Region_agg5 to outputs
 # Keeps system shares / rations parameterization as in v2 (region heuristics) but *labels* follow dict_v3.xlsx
 
+from config_paths import get_data_path
 import os
 from pathlib import Path
 from typing import Dict, List
@@ -17,7 +18,7 @@ DAIRY_FRACTION = {
     'sheep': 0.15,   # Assuming 15% for dairy
     'goat': 0.25,    # Assuming 25% for dairy
 }
-from config_paths import get_input_base
+from config_paths import get_input_base, get_src_base
 
 YEARS = list(range(2010, 2021))
 YCOLS  = [f"Y{y}" for y in YEARS]
@@ -262,7 +263,7 @@ def load_inputs(base: Path):
         prod = prod[pd.to_numeric(prod['Select'], errors='coerce') == 1]
     
     # Read GLEAM dry-matter conversion factors.
-    src_path = base.parent/"src"
+    src_path = Path(get_src_base())
     gleam_tab31 = pd.read_excel(src_path/"GLEAM_3.0_Supplement_S1.xlsx", sheet_name="Tab. S.3.1")
     dm_df = gleam_tab31[['Unnamed: 1','Unnamed: 2']].dropna()
     dm_df.columns = ['Crop','DM_percent']
@@ -298,15 +299,15 @@ def to_head_df_filter(df: pd.DataFrame, valid_codes: set) -> pd.DataFrame:
 
 def build_heads_all(prod: pd.DataFrame, valid_codes: set) -> dict:
     # Print all possible species names.
-    print("\n=== FAO数据中的所有物种名称 ===")
+    print("\n=== All species names in FAO data ===")
     unique_items = prod['Item'].unique()
-    print("\n涉及骆驼、羊驼的物种:")
+    print("\nSpecies involving camels/camelids:")
     for item in sorted(unique_items):
         if any(x in item.lower() for x in ['camel', 'llama', 'alpaca']):
             print(f"- {item}")
     
     # Print original data availability by species.
-    print("\n=== FAO原始数据中新增物种的情况 ===")
+    print("\n=== Newly added species in raw FAO data ===")
     new_items = {
         'Horses': 'horse',
         'Llamas and alpacas': 'llamas', 
@@ -323,12 +324,12 @@ def build_heads_all(prod: pd.DataFrame, valid_codes: set) -> dict:
         else:
             df = prod[(prod['Element']=='Stocks') & (prod['Item']==item)]
         if not df.empty:
-            print(f"总记录数: {len(df)}")
-            print(f"包含数据的国家数: {df['Area'].nunique()}")
+            print(f"Total records: {len(df)}")
+            print(f"Countries with data: {df['Area'].nunique()}")
             nonzero = df[YCOLS].astype(float).gt(0).sum()
-            print(f"每年非零值数: {dict(zip(YEARS, nonzero))}")
+            print(f"Non-zero counts per year: {dict(zip(YEARS, nonzero))}")
         else:
-            print("没有找到相关数据")
+            print("No matching data found")
     
     chickens_stock = to_head_df_filter(prod[(prod['Element']=='Stocks') & (prod['Item']=='Chickens')][['Area','M49_Country_Code','Unit'] + YCOLS].copy(), valid_codes)
     layers_hen     = to_head_df_filter(prod[(prod['Element']=='Laying') & (prod['Item'].isin(['Hen eggs in shell, fresh','Eggs Primary']))][['Area','M49_Country_Code','Unit'] + YCOLS].copy(), valid_codes)
@@ -480,18 +481,18 @@ def main():
     heads_raw = build_heads_all(prod, valid_codes)
     
     # Print data availability for newly added species.
-    print("\n=== 检查新增物种的数据 ===")
+    print("\n=== Checking data for newly added species ===")
     new_species = ['horse', 'llamas', 'mules_and_hinnies', 'dairy_camel', 'meat_camel', 'asses']
     for sp in new_species:
         if sp in heads_raw:
-            print(f"\n{sp} 数据概况:")
+            print(f"\n{sp} data overview:")
             df = heads_raw[sp]
             if df is not None and not df.empty:
-                print(f"行数: {len(df)}")
-                print(f"包含的年份: {[col for col in df.columns if col.startswith('Y')]}")
-                print(f"非零值的年份数: {df[[col for col in df.columns if col.startswith('Y')]].astype(float).gt(0).sum().sum()}")
+                print(f"Row count: {len(df)}")
+                print(f"Included years: {[col for col in df.columns if col.startswith('Y')]}")
+                print(f"Non-zero year entries: {df[[col for col in df.columns if col.startswith('Y')]].astype(float).gt(0).sum().sum()}")
             else:
-                print(f"{sp} 数据为空")
+                print(f"{sp} data is empty")
     # Build country->region mapping (dict sheet) + param-region (for system shares/rations)
     country_region = build_country_region_from_dict(feed, reg_keep)
     # Params
@@ -537,29 +538,29 @@ def main():
     per_as_wide = {sp: per_head_wide(df, heads_map[sp]) for sp, df in alloc_asis.items()}
     
     # Check feed allocation and unit requirements for each new species.
-    print("\n=== 检查饲料分配和单位需求 ===")
+    print("\n=== Checking feed allocation and unit requirements ===")
     new_species = ['horse', 'llamas', 'mules_and_hinnies', 'dairy_camel', 'meat_camel', 'asses']
     for sp in new_species:
         print(f"\n{sp}:")
         if sp in alloc_dm:
-            print(f"分配的饲料DM数:")
+            print(f"Allocated feed DM:")
             df = alloc_dm[sp]
             if df is not None and not df.empty:
-                print(f"总行数: {len(df)}")
-                print(f"分配的非零值数: {(df['alloc'] > 0).sum()}")
+                print(f"Total rows: {len(df)}")
+                print(f"Non-zero allocations: {(df['alloc'] > 0).sum()}")
             else:
-                print("没有分配到饲料DM")
+                print("No feed DM allocated")
         
         if sp in per_dm_wide:
-            print(f"单位需求计算结果:")
+            print(f"Unit requirement results:")
             df = per_dm_wide[sp]
             if df is not None and not df.empty:
-                print(f"总行数: {len(df)}")
+                print(f"Total rows: {len(df)}")
                 year_cols = [col for col in df.columns if col.startswith('Y')]
                 nonzero_counts = df[year_cols].astype(float).gt(0).sum()
-                print(f"每年非零值数: {dict(nonzero_counts)}")
+                print(f"Non-zero counts per year: {dict(nonzero_counts)}")
             else:
-                print("没有单位需求数据")
+                print("No unit requirement data")
     # Grass
     grass_ratio = compute_grass_ratio(country_region, system_shares_df)
     # Crop DM total per head
@@ -613,7 +614,7 @@ def main():
         grass_dm_final      = pd.DataFrame(columns=['Species','Area','M49_Country_Code']+[f"Y{y}" for y in YEARS])
 
     # Export
-    out = base.parent/"src"/"unit_feed_crops_per_head_region_system_2010_2020_v3.xlsx"
+    out = Path(get_data_path('unit_feed_crops_per_head_region_system_2010_2020_v3_xlsx'))
     with pd.ExcelWriter(out, engine='xlsxwriter') as w:
         # Combine all kgDM_per_head sheets
         dm_frames = []

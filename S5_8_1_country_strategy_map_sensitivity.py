@@ -31,6 +31,7 @@ Main outputs:
 - figure3d/figure3d_data_quality.csv
 """
 from __future__ import annotations
+from config_paths import workflow_output
 
 import argparse
 import copy
@@ -40,36 +41,19 @@ from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 import numpy as np
 import pandas as pd
 
-from config_paths import get_results_base
+from config_paths import get_code_root, get_results_base, require_results_child
 import S5_6_1_max_emission_reduction_potential as s56
 import S5_7_1_strategy_endpoint_rerun_max_reduction_potential as s57
 from S5_cost_summary_outputs import write_sensitivity_cost_summaries
 
 
-CODE_ROOT = Path(__file__).resolve().parents[2]
+CODE_ROOT = Path(get_code_root())
 ALLOWED_OUTPUT_ROOT = (CODE_ROOT / "output").resolve()
 
 
-def _is_within(path: Path, parent: Path) -> bool:
-    try:
-        path.relative_to(parent)
-        return True
-    except ValueError:
-        return False
-
-
 def ensure_output_child(path: Path) -> Path:
-    """Resolve a runtime target and require a strict child of Code/output."""
-
-    resolved = Path(path).expanduser().resolve()
-    if resolved == ALLOWED_OUTPUT_ROOT or not _is_within(
-        resolved, ALLOWED_OUTPUT_ROOT
-    ):
-        raise ValueError(
-            "S5.8 output must be a strict child of Code/output; "
-            f"got {resolved}"
-        )
-    return resolved
+    """Use the shared local-output policy while retaining explicit Code/output targets."""
+    return require_results_child(path, legacy_output_root=ALLOWED_OUTPUT_ROOT)
 
 
 PLOT_PROCESS_NAMES = {
@@ -85,58 +69,13 @@ PLOT_PROCESS_NAMES = {
 }
 
 
-CONFIG = {
-    "year": 2080,
-    "output_dir": "",
-    "runs_subdir": "runs",
-    "scenario_prefix": "S5_8",
-    "baseline_scenario_id": "BASE_S5_8_REFERENCE",
-    "nutrition_profile_sheet": "low_land_new",
-    "mc_sheet_prefer": "MC_effect_low_land_new",
-    "strategy_process_config_path": str(s57.DEFAULT_STRATEGY_PROCESS_CONFIG),
-    "strategy_process_config_strict": True,
-    "eligible_kinds": list(s57.STRATEGY_KIND_ORDER),
-    "country_filter": [],
-    "max_countries": None,
-    "run_reference": True,
-    "resume": False,
-    "clear_existing_run_dirs_when_no_resume": False,
-    "stop_on_error": False,
-    "dry_run": False,
-    "validate_fast_nonluc_emissions": True,
-    "validate_market_balance": True,
-    "market_gap_max_rate": 0.05,
-    "minimum_positive_domestic_reduction_gt": 1e-12,
-    "minimum_positive_cost_abatement_tco2eq": 1e-6,
-    "write_summary_outputs": True,
-    "sampling": copy.deepcopy(s57.CONFIG.get("sampling", {}) or {}),
-    "endpoint_value_by_kind": copy.deepcopy(s57.CONFIG.get("endpoint_value_by_kind", {}) or {}),
-    "endpoint_u_by_kind": copy.deepcopy(s57.CONFIG.get("endpoint_u_by_kind", {}) or {}),
-    "unknown_kind_u": s57.CONFIG.get("unknown_kind_u", 0.5),
-    "mc_non_ef_mode": s57.CONFIG.get("mc_non_ef_mode", "shared"),
-    "mc_ef_mode": s57.CONFIG.get("mc_ef_mode", "shared"),
-    "ef_process_mode": s57.CONFIG.get("ef_process_mode", "all"),
-    "override_cfg": {
-        **copy.deepcopy(s57.CONFIG.get("override_cfg", {}) or {}),
-        "nutrition_profile_sheet": "low_land_new",
-        # Figure 3d is a country-local intervention comparison against one
-        # common reference, not one of the low/medium/high bioenergy panels.
-        # Keep this explicit so a caller cannot inherit a panel a-c setting.
-        "bioenergy_enabled": False,
-        "cost_calculation_method": "unit_cost",
-        "base_cost_calculation_method": "off",
-        "debug_level": 0,
-        "batch_mode": False,
-        "linear_enable_infeasible_iis": False,
-        "linear_enable_violation_iis": False,
-        "linear_enable_output_diagnostics": False,
-        "linear_enable_verbose_logging": False,
-    },
-}
+from run_settings import workflow_config
+
+CONFIG = workflow_config("S5_8_1_country_strategy_map_sensitivity")
 
 
 def _default_output_dir() -> Path:
-    return Path(get_results_base()) / "Country_Strategy_Map_Sensitivity"
+    return workflow_output('s58')
 
 
 def _output_dir(cfg: Mapping[str, object]) -> Path:

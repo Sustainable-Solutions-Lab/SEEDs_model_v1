@@ -31,39 +31,9 @@ import S5_7_1_strategy_endpoint_rerun_max_reduction_potential as s57
 from S5_cost_summary_outputs import write_sensitivity_cost_summaries
 
 
-CONFIG: Dict[str, object] = {
-    "source_dir": "",
-    "output_dir": "",
-    "runs_subdir": "runs",
-    "year": 2080,
-    "target_emissions_gt": float(
-        (s57.CONFIG.get("cdr_price", {}) or {}).get("target_emissions_gt", 0.0) or 0.0
-    ),
-    "land_price_grid_usd_per_tco2eq": copy.deepcopy(
-        (s57.CONFIG.get("cdr_price", {}) or {}).get("land_price_grid_usd_per_tco2eq", [])
-    ),
-    "partial_baseline_value_by_kind": copy.deepcopy(
-        (s57.CONFIG.get("cdr_price", {}) or {}).get("partial_baseline_value_by_kind", {})
-    ),
-    "strict_strategy_fractions": True,
-    "resume": True,
-    "dry_run": False,
-    "stop_on_error": False,
-    "max_cost_levels": None,
-    "validate_fast_nonluc_emissions": True,
-    "validate_market_balance": True,
-    "market_gap_max_rate": 0.05,
-    "override_cfg": {
-        **copy.deepcopy(s57.CONFIG.get("override_cfg", {}) or {}),
-        "cost_calculation_method": "unit_cost",
-        "debug_level": 0,
-        "batch_mode": False,
-        "linear_enable_infeasible_iis": False,
-        "linear_enable_violation_iis": False,
-        "linear_enable_output_diagnostics": False,
-        "linear_enable_verbose_logging": False,
-    },
-}
+from run_settings import workflow_config
+
+CONFIG = workflow_config("S5_7_3_strategy_macc_cdr_price")
 
 
 def _source_dir(cfg: Mapping[str, object]) -> Path:

@@ -39,7 +39,7 @@ class _DebugMessageFilter(logging.Filter):
         if _get_debug_level() >= 2:
             return True
         msg = record.getMessage()
-        if "[DEBUG" in msg or "【DEBUG】" in msg:
+        if "[DEBUG" in msg:
             return False
         return True
 
@@ -360,7 +360,7 @@ class LivestockEmissionsCalculator:
                     m49_str = _normalize_m49_for_comparison(m49_code)
                     if m49_str:
                         self.m49_to_region[m49_str] = str(region).strip()
-            logger.info(f" 加载了 {len(self.m49_to_region)} 个国家的区域映射(Region_market_full)")
+            logger.info(f" Loaded region mapping (Region_market_full) for {len(self.m49_to_region)} countries")
             self.region_to_m49_codes = {}
             for m49_code, region_name in self.m49_to_region.items():
                 self.region_to_m49_codes.setdefault(str(region_name), []).append(str(m49_code))
@@ -381,7 +381,7 @@ class LivestockEmissionsCalculator:
                         self.valid_m49_codes.add(m49_str)
                     except (ValueError, TypeError):
                         continue
-                logger.info(f" 筛选出 {len(self.valid_m49_codes)} 个有效国家（Region_label_new != 'no'）")
+                logger.info(f" Selected {len(self.valid_m49_codes)} valid countries (Region_label_new != 'no')")
             except Exception as e2:
                 logger.warning(f"WARNING: failed to filter valid years: {e2}")
                 self.valid_m49_codes = set(self.m49_to_region.keys())
@@ -459,7 +459,7 @@ class LivestockEmissionsCalculator:
         
         # Check parameter column names, especially year columns.
         year_cols = [col for col in self.gle_params.columns if str(col).startswith('Y') or str(col).startswith('2')]
-        logger.info(f"[INFO] GLE_parameters年份列: {year_cols[:5]}...{year_cols[-3:] if len(year_cols) > 5 else year_cols}")
+        logger.info(f"[INFO] GLE_parameters year columns: {year_cols[:5]}...{year_cols[-3:] if len(year_cols) > 5 else year_cols}")
         
         # Select rows with Select=1.
         self.gle_params = self.gle_params[self.gle_params['Select'] == 1].copy()
@@ -842,7 +842,7 @@ class LivestockEmissionsCalculator:
             df = df[df['M49_Country_Code'].isin(valid_m49_codes)].copy()
             rows_after = len(df)
             if rows_before > rows_after:
-                logger.info(f"[INFO] 历史排放数据过滤掉 {rows_before - rows_after} 行无效国家")
+                logger.info(f"[INFO] Filtered out {rows_before - rows_after} invalid-country rows from historical emissions")
         
         # Select livestock-related emissions processes.
         if 'Element' not in df.columns:
@@ -853,7 +853,7 @@ class LivestockEmissionsCalculator:
         
         if df_livestock.empty:
             logger.info("WARNING: historical emissions block not found in the source file")
-            logger.info(f"  可用的Element: {df['Element'].unique()[:10]}")
+            logger.info(f"  Available Elements: {df['Element'].unique()[:10]}")
             return {k: None for k in results_by_ghg.keys()}
         
         logger.info(f"[DEBUG] Found {len(df_livestock)} rows of livestock emissions (before Item filter)")
@@ -883,9 +883,9 @@ class LivestockEmissionsCalculator:
             
             if items_before > items_after:
                 invalid_items = set(df[df['Element'].isin(element_mappings.keys())]['Item'].unique()) - valid_items
-                logger.info(f"[INFO]  按dict_v3过滤Item: {items_before} ?? {items_after} 行 ({items_unique_before} ?? {items_unique_after} 种商品)")
+                logger.info(f"[INFO] Filtered Items by dict_v3: {items_before} -> {items_after} rows ({items_unique_before} -> {items_unique_after} commodities)")
                 if invalid_items:
-                    logger.info(f"   过滤掉的无效Item ({len(invalid_items)}种): {list(invalid_items)[:10]}")
+                    logger.info(f"   Filtered out invalid Items ({len(invalid_items)}): {list(invalid_items)[:10]}")
         
         logger.info(f"[DEBUG] Found {len(df_livestock)} rows of livestock emissions (after Item filter)")
         
@@ -1253,20 +1253,20 @@ class LivestockEmissionsCalculator:
         label: str,
     ) -> Tuple[pd.DataFrame, Optional[str]]:
         """Prepare one-year production aggregated by country-item for vectorized livestock calculations."""
-        logger.info(f"\n=== {label} 调试 (year={year}) ===")
-        logger.info(f"[DEBUG] 输入production_df: {len(production_df)} 行")
+        logger.info(f"\n=== {label} debug (year={year}) ===")
+        logger.info(f"[DEBUG] Input production_df: {len(production_df)} rows")
         if not production_df.empty:
-            logger.info(f"[DEBUG] 列名: {list(production_df.columns)}")
-            logger.info(f"[DEBUG] 年份分布: {production_df['year'].unique() if 'year' in production_df.columns else 'N/A'}")
+            logger.info(f"[DEBUG] Columns: {list(production_df.columns)}")
+            logger.info(f"[DEBUG] Year distribution: {production_df['year'].unique() if 'year' in production_df.columns else 'N/A'}")
 
         if 'year' in production_df.columns:
             production_df = production_df[production_df['year'] == year].copy()
-            logger.info(f"[DEBUG] 筛选year={year}后: {len(production_df)} 行")
+            logger.info(f"[DEBUG] After filtering year={year}: {len(production_df)} rows")
             if production_df.empty:
                 logger.warning(f" WARNING: no data after filtering year={year}; skipping")
                 return pd.DataFrame(), None
         else:
-            logger.warning(" WARNING: production_df没有year列！")
+            logger.warning("WARNING: production_df is missing 'year' column.")
 
         commodity_col = 'Commodity' if 'Commodity' in production_df.columns else (
             'commodity' if 'commodity' in production_df.columns else 'Item'
@@ -1275,14 +1275,14 @@ class LivestockEmissionsCalculator:
             logger.info("WARNING: commodity column not found")
             return pd.DataFrame(), None
         if 'M49_Country_Code' not in production_df.columns or 'production_t' not in production_df.columns:
-            logger.warning("WARNING: production_df缺少M49_Country_Code或production_t列")
+            logger.warning("WARNING: production_df is missing 'M49_Country_Code' or 'production_t' column")
             return pd.DataFrame(), commodity_col
 
         allowed_set = {str(item).strip() for item in allowed_items if str(item).strip()}
         work = production_df[['M49_Country_Code', commodity_col, 'production_t']].copy()
         work[commodity_col] = work[commodity_col].astype(str).str.strip()
         work = work[work[commodity_col].isin(allowed_set)].copy()
-        logger.info(f"{label}候选商品筛选后: {len(work)} 行")
+        logger.info(f"{label} after candidate commodity filter: {len(work)} rows")
         if work.empty:
             return pd.DataFrame(), commodity_col
 
@@ -1301,7 +1301,7 @@ class LivestockEmissionsCalculator:
             .sum()
             .rename(columns={commodity_col: 'Item'})
         )
-        logger.info(f"{label}聚合后: {len(grouped)} 行, 国家={grouped['M49_Country_Code'].nunique()}, 商品={grouped['Item'].nunique()}")
+        logger.info(f"{label} after aggregation: {len(grouped)} rows, countries={grouped['M49_Country_Code'].nunique()}, commodities={grouped['Item'].nunique()}")
         return grouped, commodity_col
     
     def calculate_milk_animals(self,
@@ -1328,7 +1328,7 @@ class LivestockEmissionsCalculator:
                 fao_item = mapping['Item']  # Names from Item_Production_Map
                 dairy_production_items.append(fao_item)
         
-        logger.info(f"识别的dairy FAOSTAT商品 ({len(dairy_production_items)} 种): {dairy_production_items}")
+        logger.info(f"Identified dairy FAOSTAT items ({len(dairy_production_items)}): {dairy_production_items}")
 
         grouped, _ = self._prepare_production_agg(
             production_df,
@@ -1343,7 +1343,7 @@ class LivestockEmissionsCalculator:
         grouped['Item_Emis'] = grouped['Item'].map(self.production_to_emis)
         missing_prod_map = grouped['Item_Emis'].isna().sum()
         if missing_prod_map:
-            logger.info(f"  WARNING: {missing_prod_map} 条dairy记录未找到 production mapping")
+            logger.info(f"  WARNING: {missing_prod_map} dairy records have no production mapping")
         grouped = grouped.dropna(subset=['Item_Emis']).copy()
         if grouped.empty:
             return pd.DataFrame()
@@ -1359,7 +1359,7 @@ class LivestockEmissionsCalculator:
         grouped = grouped.merge(yield_map_df, on='Item_Emis', how='left')
         missing_yield_map = grouped['Yield_Item'].isna().sum()
         if missing_yield_map:
-            logger.info(f"  WARNING: {missing_yield_map} 条dairy记录缺少 yield mapping")
+            logger.info(f"  WARNING: {missing_yield_map} dairy records are missing yield mapping")
         grouped = grouped.dropna(subset=['Yield_Item']).copy()
         if grouped.empty:
             return pd.DataFrame()
@@ -1390,7 +1390,7 @@ class LivestockEmissionsCalculator:
                 .map(default_yields)
                 .fillna(1.0)
             )
-            logger.info(f"  [DAIRY_FIX] {int(missing_yield_mask.sum())} 条dairy记录使用默认yield")
+            logger.info(f"  [DAIRY_FIX] {int(missing_yield_mask.sum())} dairy records using default yield")
 
         grouped['yield_multiplier'] = [
             self._get_yield_multiplier(m49_code, item_emis, year)
@@ -1414,7 +1414,7 @@ class LivestockEmissionsCalculator:
         result.loc[~layer_mask, 'milk_animals'] = grouped.loc[~layer_mask, 'producing_animals'].to_numpy()
         result.loc[layer_mask, 'laying'] = grouped.loc[layer_mask, 'producing_animals'].to_numpy()
 
-        logger.info(f"计算得到 {len(result)} 个dairy动物流量记录")
+        logger.info(f"Computed {len(result)} dairy animal flow records")
         return result
     
     def calculate_meat_animals(self,
@@ -1444,7 +1444,7 @@ class LivestockEmissionsCalculator:
                 fao_item = mapping['Item']  # Names from Item_Production_Map
                 meat_production_items.append(fao_item)
         
-        logger.info(f"识别的肉类FAOSTAT商品 ({len(meat_production_items)} 种): {meat_production_items}")
+        logger.info(f"Identified meat FAOSTAT items ({len(meat_production_items)}): {meat_production_items}")
 
         grouped, _ = self._prepare_production_agg(
             production_df,
@@ -1459,7 +1459,7 @@ class LivestockEmissionsCalculator:
         grouped['Item_Emis'] = grouped['Item'].map(self.production_to_emis)
         missing_prod_map = grouped['Item_Emis'].isna().sum()
         if missing_prod_map:
-            logger.info(f"  WARNING: {missing_prod_map} 条meat记录未找到 production mapping")
+            logger.info(f"  WARNING: {missing_prod_map} meat records have no production mapping")
         grouped = grouped.dropna(subset=['Item_Emis']).copy()
         if grouped.empty:
             return pd.DataFrame()
@@ -1475,7 +1475,7 @@ class LivestockEmissionsCalculator:
         grouped = grouped.merge(yield_map_df, on='Item_Emis', how='left')
         missing_yield_map = grouped['Yield_Item'].isna().sum()
         if missing_yield_map:
-            logger.info(f"  WARNING: {missing_yield_map} 条meat记录缺少 carcass mapping")
+            logger.info(f"  WARNING: {missing_yield_map} meat records are missing carcass mapping")
         grouped = grouped.dropna(subset=['Yield_Item']).copy()
         if grouped.empty:
             return pd.DataFrame()
@@ -1504,7 +1504,7 @@ class LivestockEmissionsCalculator:
         grouped['carcass_weight_t'] = pd.to_numeric(grouped['carcass_weight_t'], errors='coerce') * pd.to_numeric(grouped['yield_multiplier'], errors='coerce').fillna(1.0)
         missing_yield = (grouped['carcass_weight_t'].fillna(0.0) <= 0).sum()
         if missing_yield:
-            logger.warning(f"  WARNING: {int(missing_yield)} 条meat记录仍缺少 yield value，将跳过")
+            logger.warning(f"  WARNING: {int(missing_yield)} meat records still lack yield value and will be skipped")
         grouped = grouped[grouped['carcass_weight_t'] > 0].copy()
         if grouped.empty:
             return pd.DataFrame()
@@ -1513,7 +1513,7 @@ class LivestockEmissionsCalculator:
         grouped['slaughtered'] = grouped['production_t'] / grouped['carcass_weight_t']
         result = grouped[['M49_Country_Code', 'Item', 'Item_Emis', 'year', 'production_t', 'carcass_weight_t', 'slaughtered']].copy()
 
-        logger.info(f"计算得到 {len(result)} 个肉类动物流量记录")
+        logger.info(f"Computed {len(result)} meat animal flow records")
         return result
     
     def calculate_egg_animals(self,
@@ -1531,7 +1531,7 @@ class LivestockEmissionsCalculator:
             DataFrame containing laying animal counts.
         """
         # Information
-        logger.info(f"\n=== calculate_egg_animals 调试 (year={year}) ===")
+        logger.info(f"\n=== calculate_egg_animals debug (year={year}) ===")
         
         # Determine the commodity column name.
         commodity_col = 'Commodity' if 'Commodity' in production_df.columns else (
@@ -1545,12 +1545,12 @@ class LivestockEmissionsCalculator:
                 fao_item = mapping['Item']
                 egg_production_items.append(fao_item)
         
-        logger.info(f"识别的蛋类FAOSTAT商品: {egg_production_items}")
+        logger.info(f"Identified egg FAOSTAT items: {egg_production_items}")
         
         # Check which egg commodities appear in production_df.
         available_items = production_df[commodity_col].unique()
         matching_items = set(available_items) & set(egg_production_items)
-        logger.info(f"production_df中的蛋类商品: {list(matching_items)}")
+        logger.info(f"Egg items in production_df: {list(matching_items)}")
         
         results = []
         
@@ -1608,7 +1608,7 @@ class LivestockEmissionsCalculator:
                 else:
                     logger.warning(f"  WARNING: {item_emis} ({laying_fao_item}) has no production data")
         
-        logger.info(f"计算得到 {len(results)} 个蛋类动物流量记录")
+        logger.info(f"Computed {len(results)} egg animal flow records")
         return pd.DataFrame(results)
     
     def get_carcass_weight(self, m49_code: int, item: str, element: str, year: int) -> float:
@@ -1641,13 +1641,13 @@ class LivestockEmissionsCalculator:
         region_avg = self._lookup_hist_region_mean(m49_code, item, element, year_col)
         if region_avg is not None and region_avg > 0:
             region_avg_t = region_avg * KG_TO_TONNE
-            logger.debug(f"   {item} M49={m49_code} 使用{region}区域平均胴体重: {region_avg_t:.4f} t/head")
+            logger.debug(f"   {item} M49={m49_code} using {region} regional mean carcass weight: {region_avg_t:.4f} t/head")
             return region_avg_t
 
         global_avg = self._lookup_hist_global_mean(item, element, year_col)
         if global_avg is not None and global_avg > 0:
             global_avg_t = global_avg * KG_TO_TONNE
-            logger.debug(f"   {item} M49={m49_code} 使用全球平均胴体重: {global_avg_t:.4f} t/head")
+            logger.debug(f"   {item} M49={m49_code} using global mean carcass weight: {global_avg_t:.4f} t/head")
             return global_avg_t
 
         return 0.0
@@ -1672,12 +1672,12 @@ class LivestockEmissionsCalculator:
         region = self.m49_to_region.get(_normalize_m49_for_comparison(m49_code))
         region_avg = self._lookup_hist_region_mean(m49_code, item, element, year_col)
         if region_avg is not None and region_avg > 0:
-            logger.debug(f"   {item} M49={m49_code} 使用{region}区域平均产蛋率: {region_avg:.4f} t/head")
+            logger.debug(f"   {item} M49={m49_code} using {region} regional mean egg yield: {region_avg:.4f} t/head")
             return region_avg
 
         global_avg = self._lookup_hist_global_mean(item, element, year_col)
         if global_avg is not None and global_avg > 0:
-            logger.debug(f"   {item} M49={m49_code} 使用全球平均产蛋率: {global_avg:.4f} t/head")
+            logger.debug(f"   {item} M49={m49_code} using global mean egg yield: {global_avg:.4f} t/head")
             return global_avg
 
         return 0.0
@@ -1748,7 +1748,7 @@ class LivestockEmissionsCalculator:
             animals_value, _ = self._lookup_hist_row_value(m49_code, item, 'Milk Animals', year_col)
             if prod_value is not None and animals_value is not None and prod_value > 0 and animals_value > 0:
                 calculated_yield = float(prod_value) / float(animals_value)
-                logger.info(f"  [YIELD_CALC] {item} M49={m49_code}: 从Production({prod_value:.0f}t) / Milk Animals({animals_value:.0f}head) 计算yield = {calculated_yield:.4f} t/head")
+                logger.info(f"  [YIELD_CALC] {item} M49={m49_code}: computed yield = {calculated_yield:.4f} t/head from Production({prod_value:.0f}t) / Milk Animals({animals_value:.0f}head)")
                 return calculated_yield
 
         region = self.m49_to_region.get(_normalize_m49_for_comparison(m49_code))
@@ -1756,13 +1756,13 @@ class LivestockEmissionsCalculator:
         unit_fallback = self._hist_unit_by_item_element.get((str(item).strip(), str(element).strip()), '')
         if region_avg is not None and region_avg > 0:
             region_avg_t = _convert_yield_unit(region_avg, str(unit_fallback), item)
-            logger.debug(f"   {item} M49={m49_code} 使用{region}区域平均产率: {region_avg_t:.6f} t/head")
+            logger.debug(f"   {item} M49={m49_code} using {region} regional mean yield: {region_avg_t:.6f} t/head")
             return float(region_avg_t)
 
         global_avg = self._lookup_hist_global_mean(item, element, year_col)
         if global_avg is not None and global_avg > 0:
             global_avg_t = _convert_yield_unit(global_avg, str(unit_fallback), item)
-            logger.debug(f"   {item} M49={m49_code} 使用全球平均产率: {global_avg_t:.6f} t/head")
+            logger.debug(f"   {item} M49={m49_code} using global mean yield: {global_avg_t:.6f} t/head")
             return float(global_avg_t)
 
         return 0.0
@@ -1779,10 +1779,10 @@ class LivestockEmissionsCalculator:
         Returns:
             DataFrame containing stocks.
         """
-        logger.info(f"\n--- 计算存栏 (year={year}) ---")
-        logger.info(f"输入animals_df: {len(animals_df)} 行")
+        logger.info(f"\n--- Calculating stock (year={year}) ---")
+        logger.info(f"Input animals_df: {len(animals_df)} rows")
         if not animals_df.empty:
-            logger.info(f"列名: {list(animals_df.columns)}")
+            logger.info(f"Columns: {list(animals_df.columns)}")
         
         work = animals_df.copy()
         work['M49_Country_Code'] = work['M49_Country_Code'].apply(_normalize_m49_for_comparison)
@@ -1849,6 +1849,37 @@ class LivestockEmissionsCalculator:
         # B04 reference ratios preserve observed 2020 production and stock.
         # Ratios are animal flows / standing herd and may legitimately exceed 1.
         reference = (self.scenario_params or {}).get('stock_ratio_reference', {})
+        from nonresident_livestock import validated_nonresident_keys
+        nonresident = (validated_nonresident_keys(
+            (self.scenario_params or {}).get('nonresident_stock_reference', {}))
+            if year >= 2020 else set())
+        nonresident_mask = pd.Series([(str(c),str(j)) in nonresident
+            for c,j in zip(work.M49_Country_Code,work.Item_Emis)],index=work.index)
+        if (nonresident_mask & work[['milk_animals','laying']].gt(0).any(axis=1)).any():
+            raise ValueError('Imported slaughter scope cannot exclude milk/egg resident stocks')
+        if nonresident.intersection(reference):
+            raise ValueError('Nonresident slaughter conflicts with resident stock ratio reference')
+        from resident_parent_activity import validated_resident_parent_keys
+        parent_contract = (self.scenario_params or {}).get('resident_parent_stock_reference', {})
+        parent_link = validated_resident_parent_keys(parent_contract) if year >= 2020 else set()
+        parent_link_mask = pd.Series([(str(c),str(j)) in parent_link
+            for c,j in zip(work.M49_Country_Code,work.Item_Emis)],index=work.index)
+        if parent_link.intersection(reference) or parent_link.intersection(nonresident):
+            raise ValueError('Resident parent activity conflicts with independent resident/nonresident stock reference')
+        if (parent_link_mask & work[['milk_animals','laying']].gt(0).any(axis=1)).any():
+            raise ValueError('Resident secondary meat activity cannot exclude milk/egg parent stock')
+        for code, child in parent_link:
+            parent_key = (code, parent_contract[(code, child)]['parent_commodity'])
+            if (parent_key not in reference or not np.isfinite(reference[parent_key]) or
+                    reference[parent_key] <= 0):
+                raise ValueError('Resident secondary product lacks reconciled positive parent stock reference')
+        if year >= 2020 and self.scenario_params.get('strict_stock_reference', False):
+            active=work[['milk_animals','slaughtered','laying','producing_animals']].gt(0).any(axis=1)
+            active &= ~(nonresident_mask | parent_link_mask)
+            missing=[(str(c),str(j)) for c,j in zip(work.loc[active,'M49_Country_Code'],
+                     work.loc[active,'Item_Emis']) if (str(c),str(j)) not in reference]
+            if missing:
+                raise ValueError('Missing reconciled physical-stock reference; no proxy DMI substitution: '+str(missing[:12]))
         if reference and year >= 2020:
             override = pd.Series([reference.get((str(c),str(j)), np.nan)
                                   for c,j in zip(work.M49_Country_Code,work.Item_Emis)], index=work.index)
@@ -1867,6 +1898,8 @@ class LivestockEmissionsCalculator:
         stock_values = [milk / ratio, slaughtered / ratio, laying / ratio, producing / ratio]
         animal_types = ['milk', 'meat', 'egg', 'producing']
         work['stock'] = np.select(conditions, stock_values, default=0.0)
+        work.loc[nonresident_mask,'stock'] = 0.
+        work.loc[parent_link_mask,'stock'] = 0.
         work['animal_type'] = np.select(conditions, animal_types, default='')
 
         result_df = work.loc[work['stock'] > 0, ['M49_Country_Code', 'Item', 'Item_Emis']].copy()
@@ -1876,6 +1909,10 @@ class LivestockEmissionsCalculator:
         # B04: independent background herds enter both feed and emissions once.
         if year >= 2020:
             background = self.scenario_params.get('background_stock_reference', {})
+            if nonresident.intersection(background):
+                raise ValueError('Nonresident slaughter conflicts with background resident stock')
+            if parent_link.intersection(background):
+                raise ValueError('Resident secondary product conflicts with independent background stock')
             if background:
                 extra = pd.DataFrame([dict(M49_Country_Code=_normalize_m49_for_comparison(c),
                     Item=j,Item_Emis=j,year=year,stock=float(heads),animal_type='background')
@@ -1885,11 +1922,11 @@ class LivestockEmissionsCalculator:
                     keep=[(c,j) not in bg_keys for c,j in zip(result_df.M49_Country_Code,result_df.Item_Emis)]
                     result_df=pd.concat([result_df.loc[keep],extra],ignore_index=True)
 
-        logger.info(f"输出stock_df: {len(result_df)} 行")
+        logger.info(f"Output stock_df: {len(result_df)} rows")
         if not result_df.empty:
-            logger.info(f"  奶类: {len(result_df[result_df['animal_type']=='milk'])} 行")
-            logger.info(f"  肉类: {len(result_df[result_df['animal_type']=='meat'])} 行")
-            logger.info(f"  蛋类: {len(result_df[result_df['animal_type']=='egg'])} 行")
+            logger.info(f"  Dairy: {len(result_df[result_df['animal_type']=='milk'])} rows")
+            logger.info(f"  Meat: {len(result_df[result_df['animal_type']=='meat'])} rows")
+            logger.info(f"  Egg: {len(result_df[result_df['animal_type']=='egg'])} rows")
         
         return result_df
 
@@ -2006,7 +2043,7 @@ class LivestockEmissionsCalculator:
                     
                     if len(valid_values) > 0:
                         region_avg = valid_values.mean()
-                        logger.debug(f"   {item} M49={m49_code} 使用{region}区域平均屠宰比例: {region_avg:.4f} (基于{len(valid_values)}个国家)")
+                        logger.debug(f"   {item} M49={m49_code} using {region} regional mean slaughter ratio: {region_avg:.4f} (based on {len(valid_values)} countries)")
                         return float(region_avg)
         
         # 3. If regional data are also missing, use the global mean.
@@ -2020,7 +2057,7 @@ class LivestockEmissionsCalculator:
             
             if len(valid_values) > 0:
                 global_avg = valid_values.mean()
-                logger.debug(f"   {item} M49={m49_code} 使用全球平均屠宰比例: {global_avg:.4f} (基于{len(valid_values)}个国家)")
+                logger.debug(f"   {item} M49={m49_code} using global mean slaughter ratio: {global_avg:.4f} (based on {len(valid_values)} countries)")
                 return float(global_avg)
         
         return 1.0  # Default ratio: 1.
@@ -2171,10 +2208,10 @@ class LivestockEmissionsCalculator:
 
                 post_rows = len(stock_df)
                 if pre_rows != post_rows:
-                    logger.info(f" [WARN] calculate_manure_management: 检测到{pre_rows - post_rows}行重复stock记录 ({pre_rows} -> {post_rows})")
-                    logger.info(f"    这可能是由于商品同时被milk和meat filter捕获（如'Cattle, non-dairy'）")
+                    logger.info(f" [WARN] calculate_manure_management: detected {pre_rows - post_rows} duplicate stock records ({pre_rows} -> {post_rows})")
+                    logger.info(f"    This may occur when an item is matched by both milk and meat filters (e.g. 'Cattle, non-dairy')")
             except Exception as e:
-                logger.info(f"[WARN] calculate_manure_management: 合并stock出错: {e}")
+                logger.info(f"[WARN] calculate_manure_management: failed to merge stock: {e}")
 
         work = stock_df.copy()
         work['M49_Country_Code'] = work['M49_Country_Code'].apply(_normalize_m49_for_comparison)
@@ -2435,7 +2472,7 @@ class LivestockEmissionsCalculator:
             base_item = base_item_map[item_emis]
             ratio = _query_ratio(base_item, target_year)
             if ratio is not None:
-                logger.warning(f" 未找到{item_emis}的manure management ratio，使用基础Item '{base_item}' 的值: {ratio:.6f} (M49={m49_code}, year={year})")
+                logger.warning(f"Manure management ratio not found for {item_emis}; using base Item '{base_item}' value: {ratio:.6f} (M49={m49_code}, year={year})")
                 return ratio
         
         # 3. If still missing, try any available 2020 value.
@@ -2447,7 +2484,7 @@ class LivestockEmissionsCalculator:
             base_item = base_item_map[item_emis]
             ratio_2020 = _query_ratio(base_item, 2020)
             if ratio_2020 is not None:
-                logger.warning(f" 未找到{item_emis}的2020 ratio，使用基础Item '{base_item}' 的值: {ratio_2020:.6f} (M49={m49_code})")
+                logger.warning(f"2020 ratio not found for {item_emis}; using base Item '{base_item}' value: {ratio_2020:.6f} (M49={m49_code})")
                 return ratio_2020
 
         # 4. Regional mean (Region_market_full)
@@ -2455,33 +2492,33 @@ class LivestockEmissionsCalculator:
         ratio_region = _query_mean_ratio(item_emis, target_year, region)
         if ratio_region is not None:
             self._manure_ratio_fallback_counts['region'] += 1
-            logger.warning(f" 未找到{item_emis}的国家ratio，使用区域均值: {ratio_region:.6f} (Region={region}, M49={m49_code}, year={year})")
+            logger.warning(f"Country ratio not found for {item_emis}; using regional mean: {ratio_region:.6f} (Region={region}, M49={m49_code}, year={year})")
             return ratio_region
         if item_emis in base_item_map:
             base_item = base_item_map[item_emis]
             ratio_region = _query_mean_ratio(base_item, target_year, region)
             if ratio_region is not None:
                 self._manure_ratio_fallback_counts['region'] += 1
-                logger.warning(f" 未找到{item_emis}的国家ratio，使用区域基础Item均值: {ratio_region:.6f} (Region={region}, M49={m49_code}, year={year})")
+                logger.warning(f"Country ratio not found for {item_emis}; using regional base Item mean: {ratio_region:.6f} (Region={region}, M49={m49_code}, year={year})")
                 return ratio_region
 
         # 5. Global mean for this Item
         ratio_global = _query_mean_ratio(item_emis, target_year, None)
         if ratio_global is not None:
             self._manure_ratio_fallback_counts['global'] += 1
-            logger.warning(f" 未找到{item_emis}的区域ratio，使用全球均值: {ratio_global:.6f} (M49={m49_code}, year={year})")
+            logger.warning(f"Regional ratio not found for {item_emis}; using global mean: {ratio_global:.6f} (M49={m49_code}, year={year})")
             return ratio_global
         if item_emis in base_item_map:
             base_item = base_item_map[item_emis]
             ratio_global = _query_mean_ratio(base_item, target_year, None)
             if ratio_global is not None:
                 self._manure_ratio_fallback_counts['global'] += 1
-                logger.warning(f" 未找到{item_emis}的区域ratio，使用全球基础Item均值: {ratio_global:.6f} (M49={m49_code}, year={year})")
+                logger.warning(f"Regional ratio not found for {item_emis}; using global base Item mean: {ratio_global:.6f} (M49={m49_code}, year={year})")
                 return ratio_global
 
         # 6. If still missing, default to 0.5.
         self._manure_ratio_fallback_counts['default'] += 1
-        logger.warning(f" 完全未找到{item_emis}的manure management ratio，使用默认值0.5 (M49={m49_code}, year={year})")
+        logger.warning(f"Manure management ratio not found for {item_emis}; using default 0.5 (M49={m49_code}, year={year})")
         return 0.5
     
     def calculate_manure_applied_to_soils(self,
@@ -2881,7 +2918,7 @@ class LivestockEmissionsCalculator:
         try:
             # Read historical manure stock data.
             manure_df = read_csv_cached(self.hist_manure_stock_path)
-            logger.info(f"[DEBUG] 读取历史livestock参数: {len(manure_df)} 行")
+            logger.info(f"[DEBUG] Loaded historical livestock parameters: {len(manure_df)} rows")
             
             # Standardize column names.
             manure_df.columns = [c.strip() for c in manure_df.columns]
@@ -2921,24 +2958,24 @@ class LivestockEmissionsCalculator:
             if self._computed_slaughter:
                 computed_slaughter_df = pd.concat(self._computed_slaughter, ignore_index=True)
                 param_dfs['slaughter'] = computed_slaughter_df
-                logger.info(f"[DEBUG] 导出GLE计算的slaughter: {len(computed_slaughter_df)} 行")
+                logger.info(f"[DEBUG] Exporting GLE-computed slaughter: {len(computed_slaughter_df)} rows")
             
             if self._computed_stock:
                 computed_stock_df = pd.concat(self._computed_stock, ignore_index=True)
                 # Replace CSV-read stocks with calculated results.
                 param_dfs['stock'] = computed_stock_df
-                logger.info(f"[DEBUG] 导出GLE计算的stock: {len(computed_stock_df)} 行")
+                logger.info(f"[DEBUG] Exporting GLE-computed stock: {len(computed_stock_df)} rows")
             
             if self._computed_carcass_yield:
                 computed_yield_df = pd.concat(self._computed_carcass_yield, ignore_index=True)
                 param_dfs['carcass_yield'] = computed_yield_df
-                logger.info(f"[DEBUG] 导出GLE计算的carcass_yield (meat类): {len(computed_yield_df)} 行")
+                logger.info(f"[DEBUG] Exporting GLE-computed carcass_yield (meat): {len(computed_yield_df)} rows")
             
             # Export dairy yield for milk/eggs.
             if self._computed_dairy_yield:
                 computed_dairy_yield_df = pd.concat(self._computed_dairy_yield, ignore_index=True)
                 param_dfs['dairy_yield'] = computed_dairy_yield_df
-                logger.info(f"[DEBUG] 导出GLE计算的dairy_yield (milk/egg类): {len(computed_dairy_yield_df)} 行")
+                logger.info(f"[DEBUG] Exporting GLE-computed dairy_yield (milk/egg): {len(computed_dairy_yield_df)} rows")
             
             # Feed requirements from dict_v3 defaults
             # Create after replacing stocks with GLE results to ensure M49 codes are used.
@@ -2953,13 +2990,13 @@ class LivestockEmissionsCalculator:
                     feed_req_df = stock_df_for_feed[['country', 'commodity', 'year']].copy()
                     feed_req_df['feed_requirement_kg_per_head'] = feed_req_df['commodity'].map(feed_lookup)
                     param_dfs['feed_requirement'] = feed_req_df
-                    logger.info(f"[DEBUG] 导出GLE计算的feed_requirement: {len(feed_req_df)} 行 (基于GLE计算的stock)")
+                    logger.info(f"[DEBUG] Exporting GLE-computed feed_requirement: {len(feed_req_df)} rows (from GLE-computed stock)")
             
             # Extend parameters to future years using the 2020 baseline.
             # No extension is needed if _computed_* already contains future data.
             future_years = [y for y in years if y > hist_cutoff_year]
             if future_years:
-                logger.info(f"[DEBUG] 检查是否需要扩展参数: {future_years}")
+                logger.info(f"[DEBUG] Checking whether parameters need extension: {future_years}")
                 for param_name, param_df in list(param_dfs.items()):
                     if param_df.empty:
                         continue
@@ -2967,7 +3004,7 @@ class LivestockEmissionsCalculator:
                     # Check whether future-year data already exist.
                     existing_future = param_df[param_df['year'].isin(future_years)]
                     if not existing_future.empty:
-                        logger.info(f"  [{param_name}] 已有 {len(existing_future)} 行未来年份数据，跳过扩展")
+                        logger.info(f"  [{param_name}] Already has {len(existing_future)} future-year rows; skipping extension")
                         continue
                     
                     # Extract 2020 data as the baseline.
@@ -2984,12 +3021,12 @@ class LivestockEmissionsCalculator:
                     
                     if extended_rows:
                         param_dfs[param_name] = pd.concat([param_df] + extended_rows, ignore_index=True)
-                        logger.info(f"  [{param_name}] 扩展后: {len(param_dfs[param_name])} 行")
+                        logger.info(f"  [{param_name}] After extension: {len(param_dfs[param_name])} rows")
             
             return param_dfs
             
         except Exception as e:
-            logger.info(f"[ERROR] 提取livestock参数失败: {e}")
+            logger.info(f"[ERROR] Failed to extract livestock parameters: {e}")
             import traceback
             traceback.print_exc()
             return {}
@@ -3036,7 +3073,7 @@ class LivestockEmissionsCalculator:
                 for process, emis_df in hist_emissions.items():
                     if emis_df is not None and not emis_df.empty:
                         all_results[process].append(emis_df)
-                        logger.info(f"  [OK] {process}: {len(emis_df)} 行历史数据")
+                        logger.info(f"  [OK] {process}: {len(emis_df)} historical rows")
         
         # 2. Future years: calculate emissions.
         logger.info(f"\n[DEBUG] future_years = {future_years}")
@@ -3048,12 +3085,12 @@ class LivestockEmissionsCalculator:
             # Print the 2080 data overview.
             if 'year' in production_df.columns:
                 year_2080_data = production_df[production_df['year'] == 2080]
-                logger.info(f"[DEBUG] 2080年数据行数: {len(year_2080_data)}")
+                logger.info(f"[DEBUG] 2080 row count: {len(year_2080_data)}")
                 if not year_2080_data.empty:
-                    logger.info(f"[DEBUG] 2080年前5行:")
+                    logger.info(f"[DEBUG] First 5 rows of 2080:")
                     logger.info(year_2080_data.head())
                     if 'Commodity' in year_2080_data.columns:
-                        logger.info(f"[DEBUG] 2080年商品: {year_2080_data['Commodity'].unique()}")
+                        logger.info(f"[DEBUG] 2080 commodities: {year_2080_data['Commodity'].unique()}")
 
             # Do not normalize production_df M49 codes
             # production_df should already have correct format from S4_0_main
@@ -3067,33 +3104,33 @@ class LivestockEmissionsCalculator:
             # WARNING: debug: inspect the production statistics
             if 'year' in production_df.columns:
                 year_prod = production_df[production_df['year'] == year]
-                logger.info(f"[DEBUG] Year {year} 产量数据: {len(year_prod)} 行")
+                logger.info(f"[DEBUG] Year {year} production data: {len(year_prod)} rows")
                 if not year_prod.empty:
-                    logger.info(f"  - 商品数: {year_prod['Commodity'].nunique() if 'Commodity' in year_prod.columns else 'N/A'}")
-                    logger.info(f"  - 国家数: {year_prod['M49_Country_Code'].nunique() if 'M49_Country_Code' in year_prod.columns else 'N/A'}")
+                    logger.info(f"  - Commodity count: {year_prod['Commodity'].nunique() if 'Commodity' in year_prod.columns else 'N/A'}")
+                    logger.info(f"  - Country count: {year_prod['M49_Country_Code'].nunique() if 'M49_Country_Code' in year_prod.columns else 'N/A'}")
                     if 'production_t' in year_prod.columns:
                         total_prod = year_prod['production_t'].sum()
-                        logger.info(f"  - 总产量: {total_prod:.0f} tons")
+                        logger.info(f"  - Total production: {total_prod:.0f} tons")
                 else:
                     logger.info(f"  WARNING: country set has no production data")
             
             # 1. Calculate dairy animals, including milk producers and laying hens.
             # dict_v3 classifies Chickens, layers as Dairy.
-            logger.info(f"\n=== 调用calculate_milk_animals (year={year}) ===")
+            logger.info(f"\n=== Calling calculate_milk_animals (year={year}) ===")
             dairy_animals_df = self.calculate_milk_animals(production_df, year)
-            logger.info(f"[返回结果] dairy_animals_df: {len(dairy_animals_df) if not dairy_animals_df.empty else 0} 行")
+            logger.info(f"[Result] dairy_animals_df: {len(dairy_animals_df) if not dairy_animals_df.empty else 0} rows")
             if not dairy_animals_df.empty:
-                logger.info(f"  - 包含列: {list(dairy_animals_df.columns)}")
-                logger.info(f"  - 前3行数据:")
+                logger.info(f"  - Columns: {list(dairy_animals_df.columns)}")
+                logger.info(f"  - First 3 rows:")
                 logger.info(dairy_animals_df.head(3))
             
             # 2. Calculate meat animals, excluding dairy animals.
-            logger.info(f"\n=== 调用calculate_meat_animals (year={year}) ===")
+            logger.info(f"\n=== Calling calculate_meat_animals (year={year}) ===")
             meat_animals_df = self.calculate_meat_animals(production_df, year)
-            logger.info(f"[返回结果] meat_animals_df: {len(meat_animals_df) if not meat_animals_df.empty else 0} 行")
+            logger.info(f"[Result] meat_animals_df: {len(meat_animals_df) if not meat_animals_df.empty else 0} rows")
             if not meat_animals_df.empty:
-                logger.info(f"  - 包含列: {list(meat_animals_df.columns)}")
-                logger.info(f"  - 前3行数据:")
+                logger.info(f"  - Columns: {list(meat_animals_df.columns)}")
+                logger.info(f"  - First 3 rows:")
                 logger.info(meat_animals_df.head(3))
             
             # Save calculated dairy yield extracted from dairy_animals_df.
@@ -3105,7 +3142,7 @@ class LivestockEmissionsCalculator:
                 # Retain M49_Country_Code and also create country.
                 dairy_yield_save['country'] = dairy_yield_save['M49_Country_Code']
                 self._computed_dairy_yield.append(dairy_yield_save)
-                logger.info(f"  [保存] dairy_yield: {len(dairy_yield_save)} 行")
+                logger.info(f"  [Saved] dairy_yield: {len(dairy_yield_save)} rows")
             
             # 3. Combine all animal flows.
             all_animals_list = []
@@ -3119,7 +3156,7 @@ class LivestockEmissionsCalculator:
                 continue
             
             all_animals_df = pd.concat(all_animals_list, ignore_index=True)
-            logger.info(f"\n总计 {len(all_animals_df)} 个动物流量记录")
+            logger.info(f"\nTotal {len(all_animals_df)} animal flow records")
             
             # 5. Calculate stocks.
             stock_df = self.calculate_stock_from_animals(all_animals_df, year)
@@ -3164,13 +3201,13 @@ class LivestockEmissionsCalculator:
                     self._computed_carcass_yield.append(yield_save)
                 self._computed_slaughter.append(slaughter_save)
             
-            logger.info(f"计算得到 {len(stock_df)} 个存栏记录")
+            logger.info(f"Computed {len(stock_df)} livestock stock records")
             
             # 6. Calculate enteric fermentation.
             ef_results = self.calculate_enteric_fermentation(stock_df, year, scenario_params)
             if not ef_results.empty:
                 all_results['Enteric fermentation'].append(ef_results)
-                logger.info(f"  [OK] Enteric fermentation: {len(ef_results)} 行")
+                logger.info(f"  [OK] Enteric fermentation: {len(ef_results)} rows")
             
             # 7. Calculate manure management.
             mm_results = self.calculate_manure_management(stock_df, year, scenario_params)
@@ -3183,9 +3220,9 @@ class LivestockEmissionsCalculator:
                         mm_results = mm_results.drop_duplicates(subset=dup_cols, keep='first').reset_index(drop=True)
                         after_mm = len(mm_results)
                         if before_mm != after_mm:
-                            logger.info(f"[INFO] run_full_calculation: 去除 mm_results 完全重复行 {before_mm} -> {after_mm}")
+                            logger.info(f"[INFO] run_full_calculation: dropped exact duplicate rows in mm_results {before_mm} -> {after_mm}")
             except Exception as e:
-                logger.info(f"[WARN] run_full_calculation: 去重 mm_results 失败: {e}")
+                logger.info(f"[WARN] run_full_calculation: failed to deduplicate mm_results: {e}")
             # outputs disabled
             if False:
                 try:
@@ -3232,19 +3269,19 @@ class LivestockEmissionsCalculator:
                     pass
             if not mm_results.empty:
                 all_results['Manure management'].append(mm_results)
-                logger.info(f"  [OK] Manure management: {len(mm_results)} 行")
+                logger.info(f"  [OK] Manure management: {len(mm_results)} rows")
             
             # 8. Calculate manure applied to soils.
             mas_results = self.calculate_manure_applied_to_soils(mm_results, year, scenario_params)
             if not mas_results.empty:
                 all_results['Manure applied to soils'].append(mas_results)
-                logger.info(f"  [OK] Manure applied to soils: {len(mas_results)} 行")
+                logger.info(f"  [OK] Manure applied to soils: {len(mas_results)} rows")
             
             # 9. Calculate manure left on pasture.
             mlp_results = self.calculate_manure_left_on_pasture(mm_results, year, scenario_params)
             if not mlp_results.empty:
                 all_results['Manure left on pasture'].append(mlp_results)
-                logger.info(f"  [OK] Manure left on pasture: {len(mlp_results)} 行")
+                logger.info(f"  [OK] Manure left on pasture: {len(mlp_results)} rows")
         
         # Combine all years.
         final_results = {}
@@ -3259,9 +3296,9 @@ class LivestockEmissionsCalculator:
                 # WARNING: debug: look at the per-process data distribution
                 if 'year' in combined.columns:
                     year_counts = combined['year'].value_counts().sort_index()
-                    logger.info(f"\n[DEBUG] {process} 年份分布:")
+                    logger.info(f"\n[DEBUG] {process} year distribution:")
                     for yr, cnt in year_counts.items():
-                        logger.info(f"  - {yr}: {cnt} 行")
+                        logger.info(f"  - {yr}: {cnt} rows")
         
         return final_results
 
@@ -3283,9 +3320,14 @@ def _get_cached_livestock_calculator(
         str(Path(hist_manure_stock_path).resolve()),
         str(Path(dict_v3_path).resolve()),
         tuple(sorted((repr(k),float(v)) for k,v in (yield_mult or {}).items())),
+        bool((scenario_params or {}).get('strict_stock_reference',False)),
         tuple(sorted((repr(k),float(v)) for k,v in (scenario_params or {}).get('stock_ratio_reference', {}).items())),
         tuple(sorted((repr(k),float(v)) for k,v in (scenario_params or {}).get('animal_yield_reference', {}).items())),
         tuple(sorted((repr(k),float(v)) for k,v in (scenario_params or {}).get('background_stock_reference', {}).items())),
+        tuple(sorted((repr(k), tuple(sorted((str(a),repr(b)) for a,b in v.items())))
+            for k,v in (scenario_params or {}).get('nonresident_stock_reference', {}).items())),
+        tuple(sorted((repr(k), tuple(sorted((str(a),repr(b)) for a,b in v.items())))
+            for k,v in (scenario_params or {}).get('resident_parent_stock_reference', {}).items())),
     )
     calculator = _CALCULATOR_CACHE.get(key)
     if calculator is None:
@@ -3339,31 +3381,31 @@ def calculate_stock_from_optimized_production(
                   compatible with build_feed_demand_from_stock inputs.
     """
     logger.info("=" * 60)
-    logger.info("开始从优化后产量计算存栏 (calculate_stock_from_optimized_production)")
+    logger.info("Computing livestock stock from optimized production (calculate_stock_from_optimized_production)")
     logger.info("=" * 60)
     
     # Validate input parameters.
-    logger.info("\n [GLE诊断] 输入参数检查:")
-    logger.info(f"  - production_df是否为空: {production_df is None or production_df.empty}")
+    logger.info("\n [GLE diag] Input parameter check:")
+    logger.info(f"  - production_df empty: {production_df is None or production_df.empty}")
     if production_df is not None and not production_df.empty:
-        logger.info(f"  - production_df形状: {production_df.shape}")
-        logger.info(f"  - production_df列名: {list(production_df.columns)}")
-        logger.info(f"  - production_df年份: {sorted(production_df['year'].unique()) if 'year' in production_df.columns else 'N/A'}")
-        logger.info(f"  - production_df国家数: {production_df['country'].nunique() if 'country' in production_df.columns else 'N/A'}")
-        logger.info(f"  - production_df商品数: {production_df['commodity'].nunique() if 'commodity' in production_df.columns else 'N/A'}")
+        logger.info(f"  - production_df shape: {production_df.shape}")
+        logger.info(f"  - production_df columns: {list(production_df.columns)}")
+        logger.info(f"  - production_df years: {sorted(production_df['year'].unique()) if 'year' in production_df.columns else 'N/A'}")
+        logger.info(f"  - production_df countries: {production_df['country'].nunique() if 'country' in production_df.columns else 'N/A'}")
+        logger.info(f"  - production_df commodities: {production_df['commodity'].nunique() if 'commodity' in production_df.columns else 'N/A'}")
         if 'Commodity' in production_df.columns:
-            logger.info(f"  - Commodity列存在: ")
-            logger.info(f"  - Commodity样例: {production_df['Commodity'].head(5).tolist()}")
+            logger.info(f"  - Commodity column present: ")
+            logger.info(f"  - Commodity sample: {production_df['Commodity'].head(5).tolist()}")
         else:
-            logger.info(f"  - Commodity列存在: ")
+            logger.info(f"  - Commodity column present: ")
         if 'production_t' in production_df.columns:
-            logger.info(f"  - production_t总和: {production_df['production_t'].sum():,.0f} t")
-            logger.info(f"  - production_t非零行数: {(production_df['production_t'] > 0).sum()}/{len(production_df)}")
-    logger.info(f"  - years参数: {years}")
+            logger.info(f"  - production_t sum: {production_df['production_t'].sum():,.0f} t")
+            logger.info(f"  - production_t non-zero rows: {(production_df['production_t'] > 0).sum()}/{len(production_df)}")
+    logger.info(f"  - years argument: {years}")
     logger.info(f"  - hist_cutoff_year: {hist_cutoff_year}\n")
     
     if production_df is None or production_df.empty:
-        logger.warning(" production_df 为空，返回空存栏数据")
+        logger.warning("production_df is empty; returning empty stock data")
         return pd.DataFrame(columns=['country', 'iso3', 'year', 'commodity', 'stock_head'])
     
     calculator = _get_cached_livestock_calculator(
@@ -3383,20 +3425,20 @@ def calculate_stock_from_optimized_production(
     all_stock_results = []
     
     # 1. Future years: calculate stocks from optimized production.
-    logger.info(f"处理年份 {dynamic_years}，从优化产量计算存栏...")
+    logger.info(f"Processing years {dynamic_years}, computing livestock stock from optimized production...")
     
     for year in dynamic_years:
         logger.info(f"\n{'='*60}")
-        logger.info(f" 处理年份 {year}...")
+        logger.info(f" Processing year {year}...")
         logger.info(f"{'='*60}")
         
         # 1a. Calculate dairy animals, including dairy cattle and laying hens.
         dairy_animals_df = calculator.calculate_milk_animals(production_df, year)
-        logger.info(f"  Dairy动物计算结果: {len(dairy_animals_df)} 行")
+        logger.info(f"  Dairy animal flow results: {len(dairy_animals_df)} rows")
         
         # 1b. Calculate meat animals, including beef cattle and pigs.
         meat_animals_df = calculator.calculate_meat_animals(production_df, year)
-        logger.info(f"  Meat动物计算结果: {len(meat_animals_df)} 行")
+        logger.info(f"  Meat animal flow results: {len(meat_animals_df)} rows")
         
         # 1c. Combine all animal flows.
         all_animals_list = []
@@ -3406,7 +3448,7 @@ def calculate_stock_from_optimized_production(
             all_animals_list.append(meat_animals_df)
         
         if not all_animals_list:
-            logger.warning(f"年份 {year} 没有动物流量数据，跳过")
+            logger.warning(f"No animal flow data for year {year}; skipping")
             continue
         
         animals_df = pd.concat(all_animals_list, ignore_index=True)
@@ -3416,10 +3458,10 @@ def calculate_stock_from_optimized_production(
         
         if not stock_df_year.empty:
             all_stock_results.append(stock_df_year)
-            logger.info(f"  年份 {year}: 计算得到 {len(stock_df_year)} 条存栏记录")
+            logger.info(f"  Year {year}: computed {len(stock_df_year)} stock records")
     
     if not all_stock_results:
-        logger.warning("没有计算得到任何存栏数据")
+        logger.warning("No livestock stock data calculated")
         return pd.DataFrame(columns=['country', 'iso3', 'year', 'commodity', 'stock_head'])
     
     # 2. Combine stocks for all years.
@@ -3469,17 +3511,17 @@ def calculate_stock_from_optimized_production(
     
     # Confirm the commodity format.
     unique_commodity = result_df['commodity'].unique()
-    logger.info(f" 存栏数据commodity格式（Item_Emis）: {list(unique_commodity)[:10]}")
+    logger.info(f" Stock commodity format (Item_Emis): {list(unique_commodity)[:10]}")
     
     # Trace commodity data using the USA as an example.
     us_converted = result_df[result_df['country'] == 'United States of America']
     if not us_converted.empty:
         logger.info("\n" + "=" * 80)
-        logger.info(" [美国数据流] Step 3: 存栏数据格式确认")
+        logger.info(" [US data flow] Step 3: stock data format confirmation")
         logger.info("=" * 80)
         us_sample = us_converted[['commodity', 'stock_head', 'year']].head(10)
         for _, row in us_sample.iterrows():
-            logger.info(f"  {row['commodity']:25s} | {row['stock_head']:>12,.0f} head ({row['year']}年)")
+            logger.info(f"  {row['commodity']:25s} | {row['stock_head']:>12,.0f} head (year {row['year']})")
     
     # Select valid data.
     result_df = result_df.dropna(subset=['country'])
@@ -3490,11 +3532,11 @@ def calculate_stock_from_optimized_production(
     result_df = result_df[output_cols].copy()
     
     logger.info(f"\n{'='*60}")
-    logger.info(f"存栏计算完成: 共 {len(result_df)} 条记录")
-    logger.info(f"  - 年份范围: {result_df['year'].min()}-{result_df['year'].max()}")
-    logger.info(f"  - 国家数: {result_df['country'].nunique()}")
-    logger.info(f"  - 商品数: {result_df['commodity'].nunique()}")
-    logger.info(f"  - 总存栏: {result_df['stock_head'].sum():,.0f} head")
+    logger.info(f"Stock calculation complete: {len(result_df)} records total")
+    logger.info(f"  - Year range: {result_df['year'].min()}-{result_df['year'].max()}")
+    logger.info(f"  - Country count: {result_df['country'].nunique()}")
+    logger.info(f"  - Commodity count: {result_df['commodity'].nunique()}")
+    logger.info(f"  - Total stock: {result_df['stock_head'].sum():,.0f} head")
     logger.info(f"{'='*60}")
     
     return result_df

@@ -26,7 +26,7 @@ def format_m49(val: str) -> str:
 
 
 def load_dict(base_dir: Path):
-    dict_path = (base_dir / '../../src/dict_v3.xlsx').resolve()
+    dict_path = (base_dir / 'input/Model_config/dict_v3.xlsx').resolve()
     region_df = pd.read_excel(dict_path, sheet_name='region')
     region_df['Region_label_new'] = region_df['Region_label_new'].astype(str)
     region_df = region_df[region_df['Region_label_new'].str.lower() != 'no'].copy()
@@ -169,7 +169,7 @@ def main():
     region_lookup = dict(zip(region_df['M49_fmt'], region_df['Region_agg2']))
     country_lookup = dict(zip(region_df['M49_fmt'], region_df['Region_label_new']))
 
-    prod_path = (base_dir / '../../input/Production_Trade/Production_Crops_Livestock_E_All_Data_NOFLAG_yield_refilled.csv').resolve()
+    prod_path = (base_dir / 'input/Production_Trade/Production_Crops_Livestock_E_All_Data_NOFLAG_yield_refilled.csv').resolve()
     df = pd.read_csv(prod_path)
     df['M49_Country_Code'] = df['M49_Country_Code'].apply(format_m49)
     templates, cols = build_templates(df)

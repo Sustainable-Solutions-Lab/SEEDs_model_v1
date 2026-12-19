@@ -12,6 +12,16 @@ Notes:
 - Element means use base-year 2020 production_t * kcal_per_ton as country-commodity weights.
 """
 from __future__ import annotations
+from config_paths import get_data_path
+from S5_in_memory_summary import validated_summary_frame
+from model_response import ModelResponseOptions
+from response_identity import (
+    guard_summary_replacement,
+    model_response_identity,
+    validate_response_output_identity,
+    write_response_manifest,
+)
+from response_mc import mc_bioenergy_settings, mc_bioenergy_status, mc_input_identity, prepare_mc_runtime
 
 import copy
 import gc
@@ -25,6 +35,7 @@ import numpy as np
 import pandas as pd
 
 from config_paths import get_input_base, get_results_base
+from luc_response_identity import build_luc_response_identity
 from market_balance_diagnostics import (
     read_market_balance_summary as _read_solver_market_balance_summary,
     validate_market_balance_gap as _validate_solver_market_balance_gap,
@@ -41,7 +52,8 @@ from S2_0_load_data import (
     build_universe_from_dict_v3,
     load_nutrient_factors_from_dict_v3,
 )
-from S4_0_main import CFG, MCPrecheckFailed, build_run_baseline_cache, run_one_pipeline
+from runtime_run_config import RunConfiguration
+from S4_0_main import CFG, MCPrecheckFailed, build_run_baseline_cache, paths as model_paths, run_one_pipeline
 from S5_cost_summary_outputs import write_sensitivity_cost_summaries
 from S5_1_1_sensitivity_mc_variable_effect import (
     _build_mc_sample_rows,
@@ -67,202 +79,23 @@ from S5_1_1_sensitivity_mc_variable_effect import (
 )
 
 
-CONFIG = {
-    "seed": 42,
-    "samples": 20000,
-    "year": 2080,
-    "output_dir": "",  # empty -> <NZF_OUTPUT_DIR>/MC_Full_Variables
-    "runs_subdir": "runs",
-    "sample_workbook_subdir": "MC",
-    "status_csv": "mc_sample_status.csv",
-    "draws_csv": "mc_draws_long.csv",
-    "success_summary_csv": "mc_success_fast_summary.csv",
-    "success_process_csv": "mc_success_global_process_co2eq.csv",
-    "success_weighted_elements_csv": "mc_success_weighted_elements.csv",
-    "ef_intensity_baseline_emissions_csv": "",  # empty -> S4 CFG['base_case']/Emis under input/Emission or output
-    "require_ef_co2eq_intensity": True,
-    "success_realized_ruminant_csv": "mc_success_realized_ruminant_share.csv",
-    "success_land_balance_csv": "mc_success_crop_pasture_land_balance.csv",
-    "resume": False,
-    "clear_existing_run_dirs_when_no_resume": True,
-    "clear_existing_run_dirs_on_resume_retry": True,
-    "rerun_infeasible_on_resume": True,
-    "save_per_run_dirs": True,
-    "save_sample_workbook": False,
-    "write_every_n_runs": 1,
-    "max_runs": None,
-    "stop_on_error": False,
-    "resume_retry_statuses": [
-        "TIME_LIMIT",
-        "INTERRUPTED",
-        "NUMERIC",
-        "MEM_LIMIT",
-        "WORK_LIMIT",
-        "ITERATION_LIMIT",
-        "NODE_LIMIT",
-        "SOLUTION_LIMIT",
-    ],
-    "failed_diag_sample_n": 0,
-    "failed_diag_runs_subdir": "runs_diag",
-    "batch": {
-        "enabled": True,
-        "total_batches": 200,
-        "batch_index": 1,  # 1-based
-        "assignment": "round_robin",  # 'round_robin' | 'contiguous'
-        "batches_subdir": "batches",
-    },
-    "solve": True,
-    "use_fao_modules": True,
-    "use_linear": True,
-    "future_last_only": True,
-    "fast_emis_only": True,
-    "fast_emis_year": 2080,
-    "nutrition_profile_sheet": "low_land_new",
-    "mc_sheet_prefer": "MC_effect_low_land_new",
-    "aggregate_non_ef": False,
-    "sampling": {
-        # Sampling method for the normalized U(0,1) matrix before quantile re-scaling.
-        
-        # Supported values:
-        # "uniform": independent pseudo-random draws; fastest baseline, but coverage is weakest.
-        # "lhs": Latin Hypercube Sampling; good coverage with a fixed sample budget.
-        # "lhs_centered": midpoint LHS; very reproducible, with less random jitter.
-        # "uniform_antithetic": uniform draws paired with (1-u); helps stabilize means.
-        # "lhs_antithetic": LHS paired with (1-u); good when sample budget is fixed and
-        # you want more stable global means / quantiles.
-        # "range": endpoint-to-endpoint stratified coverage; use for stress tests, not production MC.
-        # "halton": low-discrepancy sequence; useful in lower/medium dimensions, but usually
-        # not the first choice for this model because variable count is high.
-        # "mixed": blend of lhs + uniform; robust fallback when you want some extra random jitter.
-        "method": "lhs_antithetic",
-        # MC_effect sampling scope controls how the normalized random U is
-        # shared before mapping through each row's Min_bound/Max_bound:
-        # "element": one U per Element/kind. This is the default;
-        # all ruminant_reduction rows share one sampled rate.
-        # "element_process_item": one U per Element + Process + Item.
-        # "element_process_item_region": also split by Region_cat.
-        # "element_process_item_ghg": also split by GHG.
-        # "row": every MC_effect row is independent.
-        "scope": "element",
-        # Snap selected kinds to explicit levels after continuous sampling.
-        # For low_land_new, ruminant_reduction is an absolute share cap with
-        # 1%-step candidates. The active Min_bound/Max_bound in
-        # MC_effect_low_land_new still controls the sampled range.
-        "discrete_levels_enabled": True,
-        # False means discrete variables are sampled directly on the full grid
-        # instead of first applying quantile_bounds; ruminant can hit every
-        # 1%-step profile level inside each row's Min_bound/Max_bound.
-        "discrete_levels_use_quantile_bounds": False,
-        "discrete_levels_by_kind": {
-            "ruminant_reduction": list(RUMINANT_REDUCTION_DISCRETE_LEVELS),
-        },
-        # Only used by "mixed": share of rows generated by LHS before appending uniform rows.
-        "mix_ratio": 0.5,
-        # Used by antithetic / mixed methods: whether to shuffle rows after generation.
-        "shuffle": True,
-        # Used by Halton sequence only: Cranley-Patterson rotation for random scrambling.
-        "scramble": True,
-        # Final per-variable sampling range after rescaling U(0,1).
-        # Use the full MC_effect Min_bound/Max_bound range.
-        "quantile_bounds": (0.0, 1.0),
-    },
-    "mc_non_ef_mode": "shared",
-    "mc_ef_mode": "shared",
-    "ef_process_mode": "all",
-    "override_cfg": {
-        "nutrition_profile_sheet": "low_land_new",
-        "cost_calculation_method": "off",
-        "debug_level": 0,
-        "grassland_coef_verbose_logging": False,
-        "domestic_supply_simulation_mode": "hard_equation",
-        "supply_curtailment_enabled": False,
-        "supply_curtailment_penalty": 1e10,
-        "zero_price_shutdown_enabled": True,
-        "zero_demand_production_shutdown": False,
-        "land_delta_anchor_to_available_stock": False,
-        # Keep S5_4 aligned with S4 land headroom semantics:
-        # forest_nonneg_ratio expands the stock available to forest_to_* flows,
-        # while nonforest expansion is excluded from LUC accounting.
-        "forest_nonneg_ratio": 2.0,
-        "cropland_nonforest_expand_ratio": 1.05,
-        "pasture_nonforest_expand_ratio": 1.02,
-        "demand_method": "nutrition",
-        "nutrition_band_epsilon": 0.10,
-        "max_slack_rate": 0.1,
-        "max_shortage_slack_rate": 0.1,
-        "max_excess_slack_rate": 0.1,
-        "slack_penalty": 1e10,
-        "armington_trade_slack_penalty": 1e10,
-        "trade_cap_exempt_all_pairs": True,
-        "forest_global_target_slack_enabled": True,
-        "forest_global_target_slack_penalty": 1e10,
-        "forest_global_target_slack_max_rate": None,
-        "luc_accounting_path_mode": "linear_to_target",
-        "luc_accounting_path_shape_power": 2.0,
-        # This is a post-run mass-balance quality screen. The model's hard
-        # shortage cap is energy-based, so keep the mass screen less strict.
-        "market_gap_max_rate": 0.08,
-        "batch_mode": True,
-        "linear_enable_infeasible_iis": False,
-        "linear_enable_violation_iis": False,
-        "linear_enable_output_diagnostics": False,
-        "linear_enable_verbose_logging": False,
-        "lightweight_diagnostic_outputs_enabled": True,
-        "linear_solver_method": 1,
-        "linear_solver_threads": 4,
-    },
-}
+from config_paths import workflow_output
+from run_settings import code_root, workflow_config
+from mc_batch_config import record_batch
+
+CONFIG = workflow_config("S5_4_1_monte_carlo_full_variables")
 
 
 EF_INTENSITY_BASELINE_EMISSIONS_NAME = "emissions_summary_By_Country_Process_Item.csv"
 
 INVALID_TOTAL_CO2EQ_GT_VALUES = (1.264874,)
 
-# Recommended production setting for this script:
-# CONFIG["sampling"]["method"] = "lhs_antithetic"
-
-# Practical guidance for this model:
-# High-dimensional / many-variable full MC (this script): prefer "lhs_antithetic".
-# Use "lhs" only when you specifically want non-antithetic LHS rows.
-# Small pilot runs to quickly probe the whole range: "range" or "halton".
-# Do not use "uniform" as the first choice unless you specifically need the simplest baseline.
-
-# Example configuration for 5 parallel batches:
-# Notes:
-# All 5 scripts/jobs must use identical configurations except batch_index, especially:
-# samples / seed / sampling / mc_sheet_prefer / override_cfg must match.
-# Each batch then receives its own subset of sample_id values from the same full sampling matrix.
-# Combining all batches is equivalent to one complete Monte Carlo sample set.
-
-# Batch 1:
-# CONFIG["samples"] = 5000
-# CONFIG["output_dir"] = str(Path(get_results_base()) / "MC_Full_Variables")
-# CONFIG["batch"] = {
-# "enabled": True,
-# "total_batches": 5,
-# "batch_index": 1,
-# "assignment": "round_robin", # Recommended for a more balanced workload across batches.
-# "batches_subdir": "batches",
-# }
-
-# For batches 2-5, change only batch_index:
-# CONFIG["batch"]["batch_index"] = 2
-# CONFIG["batch"]["batch_index"] = 3
-# CONFIG["batch"]["batch_index"] = 4
-# CONFIG["batch"]["batch_index"] = 5
-
-# To assign a contiguous sample-ID range to each batch, use:
-# CONFIG["batch"]["assignment"] = "contiguous"
-# For example, 5,000 samples across 5 batches are approximately partitioned as follows:
-# 1-1000, 1001-2000, 2001-3000, 3001-4000, 4001-5000
-
-
 def _ensure_dir(path: Path) -> None:
     path.mkdir(parents=True, exist_ok=True)
 
 
 def _project_root() -> Path:
-    return Path(__file__).resolve().parents[2]
+    return code_root()
 
 
 def _resolve_abs_path(raw_path: Path) -> Path:
@@ -289,7 +122,7 @@ def _resolve_fullmc_output_root(raw_output_dir: object = "") -> Path:
     text = str(raw_output_dir or "").strip()
     if text:
         return _resolve_abs_path(Path(text))
-    return _default_output_base() / "MC_Full_Variables"
+    return workflow_output("s54")
 
 
 def _sync_fullmc_output_environment(root_output_dir: Path) -> None:
@@ -298,7 +131,7 @@ def _sync_fullmc_output_environment(root_output_dir: Path) -> None:
     os.environ["NZF_OUTPUT_DIR"] = str(root.parent)
 
 
-def _clear_existing_scenario_dir(scenario_dir: Path, runs_dir: Path) -> bool:
+def _clear_existing_scenario_dir(scenario_dir: Path, runs_dir: Path, options: ModelResponseOptions) -> bool:
     if not scenario_dir.exists():
         return False
     scenario_path = scenario_dir.resolve()
@@ -311,17 +144,9 @@ def _clear_existing_scenario_dir(scenario_dir: Path, runs_dir: Path) -> bool:
         raise RuntimeError(f"Refuse to clear runs root itself: {scenario_path}")
     if not scenario_path.name.startswith("MC_FULL_"):
         raise RuntimeError(f"Refuse to clear non-S5_4 scenario dir: {scenario_path}")
+    validate_response_output_identity(scenario_path, options)
     shutil.rmtree(scenario_path)
     return True
-
-
-def _reset_output_file(path: Path) -> None:
-    if not path.exists():
-        return
-    try:
-        path.unlink()
-    except Exception as exc:
-        raise RuntimeError(f"Cannot reset batch output before rebuild: {path}") from exc
 
 
 def _append_rows_csv(rows: List[Dict[str, object]], out_path: Path) -> int:
@@ -349,16 +174,16 @@ def _batch_tag(batch_index: int, batch_count: int) -> str:
 
 def _resolve_batch_settings(cfg: Dict[str, object]) -> Dict[str, object]:
     batch_cfg = cfg.get("batch", {}) or {}
-    batch_count = int(batch_cfg.get("total_batches", 1) or 1)
-    batch_index = int(batch_cfg.get("batch_index", 1) or 1)
+    batch_count = int(batch_cfg.get("total_batches", 1))
+    batch_index = int(batch_cfg.get("batch_index", 1))
     if batch_count <= 0:
-        raise ValueError("batch.total_batches 必须为正整数。")
+        raise ValueError("batch.total_batches must be a positive integer.")
     if batch_index <= 0 or batch_index > batch_count:
-        raise ValueError("batch.batch_index 必须位于 1..total_batches。")
+        raise ValueError("batch.batch_index must be in 1..total_batches.")
     enabled = bool(batch_cfg.get("enabled", False) or batch_count > 1)
     assignment = str(batch_cfg.get("assignment", "round_robin") or "round_robin").strip().lower()
     if assignment not in {"round_robin", "contiguous"}:
-        raise ValueError("batch.assignment 仅支持 'round_robin' 或 'contiguous'。")
+        raise ValueError("batch.assignment only supports 'round_robin' or 'contiguous'.")
     return {
         "enabled": enabled,
         "count": batch_count,
@@ -409,8 +234,12 @@ def _read_fast_summary_df(scenario_dir: Path) -> pd.DataFrame:
 def _read_validated_run_csv(
     path: Path,
     validation: ResumeValidation,
+    summary_sink: Optional[dict] = None,
 ) -> pd.DataFrame:
     """Read a current-run CSV only when its embedded identity is exact."""
+    memory = validated_summary_frame(summary_sink, validation, path, artifact_matches_validated_run)
+    if memory is not None:
+        return memory
     if not artifact_matches_validated_run(path, validation):
         return pd.DataFrame()
     try:
@@ -430,20 +259,24 @@ def _read_validated_run_csv(
 def _read_validated_fast_summary_df(
     scenario_dir: Path,
     validation: ResumeValidation,
+    summary_sink: Optional[dict] = None,
 ) -> pd.DataFrame:
     return _read_validated_run_csv(
         scenario_dir / "Emis" / "emissions_fast_summary.csv",
         validation,
+        summary_sink,
     )
 
 
 def _read_validated_fast_global_detail_df(
     scenario_dir: Path,
     validation: ResumeValidation,
+    summary_sink: Optional[dict] = None,
 ) -> pd.DataFrame:
     return _read_validated_run_csv(
         scenario_dir / "Emis" / "emissions_fast_global_detail.csv",
         validation,
+        summary_sink,
     )
 
 
@@ -704,6 +537,8 @@ def _is_retryable_resume_status(cfg: Dict[str, object], log_diag: Dict[str, obje
 def _rerun_failed_point_with_diagnostics(
     *,
     cfg: Dict[str, object],
+    runtime_config: RunConfiguration,
+    response_options: ModelResponseOptions,
     paths: DataPaths,
     shared_cfg: ScenarioConfig,
     shared_universe,
@@ -711,40 +546,20 @@ def _rerun_failed_point_with_diagnostics(
     diag_runs_dir: Path,
     scenario_id: str,
     effects,
-) -> Optional[str]:
-    diag_overrides = {
-        "batch_mode": False,
-        "linear_enable_infeasible_iis": True,
-        "linear_enable_violation_iis": True,
-        "linear_enable_output_diagnostics": True,
-        "linear_enable_verbose_logging": True,
-    }
-    backup: Dict[str, object] = {}
-    for key, value in diag_overrides.items():
-        backup[key] = CFG.get(key)
-        CFG[key] = value
-    try:
-        outdir = run_one_pipeline(
-            paths,
-            pre_macc_e0=False,
-            scenario_id=scenario_id,
-            scenario_effects=effects,
-            solve=bool(cfg.get("solve", True)),
-            use_fao_modules=bool(cfg.get("use_fao_modules", True)),
-            save_root=str(diag_runs_dir),
-            future_last_only=bool(cfg.get("future_last_only", True)),
-            use_linear=bool(cfg.get("use_linear", True)),
-            fast_emis_only=bool(cfg.get("fast_emis_only", True)),
-            fast_emis_year=int(cfg.get("fast_emis_year", 2080) or 2080),
-            prebuilt_config=shared_cfg,
-            prebuilt_universe=shared_universe,
-            prebuilt_run_cache=shared_run_cache,
-        )
-        return str(outdir)
-    finally:
-        for key, value in backup.items():
-            CFG[key] = value
-        gc.collect()
+) -> str:
+    settings = runtime_config.as_dict()
+    settings.update(batch_mode=False, linear_enable_infeasible_iis=True,
+                    linear_enable_violation_iis=True, linear_enable_output_diagnostics=True,
+                    linear_enable_verbose_logging=True)
+    return str(run_one_pipeline(
+        paths, pre_macc_e0=False, scenario_id=scenario_id, scenario_effects=effects,
+        solve=bool(cfg.get("solve", True)), use_fao_modules=bool(cfg.get("use_fao_modules", True)),
+        save_root=str(diag_runs_dir), future_last_only=bool(cfg.get("future_last_only", True)),
+        use_linear=response_options.use_linear_model, fast_emis_only=bool(cfg.get("fast_emis_only", True)),
+        fast_emis_year=int(cfg.get("fast_emis_year", 2080) or 2080), prebuilt_config=shared_cfg,
+        prebuilt_universe=shared_universe, prebuilt_run_cache=shared_run_cache,
+        runtime_config=RunConfiguration.capture(settings), response_options=response_options,
+    ))
 
 
 def _build_calorie_weight_lookup(
@@ -860,8 +675,8 @@ def _country_weight_for_m49(
     return 0.0
 
 
-def _ef_intensity_candidate_paths(raw: str) -> List[Path]:
-    base_case = str(CFG.get("base_case", "BASE") or "BASE").strip() or "BASE"
+def _ef_intensity_candidate_paths(raw: str, settings: Dict[str, object]) -> List[Path]:
+    base_case = str(settings.get("base_case", "BASE") or "BASE").strip() or "BASE"
     candidates: List[Path] = []
     if raw:
         raw_path = Path(raw)
@@ -875,12 +690,12 @@ def _ef_intensity_candidate_paths(raw: str) -> List[Path]:
             )
 
     base_reference_dirs = []
-    cfg_base_reference_dir = str(CFG.get("base_reference_dir", "") or "").strip()
+    cfg_base_reference_dir = str(settings.get("base_reference_dir", "") or "").strip()
     if cfg_base_reference_dir:
         base_reference_dirs.append(Path(cfg_base_reference_dir))
     base_reference_dirs.extend(
         [
-            Path(get_input_base()) / "Emission" / base_case,
+            Path(get_data_path('emission_reference_root')) / base_case,
             Path(get_results_base(base_case)),
         ]
     )
@@ -898,9 +713,9 @@ def _ef_intensity_candidate_paths(raw: str) -> List[Path]:
     return unique
 
 
-def _resolve_ef_intensity_emissions_path(cfg: Dict[str, object]) -> Optional[Path]:
+def _resolve_ef_intensity_emissions_path(cfg: Dict[str, object], settings: Dict[str, object]) -> Optional[Path]:
     raw = str(cfg.get("ef_intensity_baseline_emissions_csv", "") or "").strip()
-    candidates = _ef_intensity_candidate_paths(raw)
+    candidates = _ef_intensity_candidate_paths(raw, settings)
     for path in candidates:
         if path.exists():
             print(f"[S5_4] EF intensity baseline emissions file: {path}")
@@ -919,6 +734,7 @@ def _build_ef_co2eq_intensity_lookup(
     universe,
     calorie_weights: Dict[Tuple[str, str], float],
     base_year: int,
+    settings: Dict[str, object],
 ) -> Dict[Tuple[str, str, str, str], float]:
     """Return baseline EF-process intensity as kg CO2eq/kcal.
 
@@ -926,14 +742,14 @@ def _build_ef_co2eq_intensity_lookup(
     baseline country-item-process CO2eq emission divided by the same
     country-item 2020 kcal weight, then scale it by the sampled EF ratio.
     """
-    path = _resolve_ef_intensity_emissions_path(cfg)
+    path = _resolve_ef_intensity_emissions_path(cfg, settings)
     if path is None:
         return _ef_intensity_unavailable(
             cfg,
             "EF CO2eq/kcal baseline emissions file not found; EF absolute intensity unavailable. "
             "Set CONFIG['ef_intensity_baseline_emissions_csv'] or FULLMC_EF_INTENSITY_BASELINE_EMISSIONS_CSV "
             "to emissions_summary_By_Country_Process_Item.csv, or run the S4 base_case so "
-            f"{str(CFG.get('base_case', 'BASE') or 'BASE')}/Emis/{EF_INTENSITY_BASELINE_EMISSIONS_NAME} exists.",
+            f"{str(settings.get('base_case', 'BASE') or 'BASE')}/Emis/{EF_INTENSITY_BASELINE_EMISSIONS_NAME} exists.",
         )
 
     year_col = f"Y{int(base_year)}"
@@ -1106,30 +922,18 @@ def _sample_resume_fingerprint(
     *,
     scenario_id: str,
     param_rows: List[Dict[str, object]],
-    cfg: Dict[str, object],
     experiment_fingerprint: str = "",
 ) -> str:
     """Bind a reusable MC directory to the exact draw and solve options."""
     return build_resume_fingerprint(
-        {
-            "schema": 1,
-            "runner": "S5_4_1_monte_carlo_full_variables",
-            "scenario_id": str(scenario_id),
-            "experiment_fingerprint": str(experiment_fingerprint),
-            "param_rows": [dict(row) for row in param_rows],
-            "model_options": {
-                "future_last_only": bool(cfg.get("future_last_only", True)),
-                "use_fao_modules": bool(cfg.get("use_fao_modules", True)),
-                "use_linear": bool(cfg.get("use_linear", True)),
-                "fast_emis_only": bool(cfg.get("fast_emis_only", True)),
-                "fast_emis_year": int(cfg.get("fast_emis_year", 2080) or 2080),
-                "mc_non_ef_mode": str(cfg.get("mc_non_ef_mode", "shared") or "shared"),
-                "mc_ef_mode": str(cfg.get("mc_ef_mode", "shared") or "shared"),
-                "ef_process_mode": str(cfg.get("ef_process_mode", "all") or "all"),
-                "override_cfg": dict(cfg.get("override_cfg") or {}),
-            },
-        }
+        {"experiment_fingerprint": experiment_fingerprint, "scenario_id": scenario_id,
+         "param_rows": param_rows}
     )
+
+
+def _experiment_seed(cfg: Dict[str, object]) -> int:
+    value = cfg.get("seed")
+    return 42 if value is None else int(value)
 
 
 def _experiment_resume_fingerprint(
@@ -1138,6 +942,9 @@ def _experiment_resume_fingerprint(
     cfg: Dict[str, object],
     batch_state: Dict[str, object],
     q_bounds: Tuple[float, float],
+    settings: Dict[str, object],
+    response_options: ModelResponseOptions,
+    input_identity: dict,
 ) -> str:
     specs_records = (
         specs_df.astype(object)
@@ -1146,9 +953,12 @@ def _experiment_resume_fingerprint(
     )
     return build_resume_fingerprint(
         {
-            "schema": 1,
+            "model_response_identity": model_response_identity(options=response_options),
+            "schema": 2,
             "runner": "S5_4_1_monte_carlo_full_variables",
-            "seed": int(cfg.get("seed", 42) or 42),
+            "luc_accounting_identity": build_luc_response_identity(settings),
+            **input_identity,
+            "seed": _experiment_seed(cfg),
             "samples": int(cfg.get("samples", 0) or 0),
             "mc_sheet": str(cfg.get("mc_sheet_prefer", "") or ""),
             "nutrition_profile_sheet": str(
@@ -1824,7 +1634,13 @@ def _append_land_balance_rows(
 
 def main() -> None:
     cfg = copy.deepcopy(CONFIG)
-    CFG["nutrition_profile_sheet"] = str(cfg.get("nutrition_profile_sheet", "low_land_new") or "low_land_new")
+    settings = {**CFG, **(cfg.get("override_cfg") or {})}
+    cfg["nutrition_profile_sheet"] = cfg.get("nutrition_profile_sheet") or settings["nutrition_profile_sheet"]
+    settings.update(nutrition_profile_sheet=cfg["nutrition_profile_sheet"],
+                    solve=bool(cfg.get("solve", True)),
+                    use_linear_model=bool(cfg.get("use_linear", True)),
+                    future_last_only=bool(cfg.get("future_last_only", True)),
+                    use_fao_modules=bool(cfg.get("use_fao_modules", True)), premacc_e0=False)
     root_output_dir = _resolve_fullmc_output_root(cfg.get("output_dir", ""))
     _sync_fullmc_output_environment(root_output_dir)
     batch_state = _resolve_batch_settings(cfg)
@@ -1848,20 +1664,7 @@ def main() -> None:
     )
     resume_enabled = bool(cfg.get("resume", False))
 
-    _ensure_dir(output_dir)
-    if cfg.get("save_per_run_dirs", True):
-        _ensure_dir(runs_dir)
-    if cfg.get("save_sample_workbook", False):
-        _ensure_dir(sample_wb_dir)
-    _reset_output_file(status_out_path)
-    _reset_output_file(draws_out_path)
-    _reset_output_file(summary_out_path)
-    _reset_output_file(process_out_path)
-    _reset_output_file(weighted_out_path)
-    _reset_output_file(realized_ruminant_out_path)
-    _reset_output_file(land_balance_out_path)
-
-    paths = DataPaths()
+    paths = copy.copy(model_paths)
     shared_cfg = ScenarioConfig()
     shared_universe = build_universe_from_dict_v3(paths.dict_v3_path, shared_cfg)
     base_year = int(shared_cfg.years_hist_end or 2020)
@@ -1885,12 +1688,14 @@ def main() -> None:
 
     n_samples = int(cfg.get("samples", 0) or 0)
     if n_samples <= 0:
-        raise ValueError("samples 必须为正整数。")
+        raise ValueError("samples must be a positive integer.")
+    if n_samples < batch_state["count"]:
+        raise ValueError("S5.4 requires at least one sample per batch.")
     max_runs = cfg.get("max_runs")
     if max_runs is not None:
         max_runs = int(max_runs)
         if max_runs <= 0:
-            raise ValueError("max_runs 必须为正整数或 None。")
+            raise ValueError("max_runs must be a positive integer or None.")
 
     sample_indices = _select_batch_sample_indices(
         total_samples=n_samples,
@@ -1917,7 +1722,7 @@ def main() -> None:
     unit_matrix = _sample_unit_matrix_for_specs(
         specs_df,
         n_samples,
-        seed=int(cfg.get("seed", 42) or 42),
+        seed=_experiment_seed(cfg),
         config=cfg.get("sampling", {}) or {},
     )
     q_bounds = cfg.get("sampling", {}).get("quantile_bounds", (0.0, 1.0))
@@ -1925,28 +1730,30 @@ def main() -> None:
         q_bounds = (float(q_bounds[0]), float(q_bounds[1]))
     except Exception:
         q_bounds = (0.0, 1.0)
+    settings, response_options, shared_run_cache = prepare_mc_runtime(
+        paths, settings, seed=_experiment_seed(cfg), output_dir=root_output_dir,
+        pipeline=run_one_pipeline, baseline_factory=build_run_baseline_cache,
+        config=shared_cfg, universe=shared_universe, prepare_missing=int(batch_state["index"]) == 1,
+    )
     experiment_resume_fingerprint = _experiment_resume_fingerprint(
-        specs_df=specs_df,
-        cfg=cfg,
-        batch_state=batch_state,
-        q_bounds=q_bounds,
+        specs_df=specs_df, cfg={**cfg, "mc_sheet_prefer": mc_sheet}, batch_state=batch_state,
+        q_bounds=q_bounds, settings=settings, response_options=response_options,
+        input_identity=mc_input_identity(paths, settings),
     )
-    print(
-        "[S5_4] experiment_fingerprint="
-        f"{experiment_resume_fingerprint[:16]}..."
-    )
+    print(f"[S5_4] experiment_fingerprint={experiment_resume_fingerprint[:16]}...")
+    csv_outputs = (status_out_path, draws_out_path, summary_out_path, process_out_path,
+                   weighted_out_path, realized_ruminant_out_path, land_balance_out_path)
+    for path in csv_outputs:
+        guard_summary_replacement(path, response_options)
+    record_batch(output_dir, config=cfg, batch=batch_state, sample_indices=sample_indices,
+                 experiment=experiment_resume_fingerprint, sheet=mc_sheet,
+                 workbook=paths.scenario_config_xlsx, seed=_experiment_seed(cfg), variables=len(specs_df))
+    write_response_manifest(runs_dir, response_options)
+    for path in csv_outputs:
+        path.unlink(missing_ok=True)
+    if cfg.get("save_sample_workbook", False):
+        _ensure_dir(sample_wb_dir)
 
-    cfg_backup: Dict[str, object] = {}
-    for key, value in (cfg.get("override_cfg") or {}).items():
-        cfg_backup[key] = CFG.get(key)
-        CFG[key] = value
-
-    shared_run_cache = build_run_baseline_cache(
-        paths,
-        shared_cfg,
-        shared_universe,
-        future_last_only=bool(cfg.get("future_last_only", True)),
-    )
     baselines = _load_mc_baselines(paths, shared_universe, base_year=base_year)
     calorie_weights = _build_calorie_weight_lookup(
         paths=paths,
@@ -1966,7 +1773,7 @@ def main() -> None:
     if failed_diag_budget > 0:
         _ensure_dir(diag_runs_dir)
 
-    write_every = int(cfg.get("write_every_n_runs", 1) or 1)
+    write_every = int(cfg.get("write_every_n_runs", 10) or 10)
     if write_every <= 0:
         write_every = 1
 
@@ -2042,13 +1849,16 @@ def main() -> None:
             )
             success_land_balance_rows = []
 
-    def _maybe_run_diagnostics(row_obj: Dict[str, object], effects_obj) -> None:
+    def _maybe_run_diagnostics(row_obj: Dict[str, object], effects_obj,
+                               sample_config: RunConfiguration) -> None:
         nonlocal failed_diag_used
         if failed_diag_used >= failed_diag_budget or effects_obj is None:
             return
         try:
             diag_outdir = _rerun_failed_point_with_diagnostics(
                 cfg=cfg,
+                runtime_config=sample_config,
+                response_options=response_options,
                 paths=paths,
                 shared_cfg=shared_cfg,
                 shared_universe=shared_universe,
@@ -2075,6 +1885,7 @@ def main() -> None:
                 universe=shared_universe,
                 calorie_weights=calorie_weights,
                 base_year=base_year,
+                settings=settings,
             )
         return ef_co2eq_intensity_lookup
 
@@ -2109,6 +1920,9 @@ def main() -> None:
             sample_id = sample_idx + 1
             scenario_id = _scenario_id(sample_id)
             scenario_dir = runs_dir / scenario_id
+            sample_config = RunConfiguration.capture(mc_bioenergy_settings(
+                settings, seed=_experiment_seed(cfg), sample_id=sample_id,
+            ))
             print(f"[S5_4] ({local_idx}/{assigned_total} | global {sample_id}/{n_samples}) {scenario_id}")
 
             status_row: Dict[str, object] = _apply_batch_meta({
@@ -2119,6 +1933,7 @@ def main() -> None:
                 "run_status": "pending",
                 "scenario_dir": str(scenario_dir),
                 "run_id": "",
+                **mc_bioenergy_status({}),
                 "experiment_fingerprint": experiment_resume_fingerprint,
                 "resume_fingerprint": "",
                 "diagnostic_scenario_dir": "",
@@ -2169,7 +1984,6 @@ def main() -> None:
                 scenario_resume_fingerprint = _sample_resume_fingerprint(
                     scenario_id=scenario_id,
                     param_rows=param_rows,
-                    cfg=cfg,
                     experiment_fingerprint=experiment_resume_fingerprint,
                 )
                 status_row["resume_fingerprint"] = scenario_resume_fingerprint
@@ -2236,7 +2050,7 @@ def main() -> None:
                     not resume_enabled
                     and bool(cfg.get("clear_existing_run_dirs_when_no_resume", True))
                 ):
-                    _clear_existing_scenario_dir(scenario_dir, runs_dir)
+                    _clear_existing_scenario_dir(scenario_dir, runs_dir, response_options)
 
                 resume_validation: Optional[ResumeValidation] = None
                 if resume_enabled:
@@ -2252,12 +2066,13 @@ def main() -> None:
                             f"({resume_validation.reason})"
                         )
                         if bool(cfg.get("clear_existing_run_dirs_on_resume_retry", True)):
-                            if _clear_existing_scenario_dir(scenario_dir, runs_dir):
+                            if _clear_existing_scenario_dir(scenario_dir, runs_dir, response_options):
                                 print(f"[S5_4][RESUME-RERUN] cleared old run dir: {scenario_dir}")
 
                 if resume_enabled and resume_validation is not None and resume_validation.allowed:
                     scenario_path = scenario_dir
                     status_row["run_id"] = resume_validation.run_id
+                    status_row.update(mc_bioenergy_status(resume_validation.payload or {}))
                     log_path = scenario_path / "Log" / "model.log"
                     if artifact_matches_validated_run(log_path, resume_validation):
                         log_diag = _apply_log_diagnostics(status_row, scenario_path)
@@ -2290,7 +2105,7 @@ def main() -> None:
                             if _clear_existing_scenario_dir(scenario_path, runs_dir):
                                 print(f"[S5_4][RESUME-RERUN] cleared old run dir: {scenario_path}")
                     elif _apply_model_status_failure(status_row, log_diag):
-                        _maybe_run_diagnostics(status_row, effects)
+                        _maybe_run_diagnostics(status_row, effects, sample_config)
                         pass
                     else:
                         fast_df = _read_validated_fast_summary_df(
@@ -2443,8 +2258,12 @@ def main() -> None:
                             _flush_buffers()
                         continue
 
+                summary_sink = {}
                 outdir = run_one_pipeline(
                     paths,
+                    summary_sink=summary_sink,
+                    runtime_config=sample_config,
+                    response_options=response_options,
                     pre_macc_e0=False,
                     scenario_id=scenario_id,
                     scenario_effects=effects,
@@ -2468,6 +2287,7 @@ def main() -> None:
                     expected_resume_fingerprint=scenario_resume_fingerprint,
                 )
                 status_row["run_id"] = fresh_validation.run_id
+                status_row.update(mc_bioenergy_status(fresh_validation.payload or {}))
                 solver_meta = (fresh_validation.payload or {}).get("solver") or {}
                 status_row["model_status_code"] = solver_meta.get("status_code")
                 status_row["model_status_text"] = str(
@@ -2487,10 +2307,12 @@ def main() -> None:
                     fast_df = _read_validated_fast_summary_df(
                         scenario_path,
                         fresh_validation,
+                        summary_sink=summary_sink,
                     )
                     fast_detail_df = _read_validated_fast_global_detail_df(
                         scenario_path,
                         fresh_validation,
+                        summary_sink=summary_sink,
                     )
                     market_diag_path = (
                         scenario_path
@@ -2506,7 +2328,7 @@ def main() -> None:
                         )
                     )
                     neg_msg = (
-                        _validate_nonluc_fast_emissions(scenario_path)
+                        _validate_nonluc_fast_emissions(scenario_path, validation=fresh_validation, summary_sink=summary_sink)
                         if fresh_artifacts_valid
                         else None
                     )
@@ -2610,7 +2432,7 @@ def main() -> None:
                         batch_state=batch_state,
                     )
                 else:
-                    _maybe_run_diagnostics(status_row, effects)
+                    _maybe_run_diagnostics(status_row, effects, sample_config)
                     print(
                         f"[S5_4][WARN] {scenario_id} -> {status_row['run_status']}: "
                         f"{status_row['error_message'] or status_row['model_status_text']}"
@@ -2690,8 +2512,7 @@ def main() -> None:
         if land_balance_written > 0:
             print(f"[S5_4] crop/pasture land balance -> {land_balance_out_path}")
     finally:
-        for key, value in cfg_backup.items():
-            CFG[key] = value
+        _flush_buffers()
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@ Two components:
 1. Historical emissions read from FAO CSV files.
 2. Future emissions calculated from areas after land-use change.
 """
+from config_paths import get_data_path
 
 import pandas as pd
 import numpy as np
@@ -183,6 +184,8 @@ class DrainedOrganicSoilsEmissions:
         """
         self.dict_v3_path = dict_v3_path
         self.soil_params_path = soil_params_path
+        self.required_gases = ('CO2', 'N2O')
+        self.coverage_audit = []
         
         # Read Emis_item mappings from dict_v3.
         self.emis_item_map = self._load_emis_item_map()
@@ -213,22 +216,18 @@ class DrainedOrganicSoilsEmissions:
                 if ghg not in emis_map[process][item]:
                     emis_map[process][item].append(ghg)
             
-            logger.info(f"已加载Emis_item映射: {len(emis_map)}个排放过程")
+            logger.info(f"Loaded Emis_item mapping: {len(emis_map)} emission processes")
             return emis_map
             
         except Exception as e:
-            logger.warning(f"加载Emis_item映射失败: {e}")
+            logger.warning(f"Failed to load Emis_item mapping: {e}")
             return {}
     
     def _load_soil_parameters(self) -> pd.DataFrame:
         """Read soil parameters from Soil_parameters.xlsx."""
-        try:
-            df = pd.read_excel(self.soil_params_path)
-            logger.info(f"已加载Soil_parameters: {len(df)}行")
-            return df
-        except Exception as e:
-            logger.warning(f"加载Soil_parameters失败: {e}")
-            return pd.DataFrame()
+        df = pd.read_excel(self.soil_params_path)
+        logger.info(f"Loaded Soil_parameters: {len(df)} rows")
+        return df
     
     def calculate_future_emissions(self,
                                   cropland_area_ha: Dict[Tuple[str, str, int], float],
@@ -245,8 +244,9 @@ class DrainedOrganicSoilsEmissions:
             Emissions results as {process_name: DataFrame}.
         """
         
-        logger.info(f"[GSOIL] calculate_future_emissions: cropland输入{len(cropland_area_ha)}条, grassland输入{len(grassland_area_ha)}条")
+        logger.info(f"[GSOIL] calculate_future_emissions: {len(cropland_area_ha)} cropland entries, {len(grassland_area_ha)} grassland entries")
         
+        self.coverage_audit = []
         results = {}
         
         # Process cropland organic soils.
@@ -256,11 +256,11 @@ class DrainedOrganicSoilsEmissions:
             item_name='Cropland organic soils',
             scenario_params=scenario_params
         )
-        logger.info(f"[GSOIL] Cropland计算完成: {len(cropland_results)}行")
+        logger.info(f"[GSOIL] Cropland calculation complete: {len(cropland_results)} rows")
         if not cropland_results.empty:
             results['Drained organic soils (Cropland)'] = cropland_results
         else:
-            logger.warning(f"[GSOIL] Cropland结果为空")
+            logger.warning(f"[GSOIL] Cropland results are empty")
         
         # Process grassland organic soils.
         grassland_results = self._calculate_organic_soil_emissions(
@@ -269,11 +269,11 @@ class DrainedOrganicSoilsEmissions:
             item_name='Grassland organic soils',
             scenario_params=scenario_params
         )
-        logger.info(f"[GSOIL] Grassland计算完成: {len(grassland_results)}行")
+        logger.info(f"[GSOIL] Grassland calculation complete: {len(grassland_results)} rows")
         if not grassland_results.empty:
             results['Drained organic soils (Grassland)'] = grassland_results
         else:
-            logger.warning(f"[GSOIL] Grassland结果为空")
+            logger.warning(f"[GSOIL] Grassland results are empty")
         
         return results
     
@@ -295,10 +295,13 @@ class DrainedOrganicSoilsEmissions:
         """
         
         if self.soil_params.empty:
-            logger.warning(f"[GSOIL] Soil_parameters为空，无法计算{soil_type}排放")
+            if any(float(value)>0 for value in area_dict.values()):
+                raise ValueError('GSOIL positive activity lacks soil parameters: '+soil_type)
             return pd.DataFrame()
+        if not hasattr(self, 'coverage_audit'):
+            self.coverage_audit = []
         
-        logger.info(f"[GSOIL] 开始计算{soil_type}，输入{len(area_dict)}条面积记录")
+        logger.info(f"[GSOIL] Starting {soil_type} calculation with {len(area_dict)} area records")
         
         # Standardize M49 in soil_params.
         self.soil_params['M49_normalized'] = self.soil_params['M49_Country_Code'].apply(normalize_m49)
@@ -318,10 +321,9 @@ class DrainedOrganicSoilsEmissions:
         available_years = [y for y in year_cols if y in self.soil_params.columns]
         
         if not available_years:
-            logger.error(f"[GSOIL] Soil_parameters 中没有年份列！可用列: {list(self.soil_params.columns)}")
-            return pd.DataFrame()
+            raise ValueError('GSOIL soil parameters have no usable year columns')
         
-        logger.info(f"[GSOIL] Soil_parameters 可用年份: {available_years[0]}-{available_years[-1]}")
+        logger.info(f"[GSOIL] Soil_parameters available years: {available_years[0]}-{available_years[-1]}")
         
         emissions_list = []
         skipped_no_area_coeff = 0
@@ -334,8 +336,12 @@ class DrainedOrganicSoilsEmissions:
         ef_log_samples = 0
         
         for (m49, country, year), area_ha in area_dict.items():
-            if area_ha <= 0:  # Skip zero or negative values.
+            if not np.isfinite(area_ha) or area_ha < 0:
+                raise ValueError(f'GSOIL land activity must be finite and nonnegative: {m49}/{soil_type}/{year}')
+            if area_ha == 0:
                 skipped_zero_area += 1
+                self.coverage_audit.append(dict(M49_Country_Code=normalize_m49(m49),Item=soil_type,
+                    year=year,land_area_ha=area_ha,organic_area_ha=0.,status='zero_total_land_area'))
                 continue
             
             processed_count += 1
@@ -359,16 +365,19 @@ class DrainedOrganicSoilsEmissions:
                 (self.soil_params['paramName'] == 'Area correlation')
             ]
             
-            if area_coeff_df.empty:
-                if processed_count <= 3:  # Log only the first few failures.
-                    logger.debug(f"[GSOIL]   跳过 {country}({m49_norm}, 原始{m49}) {year}: 无Area correlation")
-                skipped_no_area_coeff += 1
-                continue
+            if len(area_coeff_df) != 1:
+                raise ValueError(f'GSOIL needs one area fraction: {m49_norm}/{soil_type}/{year}')
             
             # Read the area coefficient from the year column.
-            area_coeff = area_coeff_df.iloc[0].get(param_year_col, 0)
-            if pd.isna(area_coeff) or area_coeff == 0:
-                skipped_no_area_coeff += 1
+            area_coeff = area_coeff_df.iloc[0].get(param_year_col, np.nan)
+            if not np.isfinite(area_coeff) or not 0 <= area_coeff <= 1:
+                raise ValueError(f'GSOIL missing/invalid area fraction: {m49_norm}/{soil_type}/{year}')
+            if area_coeff == 0:
+                self.coverage_audit.append(dict(M49_Country_Code=m49_norm,Item=soil_type,year=year,
+                    land_area_ha=area_ha,organic_area_ha=0.,status='declared_zero_organic_area'))
+                emissions_list.append(dict(M49_Country_Code=m49_norm,Country=country,Year=year,
+                    Item=item_name,Process='Drained organic soils',GHG='CO2',n2o_kt=0.,co2_kt=0.,ch4_kt=0.,
+                    Organic_soil_area_ha=0.,Emission_factor_t_ha=np.nan,Param_year_used=param_year))
                 continue
                 
             organic_area_ha = area_ha * area_coeff  # Organic soil area = total area * coefficient.
@@ -383,11 +392,14 @@ class DrainedOrganicSoilsEmissions:
                 (self.soil_params['paramName'] == 'Emission factor')
             ]
             
-            if ef_df.empty:
-                if processed_count <= 3:
-                    logger.debug(f"[GSOIL]   跳过 {country}({m49_norm}) {year}: 无Emission factor")
-                skipped_no_ef += 1
-                continue
+            gas_names=ef_df.paramMMS.astype(str).str.upper()
+            if ef_df.empty or gas_names.duplicated().any() or not set(gas_names)<= {'CO2','N2O'}:
+                raise ValueError(f'GSOIL missing/duplicate/unknown gas EF rows: {m49_norm}/{soil_type}/{year}')
+            # Public calculators require both gases. Low-level unit fixtures
+            # may construct an engine without __init__ to test one gas only.
+            required=set(getattr(self,'required_gases',tuple(gas_names)))
+            if not required<=set(gas_names):
+                raise ValueError(f'GSOIL positive organic area lacks required gas EF: {m49_norm}/{soil_type}/{year}')
             
             # Iterate over emission-factor rows, potentially including both N2O and CO2.
             n2o_kt_total = 0.0
@@ -426,8 +438,7 @@ class DrainedOrganicSoilsEmissions:
                     if ef_abs is not None:
                         emission_factor_t_ha = ef_abs
                     elif not np.isfinite(emission_factor_t_ha):
-                        skipped_no_ef += 1
-                        continue
+                        raise ValueError(f'GSOIL positive organic area has missing EF: {m49_norm}/{item_name}/{year}/{ghg_key}')
                     elif scenario_params and 'emission_factor_multiplier' in scenario_params:
                         ef_mult = _lookup_ef_multiplier(
                             scenario_params['emission_factor_multiplier'],
@@ -478,6 +489,9 @@ class DrainedOrganicSoilsEmissions:
                     # Other types such as N2O_CO2 need interpretation; currently assume factors represent only N2O or CO2.
             
             if has_valid_ef:
+                self.coverage_audit.append(dict(M49_Country_Code=m49_norm,Item=soil_type,year=year,
+                    land_area_ha=area_ha,organic_area_ha=organic_area_ha,status='all_required_gases_calculated',
+                    gases=';'.join(sorted(gas_names))))
                 emissions_list.append({
                     'M49_Country_Code': m49_norm,
                     'Country': country,
@@ -493,7 +507,7 @@ class DrainedOrganicSoilsEmissions:
                     'Param_year_used': param_year
                 })
         
-        logger.info(f"[GSOIL] {soil_type}计算完成: 处理{processed_count}条, 跳过零面积{skipped_zero_area}条, 无面积系数{skipped_no_area_coeff}条, 无排放因子{skipped_no_ef}条, 生成{len(emissions_list)}条排放记录")
+        logger.info(f"[GSOIL] {soil_type} complete: processed={processed_count}, skipped_zero_area={skipped_zero_area}, skipped_no_area_coeff={skipped_no_area_coeff}, skipped_no_ef={skipped_no_ef}, generated={len(emissions_list)} emission rows")
         return pd.DataFrame(emissions_list)
 
 
@@ -512,7 +526,14 @@ def _load_historical_drained_organic_emissions(emissions_csv_path: Optional[str]
         return pd.DataFrame()
     df.columns = [str(c).strip() for c in df.columns]
     if "Source" in df.columns:
-        df = df[df["Source"].astype(str).str.contains("TIER 1", case=False, na=False)]
+        df = df[df["Source"].astype(str).str.strip().eq("FAO TIER 1")]
+    # The total 'Drained organic soils' duplicates its two land-use leaves.
+    # Retain one physical account per country/land use/gas, in source kt gas.
+    from organic_soil_reference import SOIL_LAND
+    if 'Item' in df:
+        df=df[df.Item.isin(SOIL_LAND)].copy()
+    if 'Unit' in df and not df.Unit.eq('kt').where(~df.Element.eq('Area'),True).all():
+        raise ValueError('GSOIL historical gas source must use kt')
     if "Element" in df.columns:
         elem = df["Element"].astype(str)
         mask = elem.str.contains(r"N2O|CO2", case=False, na=False) & ~elem.str.contains("Area", case=False, na=False)
@@ -531,6 +552,8 @@ def _load_historical_drained_organic_emissions(emissions_csv_path: Optional[str]
         df["M49_Country_Code"] = df["M49_Country_Code"].apply(normalize_m49)
     elif "Area" in df.columns:
         df["M49_Country_Code"] = df["Area"].apply(normalize_m49)
+    if universe is not None and hasattr(universe,'countries'):
+        df=df[df.M49_Country_Code.isin({normalize_m49(c) for c in universe.countries})]
 
     if universe is not None and hasattr(universe, "country_by_m49") and "M49_Country_Code" in df.columns:
         df["Country"] = df["M49_Country_Code"].map(universe.country_by_m49)
@@ -555,7 +578,10 @@ def _load_historical_drained_organic_emissions(emissions_csv_path: Optional[str]
 
     long_df["value"] = pd.to_numeric(long_df.get("value"), errors="coerce")
     long_df = long_df.dropna(subset=["year", "value"])
-    long_df = long_df[long_df["value"] != 0]
+    # Keep observed gas zeros: dropping N2O=0 before pivot makes it NaN
+    # beside positive CO2, conflating a valid zero with missing source data.
+    if (~np.isfinite(long_df['value']) | long_df['value'].lt(0)).any():
+        raise ValueError('GSOIL historical gas values must be finite and nonnegative')
     if historical_years:
         years_set = set(int(y) for y in historical_years)
         long_df = long_df[long_df["year"].astype(int).isin(years_set)]
@@ -605,9 +631,15 @@ def run_drained_organic_soils_emissions(*,
                                         cropland_area_future: Optional[Dict[Tuple[str, str, int], float]] = None,
                                         grassland_area_future: Optional[Dict[Tuple[str, str, int], float]] = None,
                                         historical_years: Optional[List[int]] = None,
-                                        scenario_params: Optional[Dict] = None) -> Dict[str, pd.DataFrame]:
+                                        scenario_params: Optional[Dict] = None,
+                                        calculation_years: Optional[List[int]] = None,
+                                        parameter_source_policy: str = 'faostat_country_year',
+                                        land_reference_path: Optional[str] = None,
+                                        parameter_reconciliation_sink: Optional[Dict] = None) -> Dict[str, pd.DataFrame]:
     """Wrapper expected by S4_0_main. Returns a dict of emission DataFrames."""
     results: Dict[str, pd.DataFrame] = {}
+    if parameter_reconciliation_sink is not None:
+        parameter_reconciliation_sink.clear()
     hist_df = _load_historical_drained_organic_emissions(emissions_csv_path, historical_years, universe=universe)
     if isinstance(hist_df, pd.DataFrame) and not hist_df.empty:
         results["Historical Drained organic soils"] = hist_df
@@ -615,6 +647,28 @@ def run_drained_organic_soils_emissions(*,
     engine = DrainedOrganicSoilsEmissions(dict_v3_path=dict_v3_path, soil_params_path=soil_params_path)
     cropland_area_future = cropland_area_future or {}
     grassland_area_future = grassland_area_future or {}
+    if calculation_years is not None:
+        keep_years = {int(year) for year in calculation_years}
+        cropland_area_future = {key: value for key, value in cropland_area_future.items()
+                                if int(key[2]) in keep_years}
+        grassland_area_future = {key: value for key, value in grassland_area_future.items()
+                                 if int(key[2]) in keep_years}
+    parameter_audit=pd.DataFrame()
+    if parameter_source_policy == 'faostat_country_year':
+        from organic_soil_reference import reconcile_from_files, POLICY
+        from config_paths import get_input_base
+        if not emissions_csv_path:
+            raise ValueError('GSOIL source reconciliation requires the emissions source CSV')
+        if land_reference_path is None:
+            land_reference_path=get_data_path('inputs_landuse_csv')
+        countries=getattr(universe,'countries',None)
+        if countries is None:
+            countries={key[0] for table in [cropland_area_future,grassland_area_future] for key in table}
+        parameter_years={min(2020,max(2000,int(key[2]))) for table in [cropland_area_future,grassland_area_future] for key in table}
+        engine.soil_params,parameter_audit=reconcile_from_files(engine.soil_params,emissions_csv_path,
+            land_reference_path,countries=countries,years=parameter_years or {2020})
+    elif parameter_source_policy != 'declared_parameters':
+        raise ValueError('Unknown GSOIL parameter source policy: '+str(parameter_source_policy))
     future_results = engine.calculate_future_emissions(
         cropland_area_ha=cropland_area_future,
         grassland_area_ha=grassland_area_future,
@@ -622,4 +676,9 @@ def run_drained_organic_soils_emissions(*,
     )
     if isinstance(future_results, dict):
         results.update(future_results)
+    if parameter_reconciliation_sink is not None:
+        parameter_reconciliation_sink.update(policy=parameter_source_policy,accepted=True,
+            parameter_audit=parameter_audit.copy(deep=True),coverage_audit=pd.DataFrame(engine.coverage_audit),
+            future_area_policy='fixed_2020_source_drained_fraction_times_scenario_land',
+            source_zero_meaning='no_drained_organic_area_in_source_year_not_no_geological_histosols')
     return results

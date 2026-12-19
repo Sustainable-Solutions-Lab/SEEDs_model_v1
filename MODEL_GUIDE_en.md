@@ -1,715 +1,427 @@
-# Net-zero food: model and code guide
+# SEEDs v1.2 model guide
 
-**Documented source:** `Code/bin/new_clear` · **Snapshot date:** 22 September 2026
+**Net-zero food system model · 19 December 2026**
 
-This guide explains how the food-system model converts baseline data and scenario assumptions into production, demand, trade, feed use, land use, greenhouse-gas emissions, and mitigation costs. It describes the current implementation, its main equations and feedbacks, the experiment workflows, and how to interpret and reproduce outputs.
+SEEDs links commodity markets to animal diets, land use, greenhouse gas emissions and mitigation costs. A scenario changes assumptions about production, consumption or technology. The model solves for quantities and prices, then calculates emissions from the associated physical activities. This guide follows one run from the input package through a comparison with BASE. The [code catalog](CODE_CATALOG_en.md) provides file-level navigation for all 323 source files, including the 14 earlier analysis and test scripts.
 
-The companion [code catalog](CODE_CATALOG_en.md) explains all **192 active source files: 179 Python scripts, 10 Shell scripts, 2 SQL files, and 1 notebook**. It separately inventories **18 currently present historical audit/reproduction Python sources**. The [source inventory](source_inventory.json) records interfaces, direct imports, file-reference clues, configurations, and SHA-256 hashes. The [validation record](validation.json) reports documentation coverage, source preservation, and link checks.
-
-The documentation was prepared through static source inspection. It does not report a new model run or new numerical results. This tree includes bioenergy but does **not** contain the `STS_*` livestock thermal-stress extension in `new_TS_clear`; ordinary exogenous temperature drivers are a separate mechanism.
+**First run.** Start with the [local checks](#first-run), then read [how to accept BASE](#accepting-a-result). For independent cluster batches, go to [Running independent batches](#running-independent-batches). Each command occupies one line. Keep the same Bash session for related steps.
 
 ## Contents
 
-1. [Purpose and interpretation](#purpose)
-2. [Code organization and execution flow](#architecture)
-3. [Data objects, inputs, and units](#data)
-4. [Optimization model](#optimization)
-5. [Demand, nutrition, and trade](#demand)
-6. [Livestock, feed, and land feedback](#feed)
-7. [Land-use change and carbon bookkeeping](#land)
-8. [Physical emissions accounting](#emissions)
-9. [Scenario definitions and parameter propagation](#scenarios)
-10. [Mitigation costs and attribution](#costs)
-11. [Bioenergy integration](#bioenergy)
-12. [The complete S4 pipeline](#pipeline)
-13. [Sensitivity, Monte Carlo, and strategy experiments](#experiments)
-14. [From simulations to figures](#figures)
-15. [Outputs, diagnostics, and resume](#outputs)
-16. [Configuration and running the model](#running)
-17. [Dependencies and implementation boundaries](#boundaries)
-18. [Maintenance and glossary](#maintenance)
+1. [First run](#first-run)
+2. [What BASE represents](#what-base-represents)
+3. [Configuration and file locations](#configuration-and-file-locations)
+4. [From inputs to results](#from-inputs-to-results)
+5. [Data contracts and units](#data-contracts-and-units)
+6. [Market equations and optimization](#market-equations-and-optimization)
+7. [Demand and trade](#demand-and-trade)
+8. [Livestock and feed](#livestock-and-feed)
+9. [Land and carbon](#land-and-carbon)
+10. [Physical emissions](#physical-emissions)
+11. [Scenario definitions and propagation](#scenario-definitions-and-propagation)
+12. [Costs and attribution](#costs-and-attribution)
+13. [Bioenergy](#bioenergy)
+14. [Initialization and solution](#initialization-and-solution)
+15. [Accepting a result](#accepting-a-result)
+16. [Monte Carlo and sensitivity experiments](#monte-carlo-and-sensitivity-experiments)
+17. [Running independent batches](#running-independent-batches)
+18. [From samples to figures](#from-samples-to-figures)
+19. [Environment and boundaries](#environment-and-boundaries)
+20. [Reproducibility and terminology](#reproducibility-and-terminology)
 
-<a id="purpose"></a>
-## 1. Purpose and interpretation
+## First run
 
-The model links food consumption and other commodity uses to national production, international trade, livestock feeding, land requirements, and process-level emissions. Scenarios change diets, waste, yields, feed efficiency, agricultural emission factors, forest objectives, land-carbon incentives, and optionally bioenergy demand. Repeated runs quantify sensitivities, uncertainty, intervention potentials, and strategy interactions.
-
-The principal spatial unit is a country identified by an M49 code. Commodity and process sets come from the dictionary, rather than a single hard-coded global list. Regional price/market relationships can operate while production remains represented by country. A separate aggregation option can aggregate production nodes.
-
-Four distinctions are essential when reading results:
-
-- **Net zero is a research objective, not an automatic constraint.** A normal run does not necessarily impose global emissions equal to zero. Target-oriented land-carbon-price searches belong to a specific S5.7 workflow.
-- **The default is nutrition-driven allocation.** In exact `nutrition` mode, future production is chosen through demand balance, resources, trade restrictions, and the objective. The conventional future price-elastic supply equation is skipped. Prices and production therefore should not all be interpreted as standard competitive-market forecasts.
-- **Physical emissions, priced abatement, statistical importance, and attributed reduction are different measures.** Each has its own baseline, scope, and denominator.
-- **Climate assumptions are exogenous.** This code does not feed its computed emissions into a climate model and then re-solve using an updated climate trajectory.
-
-For a first reading, follow Sections 2, 4, and 12. For a particular scientific mechanism, read Sections 5-11. For execution, read Sections 15-17 and locate the entry point in the catalog.
-
-<a id="architecture"></a>
-## 2. Code organization and execution flow
+Start in the repository root, where `S4_0_main.py` lives. Put the matching `input` folder there or link it to a complete copy on your machine. Obtain the complete input package separately, including the prepared reference tables, configuration files, calibration evidence and market starting points. Use an environment with a Gurobi license valid for a model of this size. The [dependency notes](#environment-and-boundaries) explain which packages are needed for other branches.
 
 ```text
-Code/
-  input/                   Statistical, spatial, and prepared runtime inputs
-  src/                     Dictionaries, scenario workbooks, parameter tables
-  output/                  Scenario runs, experiments, summaries, figures
-  bin/new_clear/
-    S0_*                   Data preparation, calibration, historical summaries
-    S1_0_schema.py         Shared data structures
-    S2_0_load_data.py      Input loading, mapping, and baseline construction
-    S3_*                   Optimization and physical/scenario coupling
-    S4_*                   Complete runs and result aggregation
-    S5_*                   Experiments, batching, merging, and attribution
-    g*/luc*/lme*           Physical emissions and legacy process modules
-    SP_*/SA*/SC*           Figures, analysis, and diagnostics
-    submit_sbatch_*        Slurm submission wrappers
-    biomass_data_templates/ Example input structures
-    _codex_*/              Historical audits and task records
-    docs/model_guide/      This guide and the code catalog
+SEEDs_model_v1/
+  S4_0_main.py                      scenario entry point
+  S5_4_1_monte_carlo_full_variables_batches.py
+  tools/                            configuration checks
+  dmi_preparation_20261021/         feed preparation modules
+  pasture_feed_preprocessing/       pasture preparation modules
+  input/
+    Model_config/                   dictionary, scenario workbook and fixed parameters
+      run_config/                   run_config.json
+    Market_starts/                  numerical starting coordinates
+    ...                             topic directories listed below
 ```
 
-```mermaid
-flowchart TD
-    RAW[Statistics, spatial data, and parameters] --> PRE[S0 preparation]
-    PRE --> LOAD[S2 baseline data and nodes]
-    INPUT[Prepared input and src tables] --> LOAD
-    SCEN[Scenario workbook and S5 designs] --> EFFECT[S3.6 parameter effects]
-    LOAD --> SETUP[S4 demand, feed, land, and cost assembly]
-    EFFECT --> SETUP
-    BIO[Optional bioenergy bundle] --> SETUP
-    SETUP --> SOLVE[S3 production, demand, trade, and land solve]
-    SOLVE --> ACT[Production, stocks, feed, and land activities]
-    ACT --> EMIS[GCE, GLE, GFISH, GSOIL, GFIRE, and LUC]
-    EMIS --> REPORT[S4.1 emissions and cost outputs]
-    REPORT --> VALID[Status, completeness, and balance checks]
-    VALID --> EXP[S5 merge, statistics, and attribution]
-    EXP --> FIG[SP figures and source tables]
+In an environment with the [dependencies](#environment-and-boundaries) installed, use the following commands to select a fresh output directory. Keep that directory for related scenarios, and choose a new one for a different experiment. The supplied configuration can clear a scenario directory when repeating a run.
+
+```bash
+export NZF_CODE_ROOT="$PWD"
+export PY="$(python -c 'import sys; print(sys.executable)')"
+"$PY" -c 'import sys,numpy,pandas,scipy,gurobipy,casadi,threadpoolctl,openpyxl,xlrd,xlsxwriter; print(sys.executable,sys.version.split()[0],gurobipy.gurobi.version(),casadi.__version__)'
+export NZF_OUTPUT_DIR="$(mktemp -d "$HOME/seeds-run.XXXXXXXX")"
+export BASE="$NZF_OUTPUT_DIR/constant_elasticity/BASE"
+"$PY" -B S5_4_1_monte_carlo_full_variables_batches.py --check-excel
+"$PY" -B tools/check_run_config.py --draws
 ```
 
-This is a conceptual dependency diagram. S0 numbers do not specify a universal execution sequence: some utilities prepare independent datasets, others summarize existing results, and some write derived workbooks. Existing prepared inputs usually remove the need to rerun those utilities.
+Confirm that the executable, dictionary, workbook, output root and model response are the intended ones. The Excel check reads the dictionary and livestock reference. The draw check constructs the sampling matrix, hashes it and checks the sample partition. Both checks precede optimization. A successful import alone says nothing about the size allowed by the license.
 
-The main coordinator is [S4_0_main.py](../../S4_0_main.py). [S3_1_emissions_orchestrator_fao.py](../../S3_1_emissions_orchestrator_fao.py) retains a historical interface and placeholders; it is not the complete physical emissions pipeline.
+Run BASE explicitly. With the accompanying settings, an unqualified call to S4 selects `scenario-S30`.
 
-[config_paths.py](../../config_paths.py) discovers the enclosing `Code` directory and provides `NZF_CODE_ROOT`, `NZF_INPUT_DIR`, `NZF_SRC_DIR`, `NZF_OUTPUT_DIR`, and `NZF_LUH2_DIR` overrides. Some older utilities still use fixed or working-directory-relative paths. The project is shared through OneDrive, so operating systems need their own valid local paths, not separate code-sync copies.
-
-<a id="data"></a>
-## 3. Data objects, inputs, and units
-
-### 3.1 Shared objects and keys
-
-[S1_0_schema.py](../../S1_0_schema.py) defines the basic state:
-
-| Object | Contents and role |
-|---|---|
-| `Node` | Country, commodity, year, baseline supply `Q0`, baseline demand `D0`, reference price `P0`, elasticities, temperature/yield multipliers, process intensities `e0_by_proc`, and metadata |
-| `Universe` | Active countries, commodities, years, processes, and mappings for country codes, market/scenario regions, and commodity groups |
-| `ScenarioConfig` | Historical period and future years; defaults are 2010-2020 and `[2080]`, plus selected baseline parameters |
-| `ScenarioData` | Nodes, universe, and configuration passed to model-building and scenario routines |
-| `DataPaths` | Runtime input/configuration paths, defined in S2 |
-| `FeedDemandOutputs` | Feed totals and species/commodity detail from S3.2 |
-| `BioenergyBundle` | Reconciled historical uses, future feedstock demand, resource/land interfaces, and diagnostic tables |
-
-M49 identifiers are normally three-digit strings prefixed by an apostrophe, such as `'156`. ISO3 and names support mapping and display. Preserve this normalization through merges. The dictionary's production, emission, and nutrition item mappings are different classification layers; identical-looking text does not establish a valid mapping between them.
-
-### 3.2 Main input families
-
-The authoritative path definitions are in [DataPaths](../../S2_0_load_data.py#L68).
-
-| Family | Representative inputs | Model use |
-|---|---|---|
-| Dictionary and scenarios | `dict_v3.xlsx`, `Scenario_config_new.xlsx` | Valid sets, item/process mappings, scenario selectors, MC bounds |
-| Production and demand | Completed FAOSTAT production/yield CSV; completed Food Balance Sheets workbook | Baseline output, yields, domestic demand, food/feed/residual uses |
-| Population and income | WPP population; SSP GDP change workbook | Nutrition totals and demand drivers |
-| Prices and trade | World unit values, price wedges, crop/livestock trade, forestry trade, Armington elasticities | Reference prices, baseline net trade, trade capacities and responses |
-| Nutrition | Food-only historical nutrition profile, intake constraints, nutrient conversion factors | Per-capita diets, physical food demand, minimum intake |
-| Livestock and feed | Animal stocks, producing-head ratios, feed per head, grass shares, pasture dry-matter yields | Output-to-animal conversion, feed crops, grazing land |
-| Land | `Land_cover_base_refill.xlsx`, LUH2 states/transitions/mask, `LUCE_parameter.xlsx` | Land capacities, transitions, forest and carbon-pool parameters |
-| Emissions | Crop/livestock/soil parameters, historical inventories, fisheries panels, fire references | Historical anchors and future activity-based process calculations |
-| Costs | `food_mitigation_cost_database_v2.0.json`; legacy MACC/XLSX inputs | Country-strategy unit costs or segmented MACC functions |
-| Bioenergy | Historical feedstock, scenario targets, conversion parameters, resource constraints | Optional physical feedstock, energy, and land accounting |
-
-This table documents interfaces; input availability and scientific provenance must be established for the intended run. Template rows specify data structure and are not evidence that a parameter has been calibrated.
-
-### 3.3 Unit conventions
-
-| Quantity | Common unit | Conversion or interpretation |
-|---|---|---|
-| Commodity output/demand | t | Forestry may require m3-to-mass handling; preserve the commodity-specific basis |
-| Animal activity | head; producing/slaughtered head as applicable | Stock and annual producing heads are not interchangeable |
-| Feed | kg DM/head, t DM, or physical commodity t | Convert dry matter to commodity mass using the relevant factor |
-| Land | ha | Solver scaling such as `land_scale` does not change reported physical units |
-| Energy | TJ; GJ/tDM; scenario inputs may use EJ | 1 TJ = 1,000 GJ; distinguish primary from final energy |
-| Gas emissions | kg or kt of CO2, CH4, or N2O | Identify mass units before applying GWP |
-| Summary emissions | Usually kt CO2e; figures often Gt CO2e | kt to Gt: multiply by 10^-6 |
-| Priced abatement | t CO2e | Distinct from kt CO2e solver/output intensities |
-| Unit mitigation cost | USD/tCO2e | Not USD/t of commodity |
-| Nutrition | kcal/person/day, g/person/day, kcal/t | Annual totals require population, 365 days, and consistent mass conversion |
-
-The unified [S4.1 GWP constants](../../S4_1_results.py#L34) are CO2 = 1, CH4 = 27.2, and N2O = 273. Legacy or already aggregated tables may use a different convention. Inspect source/gas/unit fields before combining them, and do not apply GWP a second time to CO2e.
-
-<a id="optimization"></a>
-## 4. Optimization model
-
-### 4.1 Decisions and constraints
-
-The default backend is [S3_0_ds_linear_regional.py](../../S3_0_ds_linear_regional.py), implemented with Gurobi. Depending on the active configuration, decisions include commodity production `Qs`, demand `Qd`, prices, net imports, land states and conversions, abatement quantities, and slack variables.
-
-The model links these decisions through historical anchors, future demand rules, market clearing, trade caps, crop/grassland requirements, forest and restoration restrictions, production-growth bounds, and optional mitigation-cost/bioenergy interfaces. In nutrition mode, food demand is determined from profiles and drivers, while feed can remain endogenous to livestock production.
-
-The following equations summarize the main relationships for country c, commodity j, and year t. They suppress scaling, branch-specific exceptions, and some slack terms; they are explanatory equations rather than a replacement for the implemented constraint system.
-
-```text
-Qd[c,j,t] = Food[c,j,t] + Feed[c,j,t] + Residual[c,j,t]
-            - CoproductFeedCredit[c,j,t]
-
-Qs[c,j,t] + NetImports[c,j,t]
-    = Qd[c,j,t] + ExplicitBioenergyCropUse[c,j,t]
-
-CropArea[c,t] ~ sum_j(Qs[c,j,t] / Yield[c,j,t])
-GrassArea[c,t] ~ GrassDryMatter[c,t] / PastureDryMatterYield[c,t]
+```bash
+"$PY" -B -u S4_0_main.py BASE
+"$PY" -B -c 'import os,sys; from pathlib import Path; from model_run_status import scientific_solver_rejection,validate_run_for_resume; p=Path(os.environ["BASE"]); r=validate_run_for_resume(p,expected_scenario_id="BASE"); issue=scientific_solver_rejection(r.payload,expected_form="constant_elasticity",require_current_audit=True) if r.allowed else r.reason; print(p,r.run_id,issue or "BASE checks passed"); sys.exit(int(not r.allowed or issue is not None))'
 ```
 
-Actual crop/grass coefficients also incorporate baseline reconciliation and mapping. Local quantities may balance through trade, while aggregate market constraints account for permitted shortage/excess. See [market_balance_diagnostics.py](../../market_balance_diagnostics.py) for the output-side balance convention.
+The second command checks the saved run and its current solver audit for the constant-elasticity example. It exits unsuccessfully and prints the rejection reason when the checks fail. A subsequent experiment also checks that this BASE matches its own settings. Keep the printed run ID.
 
-### 4.2 Nutrition-driven versus elasticity-driven supply
+Run a fresh BASE when moving to this repository layout. The code that resolves historical source paths participates in reference checks. Keep the original input manifests and their recorded hashes intact.
 
-The solver sets `nutrition_supply_driven = (method == 'nutrition')`. For future nodes in that branch it [skips the usual price-elastic supply equation](../../S3_0_ds_linear_regional.py#L7126). Production is selected by the remaining constraints and objective.
+A new user can start from the input package without a previous run or a hand-picked starting file. The initializer selects candidates automatically. Convergence still depends on the inputs, numerical conditions and time budgets.
 
-Outside that branch, the linear supply relationship has the approximate form:
+For preprocessing, run S0 entry points from the repository root with a separate working copy of the raw data. Some scripts use literal `input/` paths and write rebuilt tables in place. A prepared input release already contains the tables required by BASE.
 
-```text
-Qs = Q0 * [1 + eta_y * (Ymult - 1) + eta_T * (Tmult - 1)]
-     + Q0 * eps_s * (P - P0) / P0
-     + sum_k Q0 * eps_cross[k] * (P[k] - P0[k]) / P0[k]
+## What BASE represents
+
+Three types of reference enter the workflow. Confusing them leads to inconsistent comparisons.
+
+| Reference | Typical location | What it supplies |
+| --- | --- | --- |
+| Historical calibration | `input/Emission/BASE_nutrition5` and the subject tables | Historical quantities and emission intensities. The calibration ends in 2020 in the example. |
+| Numerical start | `input/Market_starts/land_carbon_market_starts` or `bioenergy_market_starts` | Coordinates to try in the current equations. These carry no approval of a result. |
+| Future counterfactual | `$NZF_OUTPUT_DIR/constant_elasticity/BASE` | A completed simulation with the future drivers and the selected market, diet and carbon assumptions. |
+
+In the examined configuration, historical records cover 2010–2020 and the future endpoint is 2080. A reduction at the endpoint is the difference between the compatible future BASE and the intervention in the **same year, unit and reporting scope**. A change between 2020 and 2080 also contains the influence of the drivers over time.
+
+For example, if BASE and a policy emit 12 and 9 Gt CO₂e per year respectively under the same boundary, avoided emissions are 3 Gt CO₂e per year, or 25% of BASE. These numbers illustrate the arithmetic. Use the exports from the runs being compared for an estimate.
+
+## Configuration and file locations
+
+[Run settings](run_settings.py) resolves the JSON document, [configuration paths](config_paths.py) supplies named paths, and [the configuration checker](tools/check_run_config.py) shows the effective selection. The values below refer to the accompanying input release. Another package may select a different workbook or calibration.
+
+| Setting | Where to look | Effect |
+| --- | --- | --- |
+| Daily edits | `input/Model_config/run_config/run_config.json` | Select the market calibration, run mode, years, numerical settings, workflow design and roots. |
+| Fixed assumptions | `input/Model_config` | Keep `dict_v3.xlsx`, `Scenario_config_new.xlsx`, `luc_response_profiles.json`, `net_zero_case.json`, response-pair profiles and `S5_7_strategy_process_config.json` with the input release. |
+| Selected calibration | `model.market_calibration` | `sensitivity50` uses the active model settings. `configured` applies a different set of overrides. Record the resolved values. |
+| S5.4 design | `workflows.S5_4_1_monte_carlo_full_variables` | Select the sample count, seed, sampling method, batch layout, reporting fields and retry policy. |
+| Output names | `outputs` and workflow-specific output options | A command-line output directory can select a separate experiment folder. |
+| Runtime storage | `roots.CACHE_ROOT` | Keep read caches apart from inputs and accepted outputs. |
+
+`NZF_CODE_ROOT` points to the directory containing `input`. The first-run example uses the repository root. The default configuration is discovered relative to that root. `NZF_CONFIG_FILE` selects a complete document or a partial overlay with `schema_version` set to 1. An overlay needs the default document too. `NZF_CONFIG_SHA256` requests a specific selected file hash. Start a fresh Python process after changing settings.
+
+For separate storage, the main environment overrides are `NZF_INPUT_DIR`, `NZF_SRC_DIR`, `NZF_FEED_REFERENCE_DIR`, `NZF_MARKET_START_DIR`, `NZF_OUTPUT_DIR` and `NZF_RUNTIME_CACHE_DIR`. Verify the resolved paths after moving the inputs. The examples set `NZF_OUTPUT_DIR` explicitly. Fixed EAT-Lancet mode also adds an `eat_lancet_fixed` path component below the response form.
+
+## From inputs to results
+
+| Stage | Principal source | Object or decision passed forward |
+| --- | --- | --- |
+| S0 | [Preparation scripts](CODE_CATALOG_en.md#preparing-prices-and-production) | Prepared, mapped tables and their evidence. Rebuild only the input families that need updating. |
+| S1 | [Schema](S1_0_schema.py) | `Universe`, `Node`, `ScenarioConfig` and `ScenarioData` describe entities, years, state and assumptions. |
+| S2 | [Input loader](S2_0_load_data.py) | Country and product records aligned with reference prices, volumes, quantities, yields and drivers. |
+| S3 | [Scenario effects](S3_6_scenarios.py), [market solver](S3_0_ds_linear_regional.py), [emission routing](S3_1_emissions_orchestrator_fao.py) | Modified parameters, equilibrium activities, land flows, process emissions and diagnostics. |
+| S4 | [Main pipeline](S4_0_main.py#L23296), [results](S4_1_results.py) | One case with run identity, economic and emissions tables, solver evidence and terminal status. |
+| S5 | [Experiment runners](CODE_CATALOG_en.md#sensitivity-and-monte-carlo) | Repeated case evaluations and summaries linked to the experiment and sample design. |
+
+For a single case, [`main`](S4_0_main.py#L23438) selects the requested mode. [The pipeline implementation](S4_0_main.py#L9918) prepares the common reference, applies the case, constructs the market and reconciles feed. It then uses the solved activities to account for land, emissions and applicable costs. A worker may reuse [baseline data](S4_0_main.py#L9702) across cases. Each sampled case still has its own effects, solver evidence and run identity.
+
+A useful debugging path starts at the first incorrect quantity. If `production_t` is wrong, trace the reference production, scenario effect, effective price and market equation. If production agrees and a gas total differs, trace the activity denominator, process mapping and gas conversion in the emissions branch.
+
+## Data contracts and units
+
+Use the dictionary key, commodity, reference year and physical unit together. An M49 code can appear as `'004` in a source table. Converting it to a number for a join is safe only if both sides use the same representation and the original identity survives export.
+
+| Directory under `input` | Main use | Check before changing it |
+| --- | --- | --- |
+| `Model_config`, `Auxiliary` | Country and product crosswalks, process names, parameters and scenario definitions | Review `region`, `Emis_item` and `FAO_Item` together. Confirm that each directional land process has its corresponding area item. |
+| `Production_Trade`, `Price_Cost` | Production, balances, source trade, prices, elasticities and costs | Keep primary mass distinct from processed equivalents. Confirm the price denominator and currency basis. |
+| `Driver`, `Constraint` | Population, income, demand assumptions and bounds | Verify the base year, income basis, unit and scenario trajectory. |
+| `Land`, `Market_starts` | Land stocks, yields, feed reference, LUH2 and market coordinates | Keep manifests and original source evidence with their tables. The verified feed bundle includes more than spreadsheet values. |
+| `Manure_Stock`, `Aquaculture`, `Fertilizer`, `Emission` | Livestock, manure allocation, aquaculture activity, nitrogen and historical emission factors | Verify stock versus annual flow, active nitrogen versus product mass, gas and factor denominator. |
+| `Bioenergy` | Carriers, conversion factors, feedstocks and competing uses | Check energy units, country of production, coproduct yields and the residue boundary. |
+
+Quantities in the market and production reports usually refer to tonnes per year. Read the unit fields for exceptions. Crop area is in hectares and a yield in tonnes per hectare converts output to area. Feed coefficients can be in kg dry matter per tonne of product. Multiply by output in tonnes and divide by 1,000 for tonnes of dry matter. Preserve separate units for heads, animal-days and annual product flows.
+
+### Rebuilding prices
+
+The prepared package already contains model inputs. Most users can skip S0. Several early scripts run code on import and have their own paths. Inspect their inputs, output destinations and required columns before executing them.
+
+[World unit values](S0_04_world_price_perUnit_cal.py) writes a CSV. [Producer price conversion](S0_05_convert_price_to_usd.py) currently reads a staged `World_Production_Value_per_Unit.xlsx`, `Prices_E_All_Data_NOFLAG.csv`, `Exchange_rate_E_All_Data_NOFLAG.csv` and `dict_v3.xlsx` under `/mnt/data`. Stage the expected columns, including `M49_Country_Code`, and reconcile annual exchange rates before use. A raw monthly extract can contain multiple observations for a country and year. Renaming a CSV to an Excel extension does not convert it.
+
+The price routine preserves available direct USD prices and uses eligible converted prices and regional information before filling remaining target gaps. It matches **World** rows in constant 2014–2016 international dollars per tonne. It averages the 2014–2016 observations for each item, applies the producer price index divided by 100 when present, then uses the world benchmark alone where the index is missing. Remaining gaps can take the item-year global mean. This is an imputation assumption. Distinguish the resulting estimates from observed USD quotes. The updated matching accounts for dash encodings and literal parentheses in the index name. Rebuilding this input can therefore change previously missing prices. Preserve the earlier input release when reproducing earlier results.
+
+## Market equations and optimization
+
+The example uses `main_model_response_form = constant_elasticity`, `use_linear_model = true` and `market_clearing_mode = regional_armington`. The linear-model flag selects the regional implementation. Inside it the [native response module](response_nonlinear.py) constructs nonlinear equations for this form. Read the response manifest to identify the equations that actually ran.
+
+For an ordinary positive reference row, let $Q_0$ be the reference quantity, $r$ the effective own-price ratio, $r_j$ the cross-price ratios, $\epsilon$ and $\epsilon_j$ their elasticities, and $C$ the nonprice shift. [The reference evaluator](model_response.py#L447) implements the constant-elasticity form
+
+$$
+Q = Q_0 C r^{\epsilon} \prod_j r_j^{\epsilon_j}.
+$$
+
+The first-order form at the same reference is
+
+$$
+Q = Q_0 \left[C + \epsilon(r-1) + \sum_j \epsilon_j(r_j-1)\right].
+$$
+
+When all ratios and $C$ equal one, both expressions recover $Q_0$. At twice the price and an own elasticity of 0.5, holding the other terms fixed, the constant-elasticity quantity is about 1.414 times the reference and the first-order quantity is 1.5 times the reference. This difference matters for large changes.
+
+For supply, [the nonprice shift](model_response.py#L438) uses $1 + e_y(m_y-1) + e_T(m_T-1)$ for yield and temperature multipliers. The food equation uses an income-adjusted reference and a shift of one. Report effective prices, the selected response, and any structural zero or bounded activity alongside an elasticity. The simple expressions above omit separate rules for fixed output, low-price extensions, constrained uses and special product groups.
+
+[The regional solver](S3_0_ds_linear_regional.py#L13100) assembles market balances, behavioral equations, domestic and import sourcing, feed requirements, land limits and scenario constraints. The staged path first controls feasibility slack. Depending on the active settings, subsequent stages can prioritize other land buffers and primary feed before a cost objective. Land selection can break ties conditional on the market outcome. A zero slack objective is evidence about that stage. It gives no estimate of mitigation costs or total emissions.
+
+## Demand and trade
+
+Begin with the [food-balance ledger](commodity_reference.py). Separate food from feed, seed, processing and remaining uses. Keep the disposition of joint products explicit. A change in `Qd` can be a feed substitution. Use `food_t` and [human food reporting](human_food_reporting.py) for conclusions about human intake.
+
+The supplied case uses `nutrition_anchor` with the `low_land_new` profile and an energy minimum. For a verified income elasticity $\eta$ and a real per-capita income ratio $g$, [the multiplier](model_response.py#L404) is $g^\eta$. Under the total real GDP ratio setting, divide that ratio by the population ratio to get $g$. The fixed-income branch uses a multiplier of one. Check country and item evidence for the income definition before switching modes.
+
+With `proportional_topup`, a common nonnegative fraction scales the market food basket for a country and year to address a nutrient shortfall. [The top-up constraints](nutrition_shortfall.py#L67) preserve the distinction between the original price response and the additional food. Read `Log/nutrition_topup_audit.csv` alongside `DS/nutrition_per_capita.csv`.
+
+Trade has two substitution decisions. [Armington accounts](armington_ces.py) allocate use between domestic and imported products. [The source pool](trade_source_ces.py) allocates imports across supplying origins under `source_ces_pool`. Domestic/import substitution and substitution among origins have separate parameters. Baseline sourcing comes from reconciled exports. A pooled origin share describes the supply mix of the aggregate pool. Bilateral flows require additional observations.
+
+The selected `resource_trade_network` setting transmits scarcity through the network. Review the [trade reference](trade_reference.py), [new exporter assumptions](trade_export_entry.py) and [additional capacity](trade_export_capacity.py) when a scenario appears to acquire a large new export flow.
+
+## Livestock and feed
+
+[The intake reference](dmi_reference.py) ties production and stocks to the verified 2020 dry matter accounts. Resident herd requirements, slaughter flows, poultry stages and joint products have different physical boundaries. In particular, imported slaughter animals and resident breeding herds need different feed treatment.
+
+1. Convert production and herd activity to dry matter and nutrient requirements. Include feed that is outside the responsive market nodes.
+2. Resolve feed by ingredient and origin. Check supply from harvest residues, grazing, processing and purchased crops against the [resource ledger](feed_resource_ledger.py).
+3. Under `domestic_first`, [the matching loop](residue_feed_matching.py#L852) reconciles feasible domestic harvest residues with ration requirements and market purchases. A changed ration can alter crop demand and trigger another solve.
+4. Reconcile the final feed, production and land accounts. Trace any gap through `feed_dm_by_livestock_result.csv`, `feed_crop_by_livestock_result.csv` and `Log/feed_checks.csv`.
+
+The directories `residue_feed_matching/run_*/pass_*/` preserve pass-level evidence. `pass_2` records another pass through the matching logic. Use the final case status for the overall outcome. Keep the earlier passes when investigating a failed solve.
+
+## Land and carbon
+
+[Land accounts](pasture_luc_accounts.py) conserve the stock of land within each country. For a class $k$ and a period, the accounting identity is
+
+$$
+A_{k,\mathrm{end}} = A_{k,\mathrm{start}} + \sum_{j\ne k} F_{j\to k} - \sum_{j\ne k} F_{k\to j}.
+$$
+
+Gross flows $F$ matter. Ten hectares moving in each direction leave the net area unchanged but can affect different carbon pools. Agricultural land released by a productivity change is one possible source for forest. The model also checks mapped eligibility, competing uses and applicable physical caps.
+
+[The conversion schedule](luc_conversion_schedule.py) dates the flows. [The response adapter](luc_response_adapter.py) translates them into cohorts. [The response engine](luc_carbon_response.py) evaluates annual changes in carbon pools and [the wood module](luc_hwp_response.py) reports harvested wood products. The example uses `luc_response_engine = cohort` and `luc_response_profile = legacy_reference`. Changing either the profile or its inputs changes the meaning of a BASE comparison.
+
+Use `DS/luc_period_transitions.csv` to separate solver flows from projected background flows. Under `accounting_only`, projected background activity can contribute to the emissions account without changing the solver's terminal land stock. Avoid adding a reported total to its solver and background components. Check `DS/luc_solver_consistency_checks.csv` and the annual cohort diagnostics before interpreting a discrepancy.
+
+The model can report carbon in tonnes of C, fluxes in kt CO₂ and cost coefficients on an annual-equivalent basis. For a change expressed as emitted carbon, multiply tonnes of C by $44/12$ and divide by 1,000 to obtain kt CO₂. For a carbon stock increase use the sign convention of the account. A single endpoint flux and a discounted stream answer different questions.
+
+## Physical emissions
+
+The [FAO orchestrator](S3_1_emissions_orchestrator_fao.py) uses the activities implied by the market and land accounts. For a process with a single factor, emissions equal activity times the emission factor after the denominators are aligned. For livestock, land carbon and soil processes, the underlying stock or time dynamics require additional steps.
+
+| Module | Main driver | First check if the result looks wrong |
+| --- | --- | --- |
+| [GCE](gce_emissions_complete.py) | Crop production, area, nitrogen and management | Product mapping and fertilizer units |
+| [GLE](gle_emissions_complete.py) | Livestock products, stocks and manure systems | Head counts, annual production, dairy split and [manure allocation](lme_manure_module_fao.py) |
+| [GSOIL](gsoil_emission_complete.py) | Soil area and country-specific parameters | Drained area, parameter source and year |
+| [GFIRE](gfire_emission_fixed_module.py) | Supplied fire emissions | Coverage of the required country, activity and year |
+| [GFISH](gfish_emission_module_complete.py) | Aquaculture production and gas factors | Species mapping and production basis |
+| [LUC](luc_emission_module.py) | Gross transitions and carbon cohort responses | Land direction, projection assumptions and pool timing |
+
+The [execution manifest](emission_module_manifest.py) links each required module to a case and run ID. In `Emis/emissions_summary_By_Country_Process_Item.csv`, inspect `GHG` before summing. A physical gas, the same gas converted to CO₂e and an aggregate `CO2eq` row can coexist. Choose one basis. Likewise, use either the global aggregate or disjoint countries. Summing both counts the same emissions twice.
+
+For a scalar endpoint comparison, read `Emis/emissions_fast_summary.csv` for the selected year. The values `total_co2eq_kt` and `total_co2eq_gt` express the same total in different units. One Gt equals one million kt. Use the detailed country, process and item export to explain changes in that total.
+
+## Scenario definitions and propagation
+
+The [scenario loader](S3_6_scenarios.py#L446) and [effect application](S3_6_scenarios.py#L486) connect the workbook to model state. A scenario ID can select several rows. Read the target commodity, process, countries, year, unit and kind together. A multiplier, a fractional change and an absolute level can produce very different effects from the same number.
+
+For example, changing crop yield can change physical area per tonne, supply response, feed sourcing, trade and the land available for forest. A decrease in one emission factor can still coincide with an increase in that process's emissions if activity expands. Inspect both the applied change and the solved activity.
+
+From the same local directory and environment, run one of the following commands for the intended design. List syntax is quoted to protect the square brackets from shell expansion.
+
+```bash
+"$PY" -B -u S4_0_main.py scenario-S30
+"$PY" -B -u S4_0_main.py 'scenario-[S1,S2,S30]'
+"$PY" -B -u S4_0_main.py NET-ZERO
+"$PY" -B -u S4_0_main.py RESPONSE-PAIR
 ```
 
-The implementation additionally filters cross terms, handles missing/zero reference prices, imposes price bounds, applies quantity scaling, and can rewrite zero-price shutdown behavior. Historical nodes use anchored quantities. A configuration label such as `hard_equation` does not override the exact-nutrition branch.
+Check the available IDs with `tools/check_run_config.py`. `NET-ZERO` checks the pinned design, resolved effects and required model switches. Its name describes a scenario design. Check the resulting net emissions to see whether they reach zero. [Response pairs](response_pair.py) apply a shared specification to the reference and intervention while preserving their separate outputs. Use a fresh output root when switching designs that share scenario names.
 
-### 4.3 Objective and slack
+## Costs and attribution
 
-The objective combines enabled terms for market imbalance, trade adjustments, land/forest slack, land conversions, abatement costs, land-carbon incentives, optional production-value costs, and small solution-selection penalties. Their weights and physical units differ.
+Read `cost_calculation_method` and `base_cost_calculation_method` before interpreting a cost table. In the examined `sensitivity50` settings both are `off`. An empty cost file or an unpriced measure does not establish that a change is free. Other workflows can override the method.
 
-In the current S4 configuration, production-cost terms are disabled, BASE mitigation-cost optimization is off, ordinary scenario cost mode is `unit_cost`, and the land-carbon price is zero. A large penalty enforces a modeling preference or discourages violations; it should not automatically be interpreted as an observed economic resource cost. The solver objective is therefore not a direct estimate of total social cost.
+The [cost database loader](cost_database_v2.py) checks the schema, unit and mapping from strategy to model process. A priced reduction of 20 kt CO₂e per year at 30 USD per tonne represents 600,000 USD per year on that price basis. Retain `cost_basis`, `is_priced`, `unpriced_reason`, currency year, strategy and attribution method when combining rows. Avoid treating an annual total as a unit cost.
 
-With `objective_strategy='auto'`, [objective selection](../../S3_0_ds_linear_regional.py#L11022) uses a single-stage objective for one future year and a lexicographic slack-then-cost approach for multiple future years. In the latter, the model first minimizes feasibility slack and then minimizes costs while preserving the best slack level within its tolerance.
+[S5.7](S5_7_1_strategy_endpoint_rerun_max_reduction_potential.py) separates costs attributed to a single measure from the change in emissions produced by a combination. A package can alter trade, land and feed jointly. Adding all individual reductions can therefore overstate or understate the package effect.
 
-An available solution can still contain permitted shortage, surplus, or land-cap exceedance. Examine the diagnostics alongside solver status.
+For an exact Shapley decomposition define $v(S)=E(\varnothing)-E(S)$ using the compatible reference and a set of measures $S$. A measure's contribution is its average marginal change in $v$ over all orders of entry. With nine measures the complete design has $2^9=512$ coalitions, including the empty set. Check coalition completeness, the package total and the sum of contributions. Label an allocation scaled from individual runs as an approximation. [The CDR price analysis](S5_7_3_strategy_macc_cdr_price.py) then applies implementation fractions at a cost threshold and searches land carbon prices for the remaining target.
 
-### 4.4 Alternative PWL formulation
+## Bioenergy
 
-[S3_0_ds_emis_mc_full.py](../../S3_0_ds_emis_mc_full.py) provides a logarithmic/piecewise-linear formulation and cached-MC interfaces. It explicitly rejects `unit_cost`. Its capabilities and nonlinear approximations differ from the default linear path, so switching `use_linear_model` alone does not preserve all experiment semantics.
+The examined BASE has `bioenergy_enabled = false`. To analyze an enabled case, start with [the SCI pathways](bioenergy_sci.py) and [feedstock preparation](S3_3_bioenergy.py). Map demand for energy carriers to physical biomass using the selected conversion efficiencies. Assign production and land to the supplier and track trade into processing and use.
 
-<a id="demand"></a>
-## 5. Demand, nutrition, and trade
+Each feedstock can have competing claims. Reconcile crop and wood demand with uses already in the historical reference. Check [common resource limits](bioenergy_resource_contract.py), [residue availability](bioenergy_residue_boundary.py), [wood supply](bioenergy_wood_supply.py) and [coproduct feed credits](bioenergy_coproduct_accounting.py). Verify whether a particular competition check is diagnostic or imposed during optimization. In the supplied configuration `bioenergy_residue_feed_competition_solver_mode` is `diagnostic_only`.
 
-### 5.1 Food and non-food uses
+Keep gross capture, changes in geological stocks, land emissions and displaced activities distinct. [BECCS accounting](bioenergy_carbon_accounting.py) and [storage dynamics](bioenergy_storage_dynamics.py) describe different components. Compare matched bioenergy and control cases with consistent assumptions and check the post-solve assessment before using an apparent removal.
 
-Nutrition profiles specify food intake, not total domestic supply. S2 separates food-balance uses so that food, feed, seed, losses, processing, and other residual uses can be handled consistently. In annual energy terms:
+## Initialization and solution
 
-```text
-RequiredFoodEnergy[c,t] = Intake_kcal_per_person_day[c,t]
-                          * Population[c,t] * 365
+For an eligible native land market, [the candidate selector](land_market_start.py#L31) supplies attempts to [the initializer](market_initialization.py#L343). The ordinary zero-carbon-price case follows the sequence below. Inapplicable levels are skipped.
+
+| Level | Candidate | What the model checks or does |
+| --- | --- | --- |
+| 1 · Exact | An input archive named with the current model fingerprint | Check the stored fingerprint, variable order, vector length and finite coordinates. Replay the current equations. |
+| 2 · Compatible | Other distinct points with the same variable order | Rank by scaled linear and bound violations. The direct candidate screen requires a distance at most `1e-9`. A full equation check still follows. |
+| 3 · Continuation | The nearest eligible point if a direct start is unsuccessful | Approach the target equations in stages. The unpriced route uses fractions 0.5, 0.75 and 1.0 when this continuation runs. |
+| 4 · Cold | The current reference data | Construct a point from the current case under the initialization budget. This route can take substantially longer. |
+
+The [priced start catalog](priced_market_starts.py) separates priced policies from ordinary BASE candidates. When applicable, the PATH route performs its own continuation in the carbon price. Eligibility depends on the active market and resource settings. Other formulations can initialize differently.
+
+Check `Log/market_initialization.json` or the corresponding pass file. Look for `initial_model_fingerprint`, `start_attempts`, `start_selection`, `starting_point_verified`, `status` and `budget_stop_reason`. A verified starting point still has to pass the solver and the original-equation audit.
+
+The example grants 900 seconds to initialization and 1,800 seconds per native optimization slice. A solver stage can continue under [the continuation policy](native_solver_continuation.py) when progress warrants it. Data loading, model construction, additional phases, feed passes and reporting also take time. The scheduler's wall limit covers the whole job.
+
+A message containing `no verified starting point` can precede a solver attempt. If the log then shows `Solution count 0` and `Time limit reached`, that slice ended without a feasible incumbent. Check later passes and the final status. Extending Slurm wall time alone leaves the model's internal limits unchanged.
+
+## Accepting a result
+
+Open the case directory after the run finishes. The files below describe the constant-elasticity BASE under `$NZF_OUTPUT_DIR/constant_elasticity/BASE`.
+
+| File relative to the case | Question it answers |
+| --- | --- |
+| `run_status.json` | Did the pipeline finish, which solver result was accepted and which run produced the artifacts? |
+| `Log/model.log` and `Log/gurobi.log` | Which stage ran, was there an incumbent, and did a time or numerical limit intervene? |
+| `Log/market_initialization.json` | Which starting route was attempted and did it pass verification? |
+| `Log/solver_quality.json`, `Log/primary_market_status.json` | Did the original equations and staged market solution pass the configured checks? |
+| `Log/response_equation_residuals.csv`, `Log/ces_nonlinear_residuals.csv`, `Log/physical_equation_residuals.csv` | Which accounts exceed a tolerance and in what units? |
+| `DS/market_summary.csv`, `DS/production_summary.csv` | How did output, uses, trade, prices, yields and crop area change? |
+| `emission_module_manifest.csv` and `Emis/` | Are all required modules complete and do the expected summaries exist for this run? |
+| `cost_summary.csv` and `cost_summary_by_global_measure.csv` | Which components were priced, and under which cost and attribution settings? |
+
+For a formal BASE, check `pipeline_status = completed`, an accepted optimal solution with at least one incumbent, successful equation checks, and complete required emissions. The [status validator](model_run_status.py#L406) checks the manifest and run provenance. The [scientific checks](model_run_status.py#L360) also examine the original response equations, the active CES accounts and any required bioenergy assessment.
+
+The [BASE selector](response_identity.py#L75) checks the reference against the requested response form, income treatment, input signature, years and land-carbon policy. Keep `model_response_manifest.json` and `response_input_provenance.json` in the parent directory. Preserve the complete BASE directory with its `DS`, `Emis` and status files. A symlink can expose an existing directory at a convenient path. It cannot make mismatched contents compatible.
+
+Inspect a running case from the local example with these read-only commands.
+
+```bash
+tail -n 30 "$BASE/Log/model.log"
+find "$BASE/residue_feed_matching" -name gurobi.log -exec tail -n 8 {} +
+find "$BASE/residue_feed_matching" -name market_initialization.json -exec grep -EH '"(start_selection|level|method|status|starting_point_verified|budget_stop_reason)"' {} +
 ```
 
-Commodity allocation uses the profile and commodity nutrient factors. Minimum intake constraints supplement this structure; a country-level minimum and a commodity diet profile are not the same restriction.
+## Monte Carlo and sensitivity experiments
 
-The default future residual mode is `base`, with `residual_base_ratio=0.8`. Loss-related scenario changes operate on the relevant residual component while seed handling remains separate. The alternatives include population scaling and switching residual uses off. An enabled bioenergy bridge first removes historical crop feedstock already present in residual use and subsequently introduces explicit future bioenergy demand.
+[S4's MC mode](S4_0_main.py#L23438) and the [S5.4 full-variable experiment](S5_4_1_monte_carlo_full_variables.py#L1635) have separate settings. In the examined configuration, S4 requests 10,000 samples. S5.4 specifies 20,000 samples, seed 42, the `MC_effect_low_land_new` sheet and 283 normalized rows. Treat these as properties of this workbook and JSON pair. A different sheet or a different normalization setting can change the design.
 
-### 5.2 Demand modes
+S5.4 uses Latin hypercube sampling with antithetic pairing and configured discrete levels for selected kinds. The workbook's bounds and element units determine the effect. Generate one common design across workers. The configured round-robin assignment sends sample $i$ to batch $1+((i-1)\bmod B)$ for $B$ batches. With 200 batches, batch 1 receives IDs 1, 201, 401 through 19,801. Each worker has 100 assigned samples, with its own output directory. Increasing the batch count changes the partition. It does not increase the sample count.
 
-| Mode | Main interpretation |
-|---|---|
-| `nutrition` | Profile-based food demand plus feed and residual uses; future supply uses demand/resource allocation |
-| `nutrition_band` | Allows a band around nutrition demand; the current S4 epsilon is 0.05 |
-| `nutrition_anchor` | Anchors demand to nutrition and adds price responses; population already included in the anchor must not be applied twice |
-| `elasticity` | Uses own/cross-price responses and population/income drivers under the selected equation rules |
+### Local pilot
 
-Ruminant-reduction scenarios act through diet/profile and substitution rules. `ruminate_supplement` controls whether replacement maintains the historical total, meets minimum intake, uses fish, or omits supplementation. This mechanism is more specific than multiplying all livestock production by a common factor.
+Use the accepted BASE from the first run. This example keeps the full draw design and limits execution to one assigned sample in a separate pilot directory. It performs a real solve and can take time.
 
-### 5.3 Market geography and trade
-
-The current S4 setting is `market_clearing_mode='regional_armington'` with `use_regional_aggregation=False`. Thus regional prices/trade relationships coexist with country-level production nodes. Aggregating production into regions is a separate choice.
-
-Positive net imports mean imports exceed exports. A country with demand greater than domestic production can be feasible through trade. Trade limits can depend on baseline volumes, country/commodity size, self-sufficiency, import dependence, and the selected cap scale. Nutrition-profile demand nodes may be added for commodities absent from domestic production.
-
-Both country-level balance and aggregate market clearing matter. A global total alone can hide a severe local shortage, an import-cap conflict, or an offsetting surplus elsewhere.
-
-<a id="feed"></a>
-## 6. Livestock, feed, and land feedback
-
-[S3_2_feed_demand.py](../../S3_2_feed_demand.py) translates livestock activity into dry-matter requirements and allocates these between crop feed and grass. The calculation can be summarized as:
-
-```text
-AnimalActivity ~ LivestockOutput / OutputPerAnimal
-DryMatterNeed = AnimalActivity * DryMatterIntakePerAnimal
-CropFeed[j] = DryMatterNeed * CropFeedShare * CommodityAllocation[j]
-              / DryMatterFraction[j]
-GrassArea = GrassDryMatterNeed / PastureDryMatterYield
+```bash
+"$PY" -B -u S5_4_1_monte_carlo_full_variables_batches.py --batch-index 1 --total-batches 200 --max-runs 1 --resume --keep-existing-runs --base-reference-dir "$BASE" --ef-intensity-baseline-emissions-csv "$BASE/Emis/emissions_summary_By_Country_Process_Item.csv" --output-dir "$NZF_OUTPUT_DIR/pilot/MC_Full_Variables"
 ```
 
-Producing-head ratios, slaughter/turnover conventions, animal category, and dairy/non-dairy distinctions modify the first relationship. The result tables include crop-feed demand, grass requirements, species dry-matter detail, and crop feed by species.
+Read `pilot/MC_Full_Variables/batches/batch_01_of_200/mc_sample_status.csv` under the selected output root. A pilot checks one case. Use a separate production root and remove the pilot limit for a complete experiment. The full draw check can pass even when a particular sampled case is infeasible.
 
-The default `feed_crop_link_mode='dynamic_constraints'` inserts livestock-output-to-feed coefficients into the optimization model. More livestock output therefore increases feed-crop demand inside the same solve; the extra crop land and grazing pressure can constrain livestock production in return.
+### Choosing an experiment
 
-```mermaid
-flowchart LR
-    DIET[Animal-food demand] --> LIV[Livestock output]
-    LIV --> FEED[Feed crops and grass]
-    FEED --> CROP[Crop output and grazing area]
-    CROP --> LAND[Land-capacity constraints]
-    LAND -->|Joint feasibility| LIV
-    LAND -->|Joint feasibility| CROP
-    TRADE[Trade allocation] --> LIV
-    TRADE --> CROP
-    LIV --> GLE[Animal activity and livestock emissions]
-    CROP --> GCE[Crop, soil, and land emissions]
+| Workflow | Question | Interpretation |
+| --- | --- | --- |
+| [S5.0](S5_0_1_sensitivity_mc_levels.py) | Which inputs matter at different global emission levels? | Compare importance within the defined levels and account for sample selection. |
+| [S5.1](S5_1_1_sensitivity_mc_variable_effect.py) | What are the individual effects of yield, feed intensity and emission factors? | Preserve the element units and the normalization used for the effect table. |
+| [S5.3](S5_3_1_sensitivity_panel_yield_ef.py) and [v2](S5_3_1_sensitivity_panel_yield_ef_v2.py) | How do the yield and emissions axes interact with forest and ruminant constraints? | In v2, yield moves opposite to feed intensity. Emission factors, fertilizer and crop soil management move together, opposite to manure management. Keep versions separate. |
+| [S5.4](S5_4_1_monte_carlo_full_variables.py) | How do all sampled variables jointly affect the outcome? | Use eligible cases and match draws by sample and experiment identity. |
+| [S5.5](S5_5_1_Region-Item-Process_Importance_Gen.py) | Which regions, items and processes explain the structure of emissions? | The detailed reruns provide the disaggregation required for this analysis. |
+| [S5.6](S5_6_1_max_emission_reduction_potential.py) | How much could prescribed endpoints change emissions? | Endpoint tests and the [greedy search](S5_6_4_max_reduction_impend.py) provide evaluated cases. Neither establishes a global maximum. |
+| [S5.7](S5_7_1_strategy_endpoint_rerun_max_reduction_potential.py) | What is the contribution of each strategy to the package? | Use the process mapping and check how interactions were allocated. |
+| [S5.8](S5_8_1_country_strategy_map_sensitivity.py) | What happens when one country applies one strategy? | Separate the change within the country from the change across all countries. |
+| [S5.9](S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves.py) | How do cost curves change across bioenergy pathways? | Preflight checks inputs. Quick mode runs 11 evaluations per panel. Exact mode evaluates all 512 coalitions per panel. Check the optional dependencies first. |
+
+## Running independent batches
+
+Use the same accepted BASE and the same sampling design for every batch. Keep the case directory and its parent manifest available on storage shared by all workers. Use a new production directory after the pilot. The [worker](S5_4_1_monte_carlo_full_variables_batches.py) takes a one-based batch index. This example runs batch 1 of 200.
+
+```bash
+export MC_ROOT="$NZF_OUTPUT_DIR/MC_Full_Variables"
+export BATCH_INDEX=1
+"$PY" -B -u S5_4_1_monte_carlo_full_variables_batches.py --batch-index "$BATCH_INDEX" --total-batches 200 --resume --keep-existing-runs --base-reference-dir "$BASE" --ef-intensity-baseline-emissions-csv "$BASE/Emis/emissions_summary_By_Country_Process_Item.csv" --output-dir "$MC_ROOT"
 ```
 
-This feedback is a simultaneous constraint relationship, not necessarily a repeated Python loop. The alternative `iterative` mode updates feed requirements and re-solves up to iteration/convergence limits. `off` removes that dynamic link. Grassland has a separate `dynamic` versus `static` switch; static grassland uses an outer iteration and should not be confused with the feed-link setting.
+For a cluster, use your site's scheduler to start independent workers with distinct indices from 1 through 200. In each worker, start at the repository root and set `PY`, `NZF_CODE_ROOT`, `NZF_OUTPUT_DIR`, `BASE` and `MC_ROOT` to the same absolute paths. Use the index supplied by the scheduler in place of the example assignment. Check that the compute node can import the dependencies and use the license. The Python worker runs one batch per invocation. Available resources and license capacity determine concurrency.
 
-Feed efficiency and animal productivity can both alter feed per tonne of product, through different physical terms. Changes should be traced through per-head intake, producing activity, crop-feed demand, and grazing demand to avoid counting the same improvement twice.
+Retry an interrupted batch with its original index, total batch count, workbook, seed, reference and output directory. Keep the resume flags in the example. Avoid running two workers against the same index at the same time.
 
-<a id="land"></a>
-## 7. Land-use change and carbon bookkeeping
+After all workers finish, run the [merger](S5_4_2_merge_batches.py) once against the shared output directory.
 
-### 7.1 Land states and calibration
-
-Crop area is related to output divided by yield; grazing area is related to grass dry matter divided by pasture productivity. `land_demand_calibration_mode='base_stock_capacity'` reconciles activity-derived requirements with observed base land capacity. This reduces the risk that inconsistent baseline statistics appear as new future land conversion.
-
-The current `new_clear` baseline land source is **FAO**, selected from the simplified land-cover workbook. LUH2 remains available for alternative baseline/spatial processing. The solver can represent crop, pasture, forest, and other available land, subject to conservation, conversion, restoration, and optional forest-target restrictions.
-
-### 7.2 Coupling modes
-
-| `luc_coupling_mode` | Land accounting input | Optimization relationship |
-|---|---|---|
-| `Qs_demand` | Changes inferred from solved production/demand | Primarily a post-solve land-demand path |
-| `solver_luc` | Actual solver land states and conversion flows | Land constraints already affect production |
-| `optimize_luc` | Solver land states/flows plus a linearized carbon interface | Enabled land-carbon/objective coefficients can affect land choice |
-
-The default is `optimize_luc`. Although CFG contains `luc_opt_mode='none'`, [S4 promotes it to `explicit`](../../S4_0_main.py#L14759) in this high-level mode. The default land-carbon price is zero, so the mode name alone does not establish a nonzero carbon incentive.
-
-Default pasture-to-cropland selection uses `per_ha_cost`. Artificial source-priority weights are only active in the corresponding priority-ranking mode. A stored priority list therefore does not by itself prove that every run converts nonforest land, then pasture, then forest in that order.
-
-### 7.3 Endpoint land versus annual carbon flows
-
-The solver commonly represents only the future endpoint, 2080. Land-carbon accounting can still reconstruct an internal annual transition path from 2020 to that endpoint. The default is `linear_to_target`; alternatives include endpoint, front-loaded, back-loaded, and smoothstep paths.
-
-[luc_emission_module.py](../../luc_emission_module.py) then follows biomass, soil, and wood-product carbon pools and legacy responses. Changing the timing of conversion can change endpoint-year emissions even if final land areas match.
-
-Keep these quantities separate: final land stock, annual gross conversion, accumulated conversion, carbon-pool legacy effects, annual emissions, and cumulative emissions. A 2080 emissions value is not automatically the sum of 2020-2080 emissions.
-
-### 7.4 Background flows and forest recovery
-
-Default background deforestation uses recent historical reference years and an exponential decay with a 30-year half-life and a 0.25 lower share. Its `accounting_only` terminal-state mode and `annual_projection` carbon mode keep that background distinct from endogenous terminal land pressure.
-
-Restoration is tied to released agricultural land, bounded physically, and protected against land-conversion cycles. The configured proxy forest-increase cap is 50% of baseline forest area. Existing-forest sinks and uptake on newly restored land are accounted for separately to avoid assigning the same sink twice.
-
-[S3_5_land_use_change.py](../../S3_5_land_use_change.py) also exposes a price-linked intensification proxy whose default coefficient is zero. Raising a land-carbon price should not be described as automatically increasing agronomic yields.
-
-<a id="emissions"></a>
-## 8. Physical emissions accounting
-
-The optimizer uses emission intensities and linear approximations where needed for its objective and cost constraints. Formal post-solve accounting reconstructs physical activity and calculates the appropriate processes in dedicated modules.
-
-| Module | Main activity basis and processes |
-|---|---|
-| [GCE](../../gce_emissions_complete.py) | Crop production/harvest area, residue nitrogen and dry matter, residue burning, rice, and synthetic fertilizer |
-| [GLE](../../gle_emissions_complete.py) | Livestock stocks/producing activity, enteric fermentation, manure management, application, and pasture deposition |
-| [GFISH](../../gfish_emission_module_complete.py) | Capture/aquaculture composition, aquaculture production/area, and CH4/N2O factors |
-| [GSOIL](../../gsoil_emission_complete.py) | Drained organic soils associated with cropland/pasture and CO2/N2O parameters |
-| [GFIRE](../../gfire_emission_fixed_module.py) | Fixed historical-reference fire emissions |
-| [LUC](../../luc_emission_module.py) | Land transitions, harvest, shifting cultivation, and dynamic carbon pools |
-| [Historical LUC](../../luc_historical_module.py) | Standardized observed historical land emissions and sinks |
-
-Historical observations often anchor past years; future years use scenario activity and parameters. The exact historical/future split is module-specific.
-
-[S4_1_results.py](../../S4_1_results.py) normalizes mappings, gases, units, and summary dimensions. S4 and the reporting layer reconcile overlapping model and physical-module sources. Adding all solver emissions to all physical-module totals would double count overlapping processes.
-
-The required-module manifest covers GFIRE, LUC, GSOIL, GLE, GFISH, and GCE. Module completion is an explicit part of run validity; a solved food-allocation model with a failed emissions module is not a complete formal emissions result.
-
-Legacy `*_fao_legacy.py` and manure modules remain available for historical/reference paths. Their presence does not mean they are summed into every current run. Likewise, negative forest/restoration emissions, positive process reductions, bioenergy substitution credits, and priced abatement require separate interpretation.
-
-<a id="scenarios"></a>
-## 9. Scenario definitions and parameter propagation
-
-[S3_6_scenarios.py](../../S3_6_scenarios.py) loads workbook rows as `ScenarioEffect` objects. Selectors identify countries/regions, commodities/categories, processes, gases, and years. `apply_scenario_to_data()` translates these effects into parameters consumed by S4 and the physical modules.
-
-| Input expression | Meaning |
-|---|---|
-| `rate` | Relative change; a conventional rate of -0.2 becomes a factor of 0.8, subject to the variable's own semantics |
-| `multiplier` | Direct factor; 0.8 is already 0.8 and must not receive an additional +1 |
-| `amount` / `absolute` | A physical quantity, threshold, or monetary amount as defined by the variable |
-| `Y2020_*` | A baseline-referenced bound/expression; requires the relevant parser and historical reference |
-
-The distinction matters especially in MC. [mc_bound_utils.py](../../mc_bound_utils.py) handles legacy bounds, while the full effect sampler handles richer variable-specific cases. The cached logarithmic path rejects nonpositive multiplicative factors; the linear path can preserve valid explicit zero factors. Missing values should not silently become valid zero costs or zero activity.
-
-| Intervention | First affected component | Main downstream consequences |
-|---|---|---|
-| Diet / ruminant share | Nutrition profile and replacement food | Animal production, feed crops, grazing, trade, land, emissions |
-| Food loss and waste | Applicable loss/residual demand | Total production requirements and land |
-| Yield/productivity | Crop yield or relevant animal productivity | Area per tonne, animal activity, resource feasibility; supply response depends on mode |
-| Feed efficiency | Feed requirement per activity/product | Crop-feed and grazing demand, indirect emissions |
-| Process EF | Selected process/gas factor | Physical process emissions and eligible process-cost scope |
-| Fertilizer/manure/residue management | Input efficiency or material/treatment allocation | Activity and emission pathways together |
-| Forest target / land-carbon price | Land restrictions or objective | Land allocation, production feasibility, carbon-pool trajectory |
-| Bioenergy | Feedstock and energy demand | Commodity uses, land, coproducts, resource feasibility, separate energy credits |
-
-Combining interventions changes the system jointly. Independent reductions need not add to the full-package reduction because production, feed, land, and trade respond together. Coalition reruns in S5.7 estimate those interactions rather than assuming additivity.
-
-<a id="costs"></a>
-## 10. Mitigation costs and attribution
-
-### 10.1 Runtime cost contract
-
-The canonical runtime source is `input/Price_Cost/Cost/food_mitigation_cost_database_v2.0.json`. [cost_database_v2.py](../../cost_database_v2.py) validates its `metadata` and `solver_export` structure, version/schema, target year, units, country coverage, unique country-strategy keys, and final-cost rules. The reader returns `MitigationCostDatabase`, including unit costs keyed by normalized M49 and model strategy key.
-
-S4 [loads the validated database](../../S4_0_main.py#L13906), combines it with dictionary process mappings and a matched BASE emission ledger, and supplies the solver parameters. S2 retains a legacy XLSX cost loader for explicit compatibility paths. The cost-comparison notebook, Python analysis, report builder, and SQL queries are separate analytical tools; they do not replace the runtime loader.
-
-| Cost layer | Database strategy | Model key |
-|---|---|---|
-| System | `ruminant_reduction` | `RuminantReduction` |
-| System | `losses_ratio` | `LossWaste` |
-| System | `yield_rate` | `YieldRate` |
-| System | `feed_intensity` | `FeedEfficiency` |
-| Process | `enteric_fermentation_management` | `EntericF` |
-| Process | `manure_management` | `Manure` |
-| Process | `crop_residue_soil_management` | `Residue` |
-| Process | `rice_management` | `Rice` |
-| Process | `fertilizer_efficiency` | `Fertilizer` |
-
-Scenario registries may use aliases such as `rice_cultivation`; keep scenario identifiers, physical processes, and cost keys distinct. A cost metadata interval does not imply automatic interval sampling. The configured final unit-cost field is the actual runtime quantity.
-
-### 10.2 Physical and priced reduction
-
-For a measure with a defined reference and emission scope:
-
-```text
-A = eligible positive abatement within the pricing scope, in tCO2e
-u = unit cost, in USD/tCO2e
-C = u * A
-AggregatedUnitCost = sum(C) / sum(A), when sum(A) > 0
+```bash
+"$PY" -B S5_4_2_merge_batches.py --strict --total-batches 200 --output-dir "$MC_ROOT"
 ```
 
-The reporting logic distinguishes physical reduction, priced reduction, and unpriced or unavailable components. Land sinks or global net reductions may lie outside a particular process-cost scope. Valid zero-cost records remain valid; missing cost coverage is a different condition. The database final-cost rule clips negative preferred costs to zero, which differs from retaining a negative-cost MACC.
+If a batch is missing or inconsistent, inspect its configuration and status before retrying. Keep the status table alongside the merged results to distinguish missing samples from failed solves.
 
-BASE must match the scenario's configuration and physical emission scope. A production-only reference is insufficient for the strict process-cost accounting path. [S4.1 cost summaries](../../S4_1_results.py#L2860) and [S5_cost_summary_outputs.py](../../S5_cost_summary_outputs.py) preserve country/measure and experiment-level results.
+## From samples to figures
 
-Explicit strategy ownership prevents multiple overlapping owners from charging the same abatement. An explicit empty owner list disables that ownership mode; `None` retains the compatibility/detection behavior. S5 coalition attribution is subsequently responsible for distributing interacting system reductions.
+First inspect `batches/batch_01_of_200/batch_configuration.json` and its peers. [The batch configuration check](mc_batch_config.py) records each worker's assigned IDs, seed, workbook, sheet, variable count and CSV names. [The merger](S5_4_2_merge_batches.py) checks experiment identity and uses eligible success keys to select detailed rows. For the example design, review the status distribution and ID coverage after the merge.
 
-Input-side regional cost aggregation is another distinct operation: when regional production aggregation is enabled, S4 can use simple means of country unit costs. Output-side aggregate unit costs use abatement weighting. Those operations should not be treated as equivalent.
-
-### 10.3 Alternative cost and attribution concepts
-
-- `unit_cost` uses fixed country-strategy unit costs.
-- `MACC` uses segmented marginal abatement cost curves.
-- `off` disables the corresponding mitigation-cost optimization path.
-- A land-carbon price is a separate incentive and is explored explicitly in S5.7.3.
-- Shapley attribution distributes a package's reduction across interacting strategies; it is not a substitute for the cost ledger.
-
-Some cost concepts can represent policy price signals rather than direct resource expenditure. Preserve their metadata when interpreting cross-measure cost comparisons. S5.9 also checks database provenance/version/hash; reusing a filename with different content does not preserve the same experiment.
-
-<a id="bioenergy"></a>
-## 11. Bioenergy integration
-
-Bioenergy is disabled by default and activated through `bioenergy_enabled`. It adds physical feedstock and energy accounting to the food/land system, rather than a complete independent energy-system optimizer.
-
-### 11.1 Preparation chain
-
-```text
-Historical energy statistics -> S0.50 -> country/carrier history and shares
-History + carrier/feedstock bridge -> S0.51 -> historical physical feedstock
-Eligible-land maps -> S0.54 --+
-Non-crop resources -> S0.55 --+-> S0.52 -> resource, yield, and land limits
-Scenario energy paths + country shares + limits -> S0.53 -> scenario targets
+```bash
+"$PY" -c 'import os,pandas as pd; from pathlib import Path; s=pd.read_csv(Path(os.environ["MC_ROOT"])/"merged/mc_sample_status.csv"); print(s.groupby(["run_status","model_status_code"],dropna=False).size()); ids=set(s.sample_id); print("unique",len(ids),"missing",len(set(range(1,20001))-ids),"unexpected",len(ids-set(range(1,20001))),"duplicates",s.sample_id.duplicated().sum(),"experiments",s.experiment_fingerprint.nunique())'
 ```
 
-The source-defined low/medium/high scenarios in S0.53 use AR6 C1-C2 P10/P50/P90 biomass-energy trajectories. This describes the preparation code's selection rule; the documentation does not independently reanalyze the external scenario database.
+Adjust the expected range for a different sample count. Expect one experiment, each requested sample ID once and no unexpected IDs. A complete set of status rows can include unsuccessful cases. Report the attempted count, eligible count and failure classes before calculating quantiles. Success selection requires `ok` or `resumed`, optimal model evidence and exclusion of invalid emission sentinels. If failures cluster at a particular bound, describe how this affects the distribution.
 
-### 11.2 Physical interfaces
+| Output or script | Intended use |
+| --- | --- |
+| `mc_sample_status.csv` | Identify the sample, solver outcome, case ID and experiment. Use this file to define the denominator. |
+| `mc_draws_long.csv` | Recover parameter settings by sample and specification row. Retain units and bounds. |
+| `mc_success_fast_summary.csv` and `mc_success_global_process_co2eq.csv` | Compare eligible annual totals and explain them by process. |
+| `mc_success_weighted_elements.csv` | Inspect element means using the base-year production and calorie weighting. A simple average over countries can differ. |
+| `mc_success_realized_ruminant_share.csv` and `mc_success_crop_pasture_land_balance.csv` | Compare realized shares and land outcomes with the interventions requested. |
+| [S5.3 v2 panel summary](S5_3_2_panel_data_summary_v2.py) and [S5.5 structure merger](S5_5_3_Region-Item-Process_Importance_merge_batches.py) | Assemble panel and structure data from the corresponding batch families. |
+| [2020 structure](SP_M1a_Figure_pie_structure_pre.py), [MACC plot](SP_M3a_Figure_macc_stock_v3.1.py), [country preparation](S5_8_3_prepare_country_dominant_mitigation_intervention.py) and [country map](SP_M3d_Figure_country_dominant_mitigation_intervention.py) | Turn selected source tables into figure data and plots. Check the plot-specific data paths, geographic files and units. |
 
-[S3_3_bioenergy.py](../../S3_3_bioenergy.py) builds the runtime bundle. Where the specified energy basis and conversion efficiency require it, the basic conversion is:
+Match within a single experiment using the available sample, scenario, run and specification identifiers. A row in a long table is often one parameter, gas or process. A count of those rows alone is not the number of independent cases.
 
-```text
-Feedstock_tDM = Energy_TJ * 1000 / (LHV_GJ_per_tDM * ConversionEfficiency)
-Feedstock_t = Feedstock_tDM / DryMatterFraction
+## Environment and boundaries
+
+Use an isolated Python environment. After activating a new environment and setting `PY` to its Python executable, the example below installs the common packages. If your site manages Gurobi, keep its approved version and license configuration. The numerical package versions here reflect the project environment guidance. They do not pin every transitive dependency.
+
+```bash
+"$PY" -m pip install numpy pandas openpyxl gurobipy "scipy>=1.16" casadi==3.7.2 "threadpoolctl>=3,<4" xlrd==2.0.2 XlsxWriter==3.2.9
 ```
 
-Primary/final energy and carrier/feedstock distinctions determine the applicable conversion. The bundle also reconciles historical FBS demand so crop feedstock is not counted both as residual use and explicit bioenergy use.
-
-| Interface | Treatment |
-|---|---|
-| Market-linked crop feedstocks | Enter commodity balance as a separate use |
-| Dedicated energy crops | Consume eligible land/resource capacity through dedicated interfaces |
-| Non-crop resources | Use availability/feasibility tables; not every resource becomes a joint solver decision |
-| Feed coproducts | Credit mapped feed commodities, with a baseline-feed cap |
-| Residue removal | Passes into relevant crop-residue management/emission interfaces |
-| Residue-feed competition | Default solver mode is `diagnostic_only`, not a universal hard constraint |
-| Energy and resource shortfalls | Assessed before and after solving |
-| Fossil substitution and BECCS | Reported through dedicated accounting outputs; inclusion in a selected net-emission total must be traced explicitly |
-
-Current coproduct handling uses `tdm_as_t_equivalent`, treating dry-matter tonnes as mapped commodity-tonne equivalents until a fuller feed-value conversion is available. That approximation is recorded rather than interpreted as exact nutritional equivalence.
-
-Bioenergy may increase land pressure while supplying coproduct or energy benefits. Its net effect depends on feedstock composition, trade, resource limits, and land-carbon accounting. A successful food-system optimization does not alone prove that the energy target has been met.
-
-S5.9 evaluates strategy MACCs under low/medium/high bioenergy cases. Its `preflight` mode performs interface checks and can rebuild derived inputs/write outputs; it is not a purely read-only operation and does not prove global feasibility.
-
-<a id="pipeline"></a>
-## 12. The complete S4 pipeline
-
-The principal call chain is `main()` -> [run_one_pipeline()](../../S4_0_main.py#L22136) -> [_run_one_pipeline_impl()](../../S4_0_main.py#L10148). The public wrapper catches failures so the run reaches a terminal structured status.
-
-| Stage | Work and main result |
-|---|---|
-| Run selection | Resolve BASE, selected workbook scenarios, a scenario list, or the separate MC mode |
-| Run initialization | Select output directory, create run identity/status, and apply directory-cleanup rules |
-| Baseline loading | Construct dictionary mappings, production/demand nodes, nutrition, prices/trade, feed, land, and baseline emissions |
-| Scenario application | Resolve selectors, bounds, years, physical effects, and cost ownership |
-| Coupling assembly | Construct food/residual demand, dynamic feed, grassland, land conversions, and optional bioenergy interfaces |
-| Cost/reference loading | Validate the cost database and matched baseline information required by the selected method |
-| Solve | Build and solve the linear or PWL model; use configured outer iterations or objective stages where applicable |
-| Solution checks | Validate extractable solutions, residuals, market/land balance, and optional bioenergy targets |
-| Activity reconstruction | Convert solved quantities into animal stocks, feed, crop areas, fertilizer/residue activity, and land-accounting inputs |
-| Physical emissions | Run the six required sector/land modules and record completion/errors |
-| Results and costs | Reconcile sources, aggregate emissions, calculate priced/physical reductions, and write diagnostic/result tables |
-| Final status | Declare completion or failure, with required-module and artifact information for subsequent resume/merge decisions |
-
-Some stages are interleaved or conditional. This table explains responsibilities rather than promising one call per stage.
-
-The `run_one_pipeline()` API supports explicit `scenario_id`, effects/parameters, `save_root`, output detail, cost ownership, and optional prebuilt baseline/configuration objects. Its direct-call defaults include `solve=False` and `use_fao_modules=False`; callers needing a complete solve must set them explicitly. `main()` passes the active CFG values, which currently enable both.
-
-S5 commonly reuses this full pipeline. By contrast, `main()`'s `mc` branch and low-level `LinearModelCache`/`ModelCache` interfaces reuse a prepared optimization model. They have different output detail and physical-pipeline coverage and should not be treated as interchangeable experiments.
-
-<a id="experiments"></a>
-## 13. Sensitivity, Monte Carlo, and strategy experiments
-
-| Family | Research question | Implementation and interpretation |
-|---|---|---|
-| S5.0 | Which variables explain outcomes near emission levels/targets? | Joint sampling, full S4 runs, and importance statistics; current default 20,000 samples |
-| S5.1 | How do outcomes vary with a selected variable level? | Conditional MC with remaining variables sampled; shared sampling/bound utilities |
-| S5.3 | How do yield, EF, forest, and diet settings interact? | Panel grids, feasibility/status records, strict merges, plot-ready summaries |
-| S5.3 v2 | How do linked efficiency axes change outcomes? | Coupled parameter transformations; axes have different meanings from the original yield/EF grid |
-| S5.4 | What are full-variable outcome distributions? | MC, fast emission totals, process emissions, weighted sampled factors, realized diets, and land indicators; current default 20,000 samples |
-| S5.4.3 | What happens at fixed extreme settings? | Five endpoint/stress cases using the S5.4 framework |
-| S5.5 | How do region/item/process structures vary? | Full-variable MC retaining detailed emissions for structural analysis |
-| S5.6 | What reductions occur at tested strong endpoints? | Global/country packages and individual measures; not an exhaustive policy-space optimum |
-| S5.6.4 | Can an infeasible endpoint be relaxed to feasibility? | Prescribed greedy relaxation; first feasible result is not proof of global optimality |
-| S5.7 | How should interacting package reductions be attributed? | Single/coalition full-model reruns, normalized attribution or exact Shapley, and MACCs |
-| S5.7.3 | What additional land-carbon price reaches a target? | Price scans/refinement for selected portfolios and implementation levels |
-| S5.8 | Which independent intervention dominates in each country? | Country-by-measure experiments with matched references; national and global effects remain distinct |
-| S5.9 | How do MACCs differ by bioenergy pathway? | Low/medium/high panels using S5.7, provenance checks, and preflight/quick/exact modes |
-
-### 13.1 Sampling and batching
-
-Available sampling choices include uniform, Latin hypercube, antithetic Latin hypercube, fixed range grids, Halton, and mixed sampling. Configuration determines whether a draw is shared across countries/commodities or independently applied and whether EF draws vary by process. These choices define the correlation structure and therefore influence uncertainty and importance results.
-
-Batch wrappers partition a common sample/design space. Compatible seeds, sample counts, bounds, sampling rules, and configuration are required when merging. Round-robin and contiguous allocation alter job assignments, not the intended full design.
-
-Importance conditional on an emission target is not automatically causal importance. Realized indicators can differ from input multipliers because the system reallocates production and land. S5.5 preserves detail because global-only fast totals cannot reconstruct a country-item-process inventory.
-
-### 13.2 Coalition attribution
-
-S5.7 reads `src/S5_7_strategy_process_config.json` to map physical measures to nine strategy groups. For n measures and a coalition value v(S), exact Shapley attribution assigns measure i:
-
-```text
-phi[i] = sum over S not containing i:
-         [ |S|! * (n-|S|-1)! / n! ] * [ v(S union {i}) - v(S) ]
-```
-
-Here the coalition value must use a consistent reference, outcome scope, and successful scenario set. Nine measures require 2^9 = 512 distinct subsets including the empty set. Independent batch references, detailed reruns, and subsequent carbon-price scans can increase actual solve counts.
-
-S5.9 `quick` uses BASE, the full package, and nine single measures per bioenergy panel: 11 scenarios. It scales positive standalone contributions to approximate a package decomposition. `exact` uses coalition-based attribution. Quick results must not be labelled exact Shapley values.
-
-Statistical importance, emission shares, intervention potential, Shapley contribution, and USD/tCO2e each answer a different question; their ranks need not agree.
-
-<a id="figures"></a>
-## 14. From simulations to figures
-
-Most experiment chains follow `runner -> batch wrapper -> merge -> preparation/plot`. Batch wrappers and Shell submitters organize computation; they do not define a second physical model.
-
-| Figure/task | Simulation and preparation | Main plot entry point |
-|---|---|---|
-| Historical emission structure | S0.48 or S4 detail -> `SP_M1a_*_pre` | `SP_M1a_*_plot` variants |
-| AR6/SCI comparisons | Corresponding preparation plus harmonization utilities | `SP_M1b_*` |
-| Yield/EF contours, Figure 2 workflow | S5.3.1 -> S5.3.3 -> S5.3.2 | [SP_M2_Figure_contour.py](../../SP_M2_Figure_contour.py) |
-| Three bioenergy MACCs, Figure 3a-c workflow | S5.9 with S5.7 attribution/merge | [SP_M3a_Figure_macc_stock_v3.1.py](../../SP_M3a_Figure_macc_stock_v3.1.py) |
-| Dominant national intervention, Figure 3d workflow | S5.8.1 -> S5.8.2 -> S5.8.3 | [SP_M3d_Figure_country_dominant_mitigation_intervention.py](../../SP_M3d_Figure_country_dominant_mitigation_intervention.py) |
-| Strategy/structure importance, Figure 4a-d workflow | S5.0 and S5.5 structural results | [SP_M4f_Figure_structure_importance_targetrange_v3.py](../../SP_M4f_Figure_structure_importance_targetrange_v3.py) |
-| Realized-indicator quartiles, Figure 4e-h workflow | S5.4.1 -> S5.4.2 | [SP_M4b_Figure_yield_ef_effect_line_targetrange_v2.py](../../SP_M4b_Figure_yield_ef_effect_line_targetrange_v2.py) |
-| Production, diets, reduction breakdowns, per-calorie emissions | S4, S0.49, and corresponding preparation | `SP_SI1` through `SP_SI4` |
-
-Historical folder/output labels such as `Figure2`, `Fig5`, and `Figure9` do not always match the current manuscript numbering. Trace the input contract and metric definition rather than choosing a script by figure number alone.
-
-The original and v2 panel workflows use different axis definitions. The v2 structure-share figure and v3 regression-importance figure also report different measures. For production EF figures, the realized production-emission intensity is a ratio using physical emissions and production calories; it is not just the sampled EF multiplier.
-
-Retain plotting source tables and matching/coverage audits alongside PNG/SVG output. A visually complete map can still omit countries lacking geometry or valid intervention rankings; the Figure 3d workflow explicitly exposes those cases.
-
-<a id="outputs"></a>
-## 15. Outputs, diagnostics, and resume
-
-### 15.1 Common single-run artifacts
-
-| Artifact | Meaning |
-|---|---|
-| `run_status.json` | Pipeline completion, solver outcome, run identity, errors, and result-validity information |
-| `emission_module_manifest.csv` | Required-module completion, row counts, and errors |
-| `DS/` | Supply/demand, production, nutrition, and related results |
-| `Emis/` | Detailed and aggregated greenhouse-gas outputs |
-| `Diagnostics/` | Market, feed, land, residual, and coverage checks |
-| `cost_summary.csv` | Detailed physical/priced abatement and cost ledger |
-| `cost_summary_by_country_measure.csv` | Country-measure cost aggregation |
-| `cost_summary_by_global_measure.csv` | Global-measure cost aggregation |
-| `bioenergy_*.csv` | Enabled bioenergy activity, resource, land, energy, and feasibility results |
-| Logs and experiment metadata | Execution details, configuration/reference context, and errors |
-
-Exact locations and table availability depend on `save_root`, `NZF_OUTPUT_DIR`, the calling experiment, and output-detail settings. Not every artifact is written under the same subdirectory.
-
-`fast_emis_only=True` reduces detailed market/production/emission export while retaining the selected fast summary and required supporting diagnostics/cost information. It does not mean the complete physical pipeline has been replaced by a single intensity multiplication. Use detailed outputs when subsequent analysis requires country-item-process data.
-
-For S5.4, important files include `mc_sample_status.csv`, `mc_draws_long.csv`, `mc_success_fast_summary.csv`, `mc_success_global_process_co2eq.csv`, `mc_success_weighted_elements.csv`, and realized diet/land tables. Keep failed sample statuses when analyzing feasibility; a success-only distribution is conditional on successful runs.
-
-### 15.2 Validity and reuse
-
-[model_run_status.py](../../model_run_status.py) separates an extractable solver solution from a valid completed pipeline. It validates terminal status, emission completeness, fingerprints, run identity/timing, and declared artifact contents for the relevant resume paths.
-
-A CSV's existence is not sufficient evidence of success: it may belong to an earlier run or a failed partial execution. Likewise, solver optimality does not guarantee all physical emission modules completed or all permitted slack vanished.
-
-`clean_output_dir=True` makes a new same-name scenario invocation own its output directory and can remove earlier contents. Use a distinct experiment output root unless an overwrite is intentional. Resume decisions occur before invoking S4; they must establish that existing results match the effective design and provenance.
-
-Strict batch merging should check expected batches/scenarios, unique IDs, terminal statuses, and matched references. A merge can be complete with attempted failures present; completion and all-samples-success are separate properties. Partial results should retain their coverage and failure information.
-
-### 15.3 Caches and repeated runs
-
-[runtime_data_cache.py](../../runtime_data_cache.py) caches table reads using file signatures and arguments. S4 additionally reuses baseline data/blueprints where the calling workflow supports them. `refresh_runtime_caches_on_start` currently defaults to False; changed workbooks may require cache refresh in a long-lived Python process.
-
-Low-level MC caches update solver coefficients relative to stored baselines. The repaired update paths preserve sample independence and validate supplied maps before mutation. Do not replace those baseline-relative rules with repeated multiplication of already updated values. Cache reuse also does not establish equivalence to a full S4 physical recalculation.
-
-<a id="running"></a>
-## 16. Configuration and running the model
-
-### 16.1 Current S4 settings
-
-Values below are from the documented source, not guarantees about S5 overrides. Runtime configuration and input versions define the actual experiment.
-
-| Setting | Current value | Effect |
-|---|---|---|
-| `run_mode` | `' scenario-S30'` | Whitespace is stripped; no argument selects scenario S30 |
-| `base_case` | `BASE_nutrition5` | Reference for ordinary unit-cost comparisons |
-| `solve`, `use_fao_modules` | True, True | Main CLI requests optimization and physical modules |
-| `use_linear_model` | True | Linear backend |
-| `demand_method` | `nutrition` | Exact nutrition-driven allocation |
-| `future_last_only` | True | Retain the final requested future year |
-| `use_regional_aggregation` | False | Country production nodes |
-| `market_clearing_mode` | `regional_armington` | Regional price/trade relationships |
-| `nutrition_profile` / sheet | `historical` / `low_land_new` | Food-only historical nutrition basis |
-| `future_residual_demand_mode` / ratio | `base` / 0.8 | Baseline residual-use handling |
-| `feed_crop_link_mode` | `dynamic_constraints` | Joint livestock-feed feedback |
-| `feed_requirement_scheme` / category | `GLEAM` / `GLEAM` | Feeding inputs and crop allocation |
-| `grassland_method` | `dynamic` | Endogenous grassland requirement |
-| `base_land_cover_source` | `FAO` | Simplified workbook baseline source |
-| `land_demand_calibration_mode` | `base_stock_capacity` | Reconcile land demand to base stocks |
-| `luc_coupling_mode` | `optimize_luc` | Solver land states and carbon interface |
-| `luc_opt_mode` | `none`, promoted to `explicit` | Resolved jointly with high-level coupling |
-| `luc_accounting_path_mode` | `linear_to_target` | Annual path toward final land state |
-| `land_carbon_price` | 0.0 | No default nonzero land-carbon price |
-| `land_soft_constraints_enabled` / cap | True / 0.05 | Permitted penalized land-cap exceedance |
-| `max_slack_rate` | 0.1 | Configured market shortage/excess limit, with branch-specific handling |
-| `cost_calculation_method` | `unit_cost` | Ordinary scenario mitigation costs |
-| `base_cost_calculation_method` | `off` | BASE mitigation-cost path |
-| `disable_production_cost_term` | True | Disable production-cost proxy |
-| `bioenergy_enabled` | False | Explicit activation required |
-| `clean_output_dir` | True | Same-name run contents may be replaced |
-
-CFG also contains growth/decline limits, trade caps, forest restrictions, numerical settings, batch diagnostics, and solver thread/method options. Refer to [the actual CFG](../../S4_0_main.py#L42) for the full configuration; code literals take precedence over potentially stale explanatory comments.
-
-### 16.2 Execution sequence
-
-1. Select the current code tree and the actual input/src/output roots on this machine.
-2. Prepare the datasets needed for the intended configuration. Do not run every S0 utility as an installation step.
-3. Establish a matched BASE in a separate experiment output directory. Inspect market/land diagnostics, required-module completion, and the baseline detail needed for costs.
-4. Run the target scenario using matching input versions, time periods, and model assumptions.
-5. Once the single-run chain is valid, use the relevant S5 runner and batch wrapper.
-6. Merge with expected-coverage, reference, status, and duplicate-ID checks, then create plotting inputs and figures.
-7. Preserve effective configuration, source/input provenance, statuses, diagnostics, and figure source data with the experiment.
-
-### 16.3 CLI example
-
-The following commands illustrate the existing interface; they were not executed while writing this guide. Run them from `Code/bin/new_clear` after configuring the intended environment and inputs.
-
-```powershell
-# Use a distinct output root for this example experiment.
-$runStamp = Get-Date -Format 'yyyyMMdd_HHmmss'
-$env:NZF_OUTPUT_DIR = Join-Path (Resolve-Path '../..').Path ('output/Example_Model_Run_' + $runStamp)
-
-python S4_0_main.py BASE_nutrition5
-python S4_0_main.py scenario-S30
-```
-
-The scenario must exist in the workbook. S4 accepts one positional run-mode argument: `BASE`, `BASE_<id>`, `SINGLE`, `SCENARIO`, `SCENARIO-<ID>`, `SCENARIO-[S1,S2,...]`, or `MC`. It does not expose every CFG key as an arbitrary command-line flag. `--help` avoids solving, but top-level imports still require the relevant Python environment.
-
-On macOS/Linux, set `NZF_OUTPUT_DIR` with the shell's environment syntax and use that machine's real project path. Do not copy the Windows drive path. S5 entry points have their own configuration/API/CLI conventions, listed in the catalog and their source.
-
-### 16.4 Slurm scripts
-
-All ten current submitters default to `/lustre/home/2606194130/Food/Code/bin/new`, not `new_clear`. The S5.3 v2 submitter supports a `WORKDIR` environment override; most others assign it directly. Review and explicitly configure the actual code directory before submitting. Running a Shell script from `new_clear` does not ensure that its job runs this source tree.
-
-The wrappers also select interpreters, batch counts, output roots, resume behavior, and sometimes cleanup. Job-resource settings and seeds belong in the experiment record. No jobs were submitted during documentation.
-
-<a id="boundaries"></a>
-## 17. Dependencies and implementation boundaries
-
-### 17.1 Python and data environment
-
-Use the project's working scientific Python environment and a usable Gurobi installation/license for the selected model size. The active scripts import packages including NumPy, pandas, SciPy, openpyxl, and gurobipy. Spatial/preparation paths additionally use xarray, netCDF4, rasterio, geopandas, shapely, pyproj, Fiona, or GDAL bindings. Plotting uses Matplotlib; selected legacy utilities also use requests, geopy, PDF readers, or Windows COM bindings.
-
-These are source-observed package families, not a pinned installation specification. Optional preparation dependencies need not all be active in every run, and Windows-only utility paths are not portable by import alone. This documentation did not install packages, check the current solver license, or verify every runtime data file.
-
-### 17.2 Local dependency gaps
-
-The active tree contains `model_run_status.py`, `mc_bound_utils.py`, and `mc_sample_utils.py`; they are required retained utilities. Two localized missing-module references remain:
-
-| Missing module | Reference and consequence |
-|---|---|
-| `unit_cost_calculation.py` | S4's optional production-value-cost compatibility branch catches an import failure; this is distinct from the implemented v2 mitigation-cost loader |
-| `SP1_8_2_Figure_pie_structure_plot.py` | Both `SP_M1aSI` bar-plot scripts import legacy color/process definitions; those entry points need the intended dependency or a separately reviewed update |
-
-This is a static local-import finding, not a complete environment audit. Dynamically loaded files and external datasets still need their own checks. No missing modules were copied from another tree for this documentation task.
-
-### 17.3 Scientific and implementation limits
-
-- Nutrition-driven production allocation and price-elastic equilibrium are different modes; interpretation must follow the selected equations.
-- Solver emission approximations and full physical accounting are related but distinct; compare final source-resolved outputs.
-- Soft constraints, trade caps, restoration proxies, and fixed/background emissions embed explicit assumptions that can influence feasibility and mitigation potential.
-- Bioenergy coproduct equivalence and diagnostic-only residue/feed competition are current approximations; non-crop resources are not all jointly optimized.
-- This tree has no STS physiological livestock exposure/response, thermal activity-ledger, or dedicated STS uncertainty pipeline.
-- Some older preparation scripts contain fixed paths and write derived inputs. Review intended input/output locations before using them.
-- Historical audit directories contain repair scripts, prior snapshots, fixtures, and past test results. They are provenance, not an automated setup sequence or proof of today's numerical results.
-- Standalone regression scripts were removed during cleanup. The retained bioenergy test-named modules remain runtime dependencies, and the S5.4.3 endpoint script remains a scientific experiment.
-
-<a id="maintenance"></a>
-## 18. Maintenance and glossary
-
-When changing the model, identify whether the change affects inputs, scenario semantics, equations, cost scope, or presentation. Trace the affected physical quantity through its full chain. For example, a feed-efficiency change should be checked against crop feed, grass demand, and reconstructed animal activity; an EF change needs process/gas scope checks; a plotting-denominator change needs the original physical numerator and denominator.
-
-Useful validation targets include baseline consistency, independent MC draws, country/market balance, land conservation, unit conversions, cost ownership, module completeness, and strict resume/merge behavior. Match checks to the change and retain effective inputs/configuration with the resulting evidence.
-
-For this documentation snapshot, every source file is hashed and Python sources are statically parsed. The catalog, links, and unchanged-source checks are recorded in [validation.json](validation.json). These checks establish documentation/source consistency, not global numerical validation. The inventory is a dated snapshot and must be updated deliberately when code changes.
-
-During documentation, 21 historical archive source paths disappeared from the filesystem outside the documentation operations. All 192 active sources remained unchanged. The [initial inventory](initial_source_inventory.json) preserves the earlier 231-file listing; the current inventory and catalog reflect the 210 source files still present, including 18 archive sources.
-
-| Term | Meaning in this code |
-|---|---|
-| BASE | A reference run matched to the scenario's configuration, inputs, and physical scope |
-| AFOLU | Agriculture, forestry, and other land-use accounting; exact coverage follows the selected process set |
-| Qs / Qd | Supply / demand, interpreted with use decomposition and explicit bioenergy terms |
-| EF / e0 | Emission factor / baseline process intensity; activity basis and units must be retained |
-| LUC | Land-use change and associated land-carbon accounting |
-| DM | Dry matter |
-| M49 | Country code used as the primary model key |
-| MACC | Marginal abatement cost curve, from segmented inputs or strategy-attribution post-processing |
-| Shapley value | Weighted average marginal contribution across strategy coalitions |
-| Slack | An allowed shortage, excess, or violation variable penalized/limited by the model |
-| Fast emissions output | Reduced reporting detail after the applicable calculation pipeline |
-| Manifest | A structured record of module execution, provenance, or artifact completeness |
-| Resume fingerprint | A deterministic identifier for the effective run inputs/configuration used by reuse checks |
-
-For each script's purpose, entry points, and direct local dependencies, continue with [CODE_CATALOG_en.md](CODE_CATALOG_en.md).
+The local BASE check used Python 3.13 and Gurobi 13.0.2. Verify other combinations on the actual worker. The optional [PATH installation helper](install_land_market_runtime.py) is specific to the land-market route that uses it. Preparing raster, geospatial, PDF and NetCDF sources can additionally require Rasterio, GDAL, GeoPandas, Shapely, xarray, netCDF4, h5py, pdfplumber or PyMuPDF. [Workbook export](pasture_feed_preprocessing/export_model_inputs.mjs) requires Node.js and `@oai/artifact-tool`. Those preparation steps are independent of the standard prepared-input BASE command.
+
+The production-value branch in [S4](S4_0_main.py) imports an external `unit_cost_calculation` module. Obtain the matching module before using that branch. The [bioenergy smoke runner](ST_bioenergy_full_run_smoke.py) comes from the earlier organization release. Verify its compatibility, workbooks, raw archives and optional libraries before using it with [S5.9](S5_9_1_bioenergy_scenario_marginal_abatement_cost_curves.py#L270).
+
+### Diagnosing failures
+
+| Symptom | Next check |
+| --- | --- |
+| Import succeeds interactively and fails in the job | Check the exact job's `[SEEDS-PYTHON]` record and install into that interpreter. The Conda environment label alone can be misleading. |
+| `No module named xlrd` | The historical inputs include an older Excel format. Check `xlrd` in the worker environment as well as `openpyxl`. |
+| `Native market initialization requires CasADi` | Test `import casadi` with that same executable. The native initializer needs it in automatic mode. |
+| Missing or inconsistent LUC direction | Compare `dict_v3.xlsx` with [the required labels](luc_process_labels.py). For example, check both `Othernat_to_forest` and `Othernat_to_forest area` when this transition is enabled. |
+| `No valid BASE reference` | Compare the active workbook, code, calibration, income treatment, future years and carbon identity to the complete saved reference. Regenerate BASE with matching inputs if they differ. |
+| `Resume settings differ` | Compare the batch configuration and experiment fingerprint. Assign a new output directory to a changed design. |
+| A path contains non-English characters | Provenance tables and status JSON record real paths from the host. Keep them intact. A path copied from an external source can contain characters outside the language of the diagnostic message. |
+
+## Reproducibility and terminology
+
+For a reproducible result retain the code revision, input package version, original and effective configuration, workbook hash, response manifest, reference run ID, solver and interpreter versions, draw hash, batch configurations, status records and merge evidence. Keep caches separate. When changing a solver or input, compare accepted BASE activities and emissions before interpreting any difference in a policy outcome.
+
+A reproducibility check should include the BASE solver audit, acceptance of the saved reference by S5.4 and coverage of all 20,000 sample IDs across 200 batches. Sampling checks alone cannot establish convergence of the individual scenarios. Validate the workers on the intended compute environment before launching the full experiment.
+
+| Term | Meaning in this guide |
+| --- | --- |
+| AFOLU | Agriculture, forestry and other land use |
+| BASE | Future reference case for a specific set of model assumptions |
+| BECCS | Bioenergy with carbon capture and storage |
+| CE and CES | Constant elasticity of the specified response and constant elasticity of substitution between sources |
+| CDR | Carbon dioxide removal |
+| DMI | Dry matter intake |
+| EF | Emission factor per unit of the stated activity |
+| FBS | Food balance sheets |
+| LUC | Land-use change |
+| MACC | Marginal abatement cost curve |
+| MC | Monte Carlo simulation |
+| M49 | A numeric country or area code used to align the source tables |
+| PPI | Producer price index |
+
+[Back to contents](#contents) · [Browse the code catalog](CODE_CATALOG_en.md)

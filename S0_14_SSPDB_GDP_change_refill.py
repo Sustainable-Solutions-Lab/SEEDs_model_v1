@@ -14,16 +14,19 @@ Updates to fill missing early years:
    - Finally bfill each row along time, using the earliest available later ratio for early years.
 4) Write country results to change_ratio_country.
 """
+from config_paths import get_data_path
 
 import pandas as pd
 import numpy as np
+from pathlib import Path
+from config_paths import get_src_base
 
 
 # Paths; adjust as needed.
 
-ssp_path  = "../../input/Driver/Income/retired_unused_raw/SSPDB_future_GDP.xlsx"
-dict_path = "../../src/dict_v3.xlsx"
-out_path  = "../../input/Driver/Income/SSPDB_future_GDP_with_change_ratio.xlsx"
+ssp_path  = "input/Driver/Income/retired_unused_raw/SSPDB_future_GDP.xlsx"
+dict_path = get_data_path('dict_v3_path')
+out_path  = "input/Driver/Income/SSPDB_future_GDP_with_change_ratio.xlsx"
 
 
 # Utility functions
@@ -63,7 +66,7 @@ df_ssp = pd.read_excel(ssp_path, sheet_name="SSPDB_future_GDP")
 # Required columns
 for req in ["SCENARIO", "REGION"]:
     if req not in df_ssp.columns:
-        raise KeyError(f"'SSPDB_future_GDP' 缺少必要列：{req}")
+        raise KeyError(f"'SSPDB_future_GDP' missing required columns: {req}")
 
 # If VARIABLE exists, retain GDP|PPP only.
 if "VARIABLE" in df_ssp.columns:
@@ -72,7 +75,7 @@ if "VARIABLE" in df_ssp.columns:
 # Year columns and baseline column
 year_cols = [c for c in df_ssp.columns if is_year_col(c)]
 if not year_cols:
-    raise ValueError("未检测到年份列，请确认列名包含年份（如 2020 或 Y2020）。")
+    raise ValueError("No year columns detected; ensure column names contain years (e.g., 2020 or Y2020).")
 year_cols = sorted(year_cols, key=year_to_int)
 
 base_col = None
@@ -81,7 +84,7 @@ for candidate in ["2020", 2020, "Y2020"]:
         base_col = candidate
         break
 if base_col is None:
-    raise KeyError("未找到基准年份 2020 的列（接受 '2020'、2020 或 'Y2020'）。")
+    raise KeyError("Base year 2020 column not found (accepts '2020', 2020, or 'Y2020').")
 
 # Calculate ratios relative to 2020 row by row.
 df_ratio = df_ssp.copy()
@@ -117,7 +120,7 @@ if "Region_label_new" in region_df.columns:
 need_cols = ["M49_Country_Code", "Region_map_SSPDB", "Region_agg3#income", "Region_map_elasCat7"]
 missing = [c for c in need_cols if c not in region_df.columns]
 if missing:
-    raise KeyError("dict_v3.xlsx['region'] 缺少列: " + ", ".join(missing))
+    raise KeyError("dict_v3.xlsx['region'] missing columns: " + ", ".join(missing))
 
 # 2.1 Direct mapping for non-Region_Income entries
 direct_map = region_df[region_df["Region_map_SSPDB"] != "Region_Income"].copy()

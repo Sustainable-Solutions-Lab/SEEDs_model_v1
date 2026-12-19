@@ -11,23 +11,23 @@ def run():
     # 1. Define file paths.
     
     # Input path
-    path_nutrition = r"..\..\input\Driver\retired_unused_raw\FoodBalanceSheets_E_All_Data_NOFLAG.csv"
-    path_production = r"..\..\input\Production_Trade\Production_Crops_Livestock_E_All_Data_NOFLAG_yield_refilled_baseYearFilled.csv"
+    path_nutrition = r"input/Driver/retired_unused_raw/FoodBalanceSheets_E_All_Data_NOFLAG.csv"
+    path_production = r"input/Production_Trade/Production_Crops_Livestock_E_All_Data_NOFLAG_yield_refilled_baseYearFilled.csv"
     
     # Output path
-    output_dir = r"..\..\input\Driver\Nutrition"
+    output_dir = r"input/Driver/Nutrition"
     output_file = os.path.join(output_dir, "Nutrition_profile.xlsx")
 
     # Ensure the output directory exists.
     if not os.path.exists(output_dir):
         os.makedirs(output_dir)
 
-    print("正在初始化...")
+    print("Initializing...")
 
     
     # 2. Read and process nutrition supply data.
     
-    print(f"读取营养数据: {path_nutrition}")
+    print(f"Reading nutrition data: {path_nutrition}")
     # FAO data often contain Latin-1 characters; preserve original M49 formatting on read.
     df_nut = pd.read_csv(path_nutrition, encoding='latin-1', dtype={'M49_Country_Code': str})
     
@@ -47,7 +47,7 @@ def run():
     
     # 3. Read and process production data.
     
-    print(f"读取产量数据: {path_production}")
+    print(f"Reading production data: {path_production}")
     # Again preserve original M49 formatting.
     df_prod = pd.read_csv(path_production, encoding='latin-1', dtype={'M49_Country_Code': str})
     
@@ -114,14 +114,14 @@ def run():
 
     new_rows_list = []
 
-    print("开始进行数据拆分与填充...")
+    print("Splitting and filling data...")
 
     for rule in split_rules:
         target_item = rule['target_item']
         ref_items = rule['ref_items']
         suffixes = rule['suffixes']
         
-        print(f"  处理项目: {target_item}")
+        print(f"  Processing item: {target_item}")
         
         # 1. Get this Item's nutrition data.
         nut_subset = df_nut[df_nut['Item'] == target_item].copy()
@@ -223,7 +223,7 @@ def run():
     
     # 5. Combine results and sort.
     
-    print("正在合并数据...")
+    print("Merging data...")
     if new_rows_list:
         df_new_rows = pd.concat(new_rows_list, ignore_index=True)
         # Restore original df_nut column order if pivoting changed it.
@@ -235,7 +235,7 @@ def run():
     else:
         df_final = df_nut
 
-    print("正在排序...")
+    print("Sorting...")
     # Sort M49_Country_Code, Item, and Element ascending.
     df_final.sort_values(
         by=['M49_Country_Code', 'Item', 'Element'], 
@@ -246,9 +246,9 @@ def run():
     
     # 6. Save the file.
     
-    print(f"保存文件至: {output_file}")
+    print(f"Saving file to: {output_file}")
     df_final.to_excel(output_file, index=False)
-    print("脚本执行完毕。")
+    print("Script finished.")
 
 if __name__ == "__main__":
     run()

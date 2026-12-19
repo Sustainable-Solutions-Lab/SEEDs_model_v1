@@ -1,12 +1,15 @@
+from config_paths import get_data_path
 import pandas as pd
 import numpy as np
 import io
 import os
+from pathlib import Path
+from config_paths import get_src_base
 
 # Configure paths.
-base_dict_path = "../../src/dict_v3.xlsx"
-input_file_path = "../../input/Land/Feed_pasture/Feed_need_per_head_by_country_livestcok.xlsx"
-output_file_path = "../../input/Land/Feed_pasture/Feed_need_per_head_by_country_livestcok_refilled.xlsx"
+base_dict_path = get_data_path('dict_v3_path')
+input_file_path = "input/Land/Feed_pasture/Feed_need_per_head_by_country_livestcok.xlsx"
+output_file_path = "input/Land/Feed_pasture/Feed_need_per_head_by_country_livestcok_refilled.xlsx"
 
 # Define helpers.
 
@@ -58,7 +61,7 @@ def apply_proxies(df, year_cols, proxy_rules, level_col='Species', multiply_fact
     df_lookup = df.set_index(lookup_cols)[year_cols]
     df_lookup = df_lookup[~df_lookup.index.duplicated(keep='first')]
 
-    print(f"  正在应用替补规则 (匹配列: {lookup_cols})...")
+    print(f"  Applying fallback rules (matching columns: {lookup_cols})...")
 
     for target, (source, factor) in proxy_rules.items():
         target_mask = (df[level_col] == target)
@@ -69,8 +72,8 @@ def apply_proxies(df, year_cols, proxy_rules, level_col='Species', multiply_fact
         
         if len(target_indices) > 0:
             # Explicitly report whether a factor was applied.
-            status_msg = f"系数 {factor}" if multiply_factor else "系数忽略(取结构)"
-            print(f"    规则: {target} <- {source} ({status_msg}), 处理 {len(target_indices)} 行缺失数据")
+            status_msg = f"factor {factor}" if multiply_factor else "factor ignored (structure only)"
+            print(f"    Rule: {target} <- {source} ({status_msg}), processing {len(target_indices)} missing rows")
 
         for idx in target_indices:
             current_row = df.loc[idx]
@@ -96,10 +99,10 @@ def apply_proxies(df, year_cols, proxy_rules, level_col='Species', multiply_fact
 
 # Main program
 
-print("开始处理...")
+print("Starting processing...")
 
 # 1. Read dict_v3 and select countries.
-print("步骤 1: 读取字典并筛选有效国家...")
+print("Step 1: Reading dictionary and filtering valid countries...")
 df_region_info = pd.read_excel(base_dict_path, sheet_name='region')
 df_region_info['M49_Country_Code'] = clean_m49_code(df_region_info['M49_Country_Code'])
 
@@ -107,14 +110,14 @@ valid_mask = (df_region_info['Region_label_new'].astype(str).str.lower() != 'no'
              (df_region_info['Region_label_new'].notna())
 valid_countries = df_region_info.loc[valid_mask, 'M49_Country_Code'].unique()
 
-print(f"筛选出 {len(valid_countries)} 个有效国家代码。")
+print(f"Selected {len(valid_countries)} valid country codes.")
 region_map_clean = df_region_info[['M49_Country_Code', 'Region_agg2']].drop_duplicates().dropna(subset=['Region_agg2'])
 
 temp_df = pd.read_excel(input_file_path, sheet_name='total_kgDM_per_head', nrows=1)
 year_cols = [c for c in temp_df.columns if str(c).startswith('Y')]
 
 # Step 2: process total_kgDM_per_head.
-print("步骤 2: 处理 total_kgDM_per_head (总需求)...")
+print("Step 2: Processing total_kgDM_per_head (total requirement)...")
 df_total = pd.read_excel(input_file_path, sheet_name='total_kgDM_per_head')
 df_total['M49_Country_Code'] = clean_m49_code(df_total['M49_Country_Code'])
 df_total = df_total[df_total['M49_Country_Code'].isin(valid_countries)]
@@ -145,7 +148,7 @@ df_total_final = apply_proxies(df_total_filled, year_cols, proxy_rules_total, le
 df_total_final[year_cols] = df_total_final[year_cols].fillna(0)
 
 # Step 3: process kgDM_per_head_crop.
-print("步骤 3: 处理 kgDM_per_head_crop (归一化与填充)...")
+print("Step 3: Processing kgDM_per_head_crop (normalization and gap-filling)...")
 df_crop = pd.read_excel(input_file_path, sheet_name='kgDM_per_head_crop')
 df_crop['M49_Country_Code'] = clean_m49_code(df_crop['M49_Country_Code'])
 df_crop = df_crop[df_crop['M49_Country_Code'].isin(valid_countries)]
@@ -193,7 +196,7 @@ df_crop_shares_final.loc[zero_mask & maize_mask, year_cols] = 1.0
 df_crop_shares_final[year_cols] = df_crop_shares_final[year_cols].fillna(0)
 
 # Step 4: process dm_conversion_coefficients.
-print("步骤 4: 处理 dm_conversion_coefficients...")
+print("Step 4: Processing dm_conversion_coefficients...")
 df_coeff = pd.read_excel(input_file_path, sheet_name='dm_conversion_coefficients')
 df_coeff['M49_Country_Code'] = clean_m49_code(df_coeff['M49_Country_Code'])
 
@@ -206,11 +209,11 @@ df_coeff_filled = fill_hierarchy(df_coeff_full, year_cols, region_map_clean, lev
 df_coeff_filled[year_cols] = df_coeff_filled[year_cols].fillna(0)
 
 # Step 5: save.
-print(f"步骤 5: 保存结果到 {output_file_path}")
+print(f"Step 5: Saving results to {output_file_path}")
 os.makedirs(os.path.dirname(output_file_path), exist_ok=True)
 with pd.ExcelWriter(output_file_path) as writer:
     df_total_final.to_excel(writer, sheet_name='total_kgDM_per_head', index=False)
     df_crop_shares_final.to_excel(writer, sheet_name='kgDM_per_head_crop_shares', index=False)
     df_coeff_filled.to_excel(writer, sheet_name='dm_conversion_coefficients', index=False)
 
-print("全部完成！")
+print("All done.")

@@ -82,10 +82,10 @@ def compute_luc_areas(*, demand_df: pd.DataFrame, production_df: Optional[pd.Dat
     # Check yield data sources.
     yield_na_count = z['yield_t_per_ha'].isna().sum()
     yield_default_count = (z['yield_t_per_ha'] == cfg.yield_t_per_ha_default).sum()
-    print(f"[S3_5 DEBUG] yield数据统计: 总行数={len(z)}, NA后填默认值={yield_na_count}, 使用默认值{cfg.yield_t_per_ha_default}的行数={yield_default_count}")
+    print(f"[S3_5 DEBUG] Yield stats: total_rows={len(z)}, na_filled_default={yield_na_count}, rows_using_default({cfg.yield_t_per_ha_default})={yield_default_count}")
     if len(z) > 0:
         sample_yields = z[['country', 'year', 'commodity', 'yield_t_per_ha']].drop_duplicates().head(5)
-        print(f"[S3_5 DEBUG] yield样本:\n{sample_yields.to_string(index=False)}")
+        print(f"[S3_5 DEBUG] Yield sample:\n{sample_yields.to_string(index=False)}")
     
     z['crop_area_need_ha'] = z['demand_t'] / z['yield_t_per_ha']
     # Include M49 in groupby if present.
@@ -97,7 +97,7 @@ def compute_luc_areas(*, demand_df: pd.DataFrame, production_df: Optional[pd.Dat
     # Check global total area.
     for year in [2020, 2080]:
         year_total = crop_need[crop_need['year'] == year]['crop_area_need_ha'].sum()
-        print(f"[S3_5 DEBUG] {year}年全球耕地面积需求: {year_total:,.0f} ha")
+        print(f"[S3_5 DEBUG] Year {year} global cropland area demand: {year_total:,.0f} ha")
 
     # Land-carbon-price intensification reduces land demand without changing physical quantities.
     if cfg.land_carbon_price_per_tco2 and cfg.land_carbon_price_per_tco2>0:
@@ -106,7 +106,7 @@ def compute_luc_areas(*, demand_df: pd.DataFrame, production_df: Optional[pd.Dat
 
     # Grassland demand
     if grass_requirement_df is not None and len(grass_requirement_df):
-        print(f"[S3_5 DEBUG] grass_requirement_df 输入: {len(grass_requirement_df)} 行, 列={list(grass_requirement_df.columns)}")
+        print(f"[S3_5 DEBUG] grass_requirement_df input: {len(grass_requirement_df)} rows, cols={list(grass_requirement_df.columns)}")
         g = _lc(grass_requirement_df)
         cn = [c for c in g.columns if 'country' in c.lower() and 'm49' not in c.lower()][0]
         yn = [c for c in g.columns if 'year' in c.lower()][0]
@@ -134,9 +134,9 @@ def compute_luc_areas(*, demand_df: pd.DataFrame, production_df: Optional[pd.Dat
         # Check grassland demand.
         for year in [2020, 2080]:
             year_total = g[g['year'] == year]['grass_area_need_ha'].sum() if 'grass_area_need_ha' in g.columns else 0
-            print(f"[S3_5 DEBUG] {year}年全球草地面积需求: {year_total:,.0f} ha")
+            print(f"[S3_5 DEBUG] Year {year} global grassland area demand: {year_total:,.0f} ha")
     else:
-        print(f"[S3_5 DEBUG]  grass_requirement_df 为空或None！草地需求将设为0")
+        print(f"[S3_5 DEBUG] grass_requirement_df is empty or None; setting grassland demand to 0")
         # Copy all crop_need keys, including M49.
         base_cols = ['country','year']
         if 'M49_Country_Code' in crop_need.columns:
@@ -182,8 +182,8 @@ def compute_luc_areas(*, demand_df: pd.DataFrame, production_df: Optional[pd.Dat
     # Period-to-period comparisons
     # Get and sort all years.
     all_years = sorted(need['year'].unique())
-    print(f"[S3_5 DEBUG] 所有年份: {all_years}")
-    print(f"[S3_5 DEBUG] 年份数量: {len(all_years)}, 最小年份: {min(all_years)}, 最大年份: {max(all_years)}")
+    print(f"[S3_5 DEBUG] All years: {all_years}")
+    print(f"[S3_5 DEBUG] Year count: {len(all_years)}, min year: {min(all_years)}, max year: {max(all_years)}")
     
     # Use 2020 as the base year rather than the earliest year.
     # The earliest year may be historical 2010, but LUC changes should use 2020,
@@ -192,8 +192,8 @@ def compute_luc_areas(*, demand_df: pd.DataFrame, production_df: Optional[pd.Dat
     if base_year not in all_years:
         # Fall back to the earliest year only if 2020 is absent.
         base_year = min(all_years)
-        print(f"[S3_5 WARNING] 2020年不在数据中，使用最小年份 {base_year} 作为基准")
-    print(f"[S3_5 DEBUG] 基准年: {base_year}")
+        print(f"[S3_5 WARNING] Year 2020 not found in data; using minimum year {base_year} as baseline")
+    print(f"[S3_5 DEBUG] Base year: {base_year}")
     
     # Get all countries.
     countries = need['country'].unique()
@@ -240,7 +240,7 @@ def compute_luc_areas(*, demand_df: pd.DataFrame, production_df: Optional[pd.Dat
             if target_grassland_raw <= 0 and prev_grassland_ha > 0:
                 # Preserve previous grassland area when no demand projection exists.
                 target_grassland = prev_grassland_ha
-                print(f"[S3_5 DEBUG] {country} {year}: 草地需求缺失，保持上一期面积={prev_grassland_ha:,.0f} ha")
+                print(f"[S3_5 DEBUG] {country} {year}: missing grassland demand; retaining previous area={prev_grassland_ha:,.0f} ha")
             else:
                 target_grassland = target_grassland_raw
             
@@ -284,13 +284,13 @@ def compute_luc_areas(*, demand_df: pd.DataFrame, production_df: Optional[pd.Dat
                         d_grassland_demand = d_grassland_demand * scale_factor
                     new_cropland_ha = prev_cropland_ha + d_cropland_demand
                     new_grassland_ha = prev_grassland_ha + d_grassland_demand
-                    print(f"[S3_5 WARN] {country} {year}: 森林不足，限制扩张 scale={scale_factor:.2%}")
+                    print(f"[S3_5 WARN] {country} {year}: insufficient forest; capping expansion scale={scale_factor:.2%}")
                 new_forest_ha = 0.0
             
             # Constraint 2: total area cannot exceed initial total land.
             new_total = new_cropland_ha + new_grassland_ha + new_forest_ha
             if new_total > total_land * 1.001:  # Allow 0.1% tolerance.
-                print(f"[S3_5 WARN] {country} {year}: 总面积超限 {new_total:,.0f} > {total_land:,.0f}")
+                print(f"[S3_5 WARN] {country} {year}: total area exceeds limit {new_total:,.0f} > {total_land:,.0f}")
             
             # Calculate actual period-to-period changes.
             d_cropland = new_cropland_ha - prev_cropland_ha
@@ -361,7 +361,7 @@ def compute_luc_areas(*, demand_df: pd.DataFrame, production_df: Optional[pd.Dat
                     crop_ha = year_data['cropland_ha'].iloc[0]
                     new_crop_ha = year_data['new_cropland_ha'].iloc[0]
                     target_crop_ha = year_data['target_cropland_ha'].iloc[0] if 'target_cropland_ha' in year_data.columns else 0
-                    print(f"[S3_5 DEBUG] U.S. {year}: 期初cropland={crop_ha:,.0f}, 期末new_cropland={new_crop_ha:,.0f}, target={target_crop_ha:,.0f}")
+                    print(f"[S3_5 DEBUG] U.S. {year}: initial cropland={crop_ha:,.0f}, terminal new_cropland={new_crop_ha:,.0f}, target={target_crop_ha:,.0f}")
 
     # Build output DataFrames.
     if not out.empty:

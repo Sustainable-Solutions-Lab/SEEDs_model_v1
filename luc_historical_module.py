@@ -10,15 +10,17 @@ from __future__ import annotations
 from typing import Optional, Dict
 import pandas as pd
 import numpy as np
+from luc_process_labels import FOREST_CONVERSION_PROCESSES, ITEM_BY_PROCESS, normalize_historical_labels
 
 
-TARGET_PROCESSES = ['Wood harvest', 'Forest', 'De/Reforestation_crop', 'De/Reforestation_pasture']
+TARGET_PROCESSES = ['Wood harvest', 'Forest', 'De/Reforestation_crop', 'De/Reforestation_pasture', *sorted(FOREST_CONVERSION_PROCESSES)]
 
 
 def read_luc_historical_emissions(
     hist_file: str,
     dict_v3_path: Optional[str] = None,
     years: Optional[list] = None,
+    normalize_process_labels: bool = True,
 ) -> pd.DataFrame:
     """
     Read historical LUC emissions from Emission_LULUCF_Historical_updated.xlsx.
@@ -35,8 +37,9 @@ def read_luc_historical_emissions(
     Returns
     ----
     DataFrame
-        Columns: M49_Country_Code, Region_label_new, year, Process, GHG, value (tCO2/year).
+        Columns: M49_Country_Code, Region_label_new, year, Process, GHG, value (kt CO2/year).
         Include only target-process records with Select=1.
+        attrs preserve the source-qualified wood-harvest net/gross basis.
     """
     # Read historical emissions.
     df = pd.read_excel(hist_file, sheet_name='LULUCF_updated')
@@ -52,7 +55,7 @@ def read_luc_historical_emissions(
     elif 'Process' in df.columns:
         df = df[df['Process'].isin(TARGET_PROCESSES)]
     else:
-        print("[WARN] 无法找到Land Category或Process列，将不过滤过程")
+        print("[WARN] Land Category or Process column not found; skipping process filter")
     
     if df.empty:
         return pd.DataFrame(columns=[
@@ -61,14 +64,14 @@ def read_luc_historical_emissions(
     
     # Ensure M49_Country_Code exists and is standardized.
     if 'M49_Country_Code' not in df.columns:
-        raise KeyError("M49_Country_Code列缺失")
+        raise KeyError("Missing 'M49_Country_Code' column")
     
     # Exclude global aggregate rows with M49='000' or Region_label_new='World'.
     # Historical World totals would cause double counting.
     df = df[~df['M49_Country_Code'].astype(str).str.strip().str.lstrip("'\"").isin(['0', '00', '000', '1'])]
     if 'Region_label_new' in df.columns:
         df = df[df['Region_label_new'] != 'World']
-    print(f"[LUC历史] 过滤World汇总行后: {len(df)} 行")
+    print(f"[LUC-HIST] Rows after filtering World aggregate: {len(df)}")
     
     # Standardize M49 to an apostrophe followed by three digits.
     def _normalize_m49(val):
@@ -93,6 +96,15 @@ def read_luc_historical_emissions(
     # Identify year and process columns.
     year_cols = [c for c in df.columns if c.startswith('Y') and len(c) == 5]  # Y2000, Y2020, etc.
     process_col = 'Land Category' if 'Land Category' in df.columns else 'Process'
+    wood_sources = df.loc[df[process_col].eq('Wood harvest')]
+    wood_models = sorted(wood_sources['Model'].dropna().astype(str).str.strip().unique()) if 'Model' in df else []
+    # BLUE's activity-specific wood-harvest output is net bookkeeping flux
+    # (harvest and regrowth), not a nonnegative gross product-pool emission.
+    # Hansis et al. (2015), doi:10.1002/2014GB004997, Table 1.
+    blue_net = (not wood_sources.empty and 'Model' in df and 'Unit' in df
+                and wood_sources['Model'].astype(str).str.strip().eq('BLUE').all()
+                and wood_sources['Unit'].astype(str).str.strip().eq('MtCO2/yr').all())
+    wood_basis = 'signed_net_bookkeeping' if blue_net else 'gross_emissions'
     
     # Identify GHG from Species or directly from process names.
     if 'Species' in df.columns:
@@ -148,7 +160,7 @@ def read_luc_historical_emissions(
                 region_map = dict(zip(region_df['M49_Country_Code'], region_df['Region_label_new']))
                 df_long['Region_label_new'] = df_long['M49_Country_Code'].map(region_map)
             except Exception as e:
-                print(f"[WARN] 无法从dict_v3加载Region_label_new: {e}")
+                print(f"[WARN] Failed to load Region_label_new from dict_v3: {e}")
                 df_long['Region_label_new'] = 'Unknown'
         else:
             df_long['Region_label_new'] = 'Unknown'
@@ -160,6 +172,7 @@ def read_luc_historical_emissions(
         'De/Reforestation_crop': 'De/Reforestation_crop area',
         'De/Reforestation_pasture': 'De/Reforestation_pasture area'
     }
+    process_to_item_map.update(ITEM_BY_PROCESS)
     df_long['Item'] = df_long['Process'].map(process_to_item_map)
     
     # Filter years if supplied.
@@ -173,5 +186,8 @@ def read_luc_historical_emissions(
     
     # Aggregate possible duplicates.
     df_long = df_long.groupby(cols_out[:-1], as_index=False)['value'].sum()
+    df_long.attrs.update(wood_harvest_ef_basis=wood_basis,
+                         wood_harvest_source_models=wood_models,
+                         wood_harvest_source_file=str(hist_file))
     
-    return df_long
+    return normalize_historical_labels(df_long) if normalize_process_labels else df_long

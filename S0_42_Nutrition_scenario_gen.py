@@ -1,4 +1,5 @@
 from __future__ import annotations
+from config_paths import get_data_path
 
 import os
 from pathlib import Path
@@ -29,6 +30,8 @@ RUMINANT_ITEMS = [
 FISH_ITEMS = ["Fish, Seafood"]
 GENERATED_PREFIXES = ("Ruminate_Cap",)
 GENERATED_COLUMNS = {"EAT_LANCET", "EAT_LANCET_recal", "EAT_LANCET_hisBase"}
+HISTORICAL_RUMINANT_COLUMN = "Historical_best_ruminant_share"
+RELATIVE_RUMINANT_COLUMN = "Ruminant_relative_change"
 LOW_LAND_CROP_SUPPLEMENT_CAP = 0.01
 LOW_LAND_CROP_CUT_CAP = 1.0
 
@@ -175,7 +178,7 @@ def _strip_generated_columns(df: pd.DataFrame) -> pd.DataFrame:
     drop_cols = []
     for col in df.columns:
         name = str(col).strip()
-        if name in GENERATED_COLUMNS or any(name.startswith(prefix) for prefix in GENERATED_PREFIXES):
+        if name == HISTORICAL_RUMINANT_COLUMN or name in GENERATED_COLUMNS or any(name.startswith(prefix) for prefix in GENERATED_PREFIXES):
             drop_cols.append(col)
     return df.drop(columns=drop_cols, errors="ignore")
 
@@ -202,7 +205,10 @@ def _fallback_land_score(item: str, cat2: str = "", cat3: str = "") -> float:
     return 8.0
 
 
-def _load_low_land_item_scores(profile_items: List[str], base_year: int) -> Dict[str, float]:
+def _load_low_land_item_scores(profile_items: List[str], base_year: int, *,
+                               dictionary_path: Optional[Path] = None,
+                               production_path: Optional[Path] = None,
+                               strict: bool = False) -> Dict[str, float]:
     """Lower score means the item is used/cut first in low_land profiles.
 
     For crop items the score is global 2020 harvested area per kcal produced
@@ -216,31 +222,19 @@ def _load_low_land_item_scores(profile_items: List[str], base_year: int) -> Dict
         if item in profile_set:
             scores[item] = 0.0
 
-    dict_path = Path(get_src_base()) / "dict_v3.xlsx"
-    prod_path = (
-        Path(get_input_base())
-        / "Production_Trade"
-        / "Production_Crops_Livestock_E_All_Data_NOFLAG_yield_refilled_baseYearFilled.csv"
+    dict_path = Path(dictionary_path) if dictionary_path is not None else Path(get_data_path('dict_v3_path'))
+    prod_path = Path(production_path) if production_path is not None else (
+        Path(get_data_path('production_crops_livestock_e_all_data_noflag_yield_refilled_baseyearfilled_csv'))
     )
     year_col = f"Y{base_year}"
     if not dict_path.exists() or not prod_path.exists():
+        if strict:
+            raise FileNotFoundError(f"Low-land profile source missing: {dict_path}, {prod_path}")
         return scores
 
     try:
-        map_df = pd.read_excel(
-            dict_path,
-            sheet_name="Emis_item",
-            usecols=[
-                "Item_Nutrition_Map",
-                "Item_Production_Map",
-                "Item_Production_Element",
-                "Item_Area_Map",
-                "Item_Area_Element",
-                "Item_Cat2",
-                "Item_Cat3",
-                "kcal_per_100g",
-            ],
-        )
+        from item_dictionary import load_item_dictionary
+        map_df = load_item_dictionary(dict_path).rows.copy()
         map_df.columns = [str(c).strip() for c in map_df.columns]
         map_df["Item_Nutrition_Map"] = map_df["Item_Nutrition_Map"].astype(str).str.strip()
         map_df = map_df[map_df["Item_Nutrition_Map"].isin(profile_set)].copy()
@@ -301,26 +295,29 @@ def _load_low_land_item_scores(profile_items: List[str], base_year: int) -> Dict
             if score >= 4.0:
                 scores[item] = animal_floor * score
     except Exception as exc:
+        if strict:
+            raise
         print(f"[WARN] low_land score fallback used where needed: {exc}")
     return scores
 
 
-def _load_low_land_crop_items(profile_items: List[str]) -> Set[str]:
-    """Foods eligible for the 1% low_land pre-fish adjustment.
+def _load_low_land_crop_items(profile_items: List[str], *,
+                              dictionary_path: Optional[Path] = None,
+                              strict: bool = False) -> Set[str]:
+    """Foods eligible for the low_land pre-fish adjustment.
 
     The pool includes direct crops plus non-ruminant pig/poultry/egg items.
     Fish is handled separately as the residual supplement / first-cut item.
     """
     profile_set = {str(i).strip() for i in profile_items if str(i).strip()}
-    dict_path = Path(get_src_base()) / "dict_v3.xlsx"
+    dict_path = Path(dictionary_path) if dictionary_path is not None else Path(get_data_path('dict_v3_path'))
     if not dict_path.exists():
+        if strict:
+            raise FileNotFoundError(f"Low-land profile dictionary missing: {dict_path}")
         return _fallback_crop_items(profile_set)
     try:
-        map_df = pd.read_excel(
-            dict_path,
-            sheet_name="Emis_item",
-            usecols=["Item_Nutrition_Map", "Item_Cat2", "Item_Cat3", "Item_Area_Map"],
-        )
+        from item_dictionary import load_item_dictionary
+        map_df = load_item_dictionary(dict_path).rows.copy()
         map_df.columns = [str(c).strip() for c in map_df.columns]
         map_df["Item_Nutrition_Map"] = map_df["Item_Nutrition_Map"].astype(str).str.strip()
         map_df = map_df[map_df["Item_Nutrition_Map"].isin(profile_set)].copy()
@@ -341,6 +338,8 @@ def _load_low_land_crop_items(profile_items: List[str]) -> Set[str]:
                 crop_items.add(item)
         return crop_items if crop_items else _fallback_crop_items(profile_set)
     except Exception as exc:
+        if strict:
+            raise
         print(f"[WARN] low_land crop item fallback used: {exc}")
         return _fallback_crop_items(profile_set)
 
@@ -482,12 +481,9 @@ def _build_eat_lancet_hisbase(
             raise ValueError(f"EAT_LANCET_profile missing groups: {missing_groups[:10]}")
 
     group_keys = ["_country", "_element", "_eat_group"]
-    group_base = group_work.groupby(group_keys, dropna=False)["_base"].transform("sum")
-    group_count = group_work.groupby(group_keys, dropna=False)["_base"].transform("count")
-    base_arr = base_vals.to_numpy()
-    base_share = np.where(group_base > 0, base_arr / group_base, 0.0)
-    fallback_share = np.where(group_count > 0, 1.0 / group_count, 0.0)
-    item_share = np.where(group_base > 0, base_share, fallback_share)
+    group_base = group_work.groupby(group_keys, dropna=False)["_base"].transform("sum", min_count=1).to_numpy()
+    base_arr = base_vals.to_numpy(dtype=float)
+    item_share = np.divide(base_arr, group_base, out=np.zeros(len(df)), where=group_base > 0)
     group_share_use = np.where(group_base > 0, group_share_vals, 0.0)
     group_share_series = pd.Series(group_share_use, index=df.index)
     group_share_by_group = group_share_series.groupby(
@@ -497,8 +493,8 @@ def _build_eat_lancet_hisbase(
     group_share_sum_vals = group_share_sum.reindex(
         pd.MultiIndex.from_frame(group_work[["_country", "_element"]])
     ).to_numpy()
-    group_share_norm = np.where(group_share_sum_vals > 0, group_share_use / group_share_sum_vals, 0.0)
-    return total_vals * group_share_norm * item_share
+    group_share_norm = np.divide(group_share_use, group_share_sum_vals, out=np.zeros(len(df)), where=group_share_sum_vals > 0)
+    return np.where(base_vals.notna(), total_vals * group_share_norm * item_share, np.nan)
 
 
 def _build_scenario_columns(
@@ -508,8 +504,13 @@ def _build_scenario_columns(
     ruminate_strategy: str = "current_mix",
     ruminate_cap_mode: str = "relative_change",
     ruminate_share_caps: Optional[List[int]] = None,
+    ruminant_share_by_country: Optional[Dict[str, float]] = None,
+    relative_rates: Optional[pd.Series] = None,
+    relative_supplement: str = 'full',
+    intake_floor: Optional[pd.Series] = None,
     land_intensity_scores: Optional[Dict[str, float]] = None,
     low_land_crop_items: Optional[Set[str]] = None,
+    low_land_plant_supplement_cap: float = LOW_LAND_CROP_SUPPLEMENT_CAP,
     eat_vector: Optional[pd.DataFrame] = None,
     eat_mapping: Optional[pd.DataFrame] = None,
     eat_profile: Optional[pd.DataFrame] = None,
@@ -522,8 +523,10 @@ def _build_scenario_columns(
     country_col = _pick_country_col(df)
     group_cols = [country_col, "Element"]
 
+    full_profile = df
+    base_vals = pd.to_numeric(df[base_col], errors="raise").dropna()
+    df = df.loc[base_vals.index].copy()
     item_series = df["Item"].astype(str).str.strip()
-    base_vals = pd.to_numeric(df[base_col], errors="coerce").fillna(0.0)
     base_arr = base_vals.to_numpy(dtype=float)
     element_series = df["Element"].astype(str).str.strip()
     element_map = {
@@ -538,9 +541,9 @@ def _build_scenario_columns(
     if strategy not in {"current_mix", "low_land", "fish_supp", "no_supp"}:
         raise ValueError(f"Unknown ruminate_strategy: {ruminate_strategy}")
     cap_mode = str(ruminate_cap_mode or "relative_change").strip().lower()
-    if cap_mode not in {"relative_change", "absolute_share"}:
+    if cap_mode not in {"relative_change", "absolute_share", "upper_share"}:
         raise ValueError(f"Unknown ruminate_cap_mode: {ruminate_cap_mode}")
-    if cap_mode == "absolute_share" and strategy != "low_land":
+    if cap_mode in {"absolute_share", "upper_share"} and strategy != "low_land":
         raise ValueError("absolute_share cap mode is currently defined only for low_land strategy.")
 
     total_by_group = df.groupby(group_cols, dropna=False)["_base"].sum()
@@ -558,6 +561,9 @@ def _build_scenario_columns(
     fish_mask = item_series.isin(FISH_ITEMS).to_numpy(dtype=bool)
     other_nonfish_mask = is_other & (~fish_mask)
     crop_mask = item_series.isin(low_land_crop_items or set()).to_numpy(dtype=bool) & other_nonfish_mask
+    # Only plants receive the configurable increment. Pig/poultry/egg foods
+    # retain the historical 1% rule; fish remains the residual supplement.
+    plant_mask = crop_mask & ~item_series.map(_is_pig_poultry_egg_item).to_numpy(dtype=bool)
     add_capacity_current = np.where(
         fish_mask,
         np.inf,
@@ -565,7 +571,7 @@ def _build_scenario_columns(
     )
     add_capacity_low_land_crop = np.where(
         crop_mask,
-        base_arr * LOW_LAND_CROP_SUPPLEMENT_CAP,
+        base_arr * np.where(plant_mask, low_land_plant_supplement_cap, LOW_LAND_CROP_SUPPLEMENT_CAP),
         0.0,
     )
     cut_capacity_low_land_crop = np.where(
@@ -662,19 +668,18 @@ def _build_scenario_columns(
     def _ruminant_distribution() -> np.ndarray:
         direct_share = np.zeros(len(df), dtype=float)
         np.divide(base_arr, rumi_vals, out=direct_share, where=(is_rumi) & (rumi_vals > 0))
-        rumi_df = df.loc[is_rumi, [country_col, "Element", "Item"]].copy()
-        if rumi_df.empty:
+        if not is_rumi.any():
             return direct_share
 
         global_item = df.loc[is_rumi].groupby(["Element", "Item"], dropna=False)["_base"].sum()
         global_elem = df.loc[is_rumi].groupby("Element", dropna=False)["_base"].sum()
         fallback_raw = np.zeros(len(df), dtype=float)
-        for idx_row in rumi_df.index:
-            elem = df.at[idx_row, "Element"]
-            item = df.at[idx_row, "Item"]
+        for pos in np.flatnonzero(is_rumi):
+            elem = element_series.iloc[pos]
+            item = item_series.iloc[pos]
             elem_total = float(global_elem.get(elem, 0.0) or 0.0)
             if elem_total > 0:
-                fallback_raw[idx_row] = float(global_item.get((elem, item), 0.0) or 0.0) / elem_total
+                fallback_raw[pos] = float(global_item.get((elem, item), 0.0) or 0.0) / elem_total
         fallback_sum = _allocated_group_sum(df, group_cols, fallback_raw)
         fallback_share = np.zeros(len(df), dtype=float)
         np.divide(
@@ -690,7 +695,21 @@ def _build_scenario_columns(
         return np.where(rumi_vals > 0, direct_share, fallback_share)
 
     scenario_columns: Dict[str, np.ndarray] = {"Ruminate_Cap00": base_arr.copy()}
-    if cap_mode == "absolute_share":
+    if relative_rates is not None:
+        removed = -base_arr * relative_rates.loc[df.index].to_numpy()
+        removed_total = _allocated_group_sum(df, group_cols, removed)
+        need = removed_total
+        if relative_supplement in {'min','fish'}:
+            floor = intake_floor.reindex(df.index).to_numpy() if intake_floor is not None else np.full(len(df),np.nan)
+            need = np.where((removed_total > 0) & np.isfinite(floor), np.maximum(0., floor-total_vals+removed_total), 0.)
+        if relative_supplement == 'none':
+            supplement = 0.
+        elif relative_supplement in {'fish','fish_full'}:
+            supplement = _priority_allocate(df, group_cols, need, np.where(fish_mask,np.inf,0.), fish_mask, score_vals)
+        else:
+            supplement = _supplement_after_ruminant_reduction(need)
+        scenario_columns[RELATIVE_RUMINANT_COLUMN] = base_arr - removed + supplement
+    elif cap_mode in {"absolute_share", "upper_share"}:
         current_share = np.where(total_vals > 0, rumi_vals / total_vals, 0.0)
         cut_capacity_group = _allocated_group_sum(
             df,
@@ -698,12 +717,20 @@ def _build_scenario_columns(
             np.where(fish_mask, base_arr, 0.0) + cut_capacity_low_land_crop,
         )
         rumi_distribution = _ruminant_distribution()
-        cap_values = ruminate_share_caps or LOW_LAND_NEW_RUMINANT_SHARE_CAPS
+        cap_values = [None] if ruminant_share_by_country is not None else (ruminate_share_caps or LOW_LAND_NEW_RUMINANT_SHARE_CAPS)
         for cap in cap_values:
-            target_share = max(0.0, min(float(cap) / 100.0, 0.999999))
-            col_name = f"Ruminate_Cap{int(cap):02d}"
+            if cap is None:
+                from S2_0_load_data import _norm_m49
+                targets = df[country_col].map(_norm_m49).map(ruminant_share_by_country)
+                target_share = np.where(targets.notna(), targets, current_share)
+                col_name = HISTORICAL_RUMINANT_COLUMN
+            else:
+                target_share = max(0.0, min(float(cap) / 100.0, 0.999999))
+                col_name = f"Ruminate_Cap{int(cap):02d}"
             decrease_mask = (total_vals > 0) & (target_share < current_share - 1e-12)
             increase_mask = (total_vals > 0) & (target_share > current_share + 1e-12)
+            if cap_mode == "upper_share":
+                increase_mask = np.zeros(len(df), dtype=bool)
 
             target_rumi_if_decrease = target_share * total_vals
             reduction = np.where(decrease_mask, np.maximum(rumi_vals - target_rumi_if_decrease, 0.0), 0.0)
@@ -716,9 +743,14 @@ def _build_scenario_columns(
 
             other_add = _supplement_after_ruminant_reduction(reduction)
             other_cut = _cut_after_ruminant_increase(increase)
+            # With missing fish and limited crop replacement the final diet can be
+            # smaller than the reference. Apply the share cap to its actual total.
+            nonruminant_after_add = other_vals + _allocated_group_sum(df, group_cols, other_add)
+            ruminant_limit = np.divide(target_share * nonruminant_after_add, 1.0 - target_share,
+                out=np.full(len(df), np.inf), where=target_share < 1.0)
             target_rumi_total = np.where(
                 decrease_mask,
-                rumi_vals - reduction,
+                np.minimum(rumi_vals - reduction, ruminant_limit),
                 np.where(increase_mask, rumi_vals + increase, rumi_vals),
             )
             new_vals = np.where(
@@ -814,16 +846,132 @@ def _build_scenario_columns(
         share_norm = np.where((nonzero_mask) & (share_sum > 0), share_raw / share_sum, 0.0)
         eat_columns["EAT_LANCET_recal"] = total_vals * share_norm
 
-    drop_cols = ["_is_rumi", "_base"]
-    base_df = df.drop(columns=drop_cols)
     extra_frames = [pd.DataFrame(scenario_columns, index=df.index)]
     if eat_columns:
         extra_frames.append(pd.DataFrame(eat_columns, index=df.index))
-    return pd.concat([base_df, *extra_frames], axis=1).copy()
+    return pd.concat([full_profile, *[frame.reindex(full_profile.index) for frame in extra_frames]], axis=1).copy()
+
+
+def refresh_low_land_cap_from_reference(
+    profile: pd.DataFrame,
+    cap_percent: Optional[int] = None,
+    *,
+    dictionary_path: Path,
+    production_path: Path,
+    base_year: int = 2020,
+    low_land_plant_supplement_cap: float = LOW_LAND_CROP_SUPPLEMENT_CAP,
+    ruminant_share_target_mode: str = "absolute_target",
+    ruminant_share_by_country: Optional[Dict[str, float]] = None,
+    relative_rates: Optional[pd.Series] = None,
+    relative_supplement: str = 'full',
+    intake_floor: Optional[pd.Series] = None,
+) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    """Regenerate one derived cap using the current historical food ledger.
+
+    Historical unknowns remain unknown in the returned table and audit. The
+    existing generator uses the available historical mix to define policy
+    targets; these targets do not turn unavailable observations into zeros.
+    Other explicitly supplied diet columns are retained without modification.
+    """
+    if relative_rates is not None:
+        if cap_percent is not None or ruminant_share_by_country is not None or not relative_rates.index.equals(profile.index):
+            raise ValueError('Relative ruminant changes need one aligned rate per food row')
+        if not relative_rates.between(-1.,0.).all() or relative_rates[~profile.Item.isin(RUMINANT_ITEMS)].ne(0).any():
+            raise ValueError('A relative reduction must be from -100% to 0% on a ruminant food')
+        if relative_supplement not in {'full','min','none','fish','fish_full'}:
+            raise ValueError(f'Unknown ruminant supplement mode: {relative_supplement}')
+    elif ruminant_share_by_country is None:
+        if not isinstance(cap_percent, int) or not 0 <= cap_percent <= 100:
+            raise ValueError('Ruminant energy-share cap must be an integer from 0 to 100')
+    elif cap_percent is not None or not all(0 <= v <= 1 for v in ruminant_share_by_country.values()):
+        raise ValueError('Use one cap percentage or country-specific historical shares from 0 to 1')
+    if ruminant_share_target_mode not in {'absolute_target','upper_bound'}:
+        raise ValueError('ruminant_share_target_mode must be absolute_target or upper_bound')
+    base_col = f'Y{base_year}'
+    base = pd.to_numeric(profile[base_col], errors='raise')
+    if ((base.notna()) & (~np.isfinite(base) | (base < 0))).any():
+        raise ValueError('Historical nutrition references must be nonnegative and finite when available')
+    items = sorted(profile['Item'].dropna().astype(str).str.strip().unique())
+    scores = _load_low_land_item_scores(items, base_year,
+        dictionary_path=dictionary_path, production_path=production_path, strict=True)
+    crop_items = _load_low_land_crop_items(items, dictionary_path=dictionary_path, strict=True)
+    column = (RELATIVE_RUMINANT_COLUMN if relative_rates is not None else
+              HISTORICAL_RUMINANT_COLUMN if ruminant_share_by_country is not None else f'Ruminate_Cap{cap_percent:02d}')
+    inputs = _strip_generated_columns(profile)
+    groups = [profile[_pick_country_col(profile)], profile.Element]
+    is_ruminant = profile.Item.isin(RUMINANT_ITEMS)
+    known_ruminant = (base.notna() & is_ruminant).groupby(groups).transform("any")
+    known_other = (base.notna() & ~is_ruminant).groupby(groups).transform("any")
+    eligible = base.notna() & known_ruminant
+    inputs = inputs.loc[eligible if relative_rates is not None else eligible & known_other]
+    out = profile.copy()
+    previous = pd.to_numeric(out[column], errors='raise') if column in out else np.nan
+    out[column] = base.copy()
+    if not inputs.empty:
+        generated = _build_scenario_columns(inputs, base_col,
+            ruminate_strategy='low_land', ruminate_cap_mode=('upper_share' if ruminant_share_target_mode == 'upper_bound' else 'absolute_share'),
+            ruminate_share_caps=[cap_percent] if cap_percent is not None else None,
+            ruminant_share_by_country=ruminant_share_by_country, relative_rates=relative_rates,
+            relative_supplement=relative_supplement, intake_floor=intake_floor, land_intensity_scores=scores,
+            low_land_crop_items=crop_items, low_land_plant_supplement_cap=low_land_plant_supplement_cap)
+        out[column] = generated[column].reindex(out.index).combine_first(base)
+    audit = out[[_pick_country_col(out), 'Item', 'Element']].copy()
+    audit['profile_column'] = column
+    audit['reference_year'] = int(base_year)
+    audit['historical_reference'] = base
+    audit['historical_reference_known'] = base.notna()
+    audit['reference_mix_known'] = audit.index.isin(inputs.index)
+    audit['previous_target'] = previous
+    audit['regenerated_target'] = out[column]
+    audit['difference'] = audit['regenerated_target'] - audit['previous_target']
+    audit['low_land_plant_supplement_cap'] = low_land_plant_supplement_cap
+    audit['plant_supplement_eligible'] = (
+        out['Item'].isin(crop_items) & ~out['Item'].map(_is_pig_poultry_egg_item))
+    audit['ruminant_share_target_mode'] = ruminant_share_target_mode
+    audit['policy'] = 'low_land_'+ruminant_share_target_mode+'_on_current_food_reference'
+    if relative_rates is not None:
+        audit['relative_change'] = relative_rates
+        audit['policy'] = 'relative_change_on_selected_ruminant_foods'
+    return out, audit
+
+
+def refresh_eat_hisbase_from_reference(profile: pd.DataFrame, *, eat_profile_path: Path,
+                                       base_year: int = 2020) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    """Regenerate the historical-mix EAT target from the current food ledger."""
+    from oilcrop_accounts import FBS_PARENT, SOURCE_ITEM
+    base = pd.to_numeric(profile[f'Y{base_year}'], errors='raise')
+    if ((base.notna()) & (~np.isfinite(base) | (base < 0))).any():
+        raise ValueError('Historical nutrition references must be nonnegative and finite when available')
+    mapping, groups = _load_eat_lancet_group_profile(eat_profile_path)
+    # The model replaces the overlapping parent oilcrop account with its
+    # residual. This retains the existing parent food group, not its quantity.
+    if SOURCE_ITEM in set(profile.Item) and SOURCE_ITEM not in set(mapping.Item_Nutrition_Map):
+        parent = mapping.loc[mapping.Item_Nutrition_Map.eq(FBS_PARENT)]
+        if len(parent) != 1:
+            raise ValueError('EAT mapping must identify the residual oilcrop food group')
+        mapping = pd.concat([mapping, parent.assign(Item_Nutrition_Map=SOURCE_ITEM)], ignore_index=True)
+    country = _pick_country_col(profile)
+    totals = base.groupby([profile[country], profile.Element], dropna=False).transform('sum', min_count=1).to_numpy()
+    column = 'EAT_LANCET_hisBase'
+    out = profile.copy()
+    previous = pd.to_numeric(out[column], errors='raise') if column in out else np.nan
+    out[column] = _build_eat_lancet_hisbase(out, base, totals,
+        country_col=country, eat_mapping=mapping, eat_profile=groups)
+    audit = out[[country, 'Item', 'Element']].copy()
+    audit['profile_column'] = column
+    audit['reference_year'] = int(base_year)
+    audit['historical_reference'] = base
+    audit['historical_reference_known'] = base.notna()
+    audit['previous_target'] = previous
+    audit['regenerated_target'] = out[column]
+    audit['difference'] = audit['regenerated_target'] - audit['previous_target']
+    audit['EAT_group'] = out.Item.map(mapping.set_index('Item_Nutrition_Map').EAT_group)
+    audit['policy'] = 'existing_EAT_group_shares_and_current_historical_food_mix'
+    return out, audit
 
 
 def main() -> None:
-    base_dir = Path(get_input_base()) / "Driver" / "Nutrition"
+    base_dir = Path(get_data_path('nutrition'))
     input_path = base_dir / "Nutrition_profile_recalculated_fromD0_food_demand.xlsx"
     eat_path = base_dir / "EAT_Lancet_energy_share.xlsx"
     if not input_path.exists():

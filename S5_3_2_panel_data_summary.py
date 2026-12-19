@@ -29,32 +29,10 @@ import pandas as pd
 
 from config_paths import get_results_base
 
-CONFIG = {
-    "panel_root_dir": "",  # empty -> <NZF_OUTPUT_DIR>/Panel_Yield_EF
-    "input_results_csv": "figure_panel_dataset_long.csv",
-    "input_detail_csv": "figure_panel_global_emissions_detail_long.csv",
-    "target_year": 2080,
-    "raw_results_csv": "figure_panel_dataset_long_rebuilt.csv",
-    "plot_ready_csv": "figure_panel_dataset_long_plot_ready.csv",
-    "detail_results_csv": "figure_panel_global_emissions_detail_long_rebuilt.csv",
-    "missing_audit_csv": "figure_panel_missing_points_audit.csv",
-    "summary_csv": "figure_panel_data_summary.csv",
-    "detail_chunksize": 50000,
-    "stream_detail_dedup": False,
-    "forest_area_change_pct_values": None,
-    "ruminant_kcal_share_cap_pct_values": None,
-    "yield_change_pct_values": None,
-    "emission_factor_change_pct_values": None,
-    "interpolation_neighbors_k": 4,
-    "interpolation_power": 2.0,
-    "allow_cross_panel_fallback": False,
-    "quality_gate_enabled": True,
-    "min_observed_fraction": 0.50,
-    "max_interpolated_fraction": 0.50,
-    "min_observed_points_per_panel": 25,
-    "min_observed_fraction_per_panel": 0.25,
-    "max_interpolated_fraction_per_panel": 0.75,
-}
+from config_paths import workflow_output
+from run_settings import code_root, workflow_config
+
+CONFIG = workflow_config("S5_3_2_panel_data_summary")
 
 
 SCENARIO_RE = re.compile(
@@ -116,7 +94,7 @@ def _ensure_dir(path: Path) -> None:
 
 
 def _project_root() -> Path:
-    return Path(__file__).resolve().parents[2]
+    return code_root()
 
 
 def _resolve_abs_path(raw_path: Path) -> Path:
@@ -143,7 +121,7 @@ def _resolve_panel_root_dir(raw_panel_root_dir: object = "") -> Path:
     text = str(raw_panel_root_dir or "").strip()
     if text:
         return _resolve_abs_path(Path(text))
-    return _default_output_base() / "Panel_Yield_EF"
+    return workflow_output("s53")
 
 
 def _sync_panel_root_environment(panel_root: Path) -> None:

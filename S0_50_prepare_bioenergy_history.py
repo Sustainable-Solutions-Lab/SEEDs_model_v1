@@ -2,6 +2,7 @@
 """Prepare FAOSTAT Bioenergy history and country carrier profiles."""
 
 from __future__ import annotations
+from config_paths import get_data_path
 
 import argparse
 from pathlib import Path
@@ -152,7 +153,7 @@ def main() -> None:
     paths = DataPaths()
     parser = argparse.ArgumentParser()
     parser.add_argument("--input", default=paths.bioenergy_faostat_csv)
-    parser.add_argument("--output-dir", default=str(Path(get_input_base()) / "Bioenergy"))
+    parser.add_argument("--output-dir", default=get_data_path('bioenergy'))
     parser.add_argument("--profile-year", type=int, default=None)
     args = parser.parse_args()
 

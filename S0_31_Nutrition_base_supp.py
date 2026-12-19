@@ -2,9 +2,9 @@ import pandas as pd
 
 # Read the original file.
 # Ensure the filename matches the local file.
-# df_profile = pd.read_excel("../../input/Driver/retired_unused_raw/Nutrition_profile.xlsx", sheet_name='select')
-df_profile = pd.read_csv("../../input/Driver/retired_unused_raw/Nutrition_profile_updated.csv")
-df_missing = pd.read_csv("../../input/Driver/retired_unused_raw/nutrition_missing_report.csv")
+# df_profile = pd.read_excel("input/Driver/retired_unused_raw/Nutrition_profile.xlsx", sheet_name='select')
+df_profile = pd.read_csv("input/Driver/retired_unused_raw/Nutrition_profile_updated.csv")
+df_missing = pd.read_csv("input/Driver/retired_unused_raw/nutrition_missing_report.csv")
 
 # 1. Build Area Code and Item Code mappings from existing data.
 area_mapping = df_profile[['M49_Country_Code', 'Area']].drop_duplicates('M49_Country_Code').set_index('M49_Country_Code')
@@ -61,5 +61,5 @@ for _, row in missing_entries.iterrows():
 df_new = pd.DataFrame(new_rows)
 df_final = pd.concat([df_profile, df_new], ignore_index=True)
 
-df_final.to_csv("../../input/Driver/retired_unused_raw/Nutrition_profile_updated2.csv", index=False)
-print("处理完成，文件已保存为 Nutrition_profile_updated2.csv")
+df_final.to_csv("input/Driver/retired_unused_raw/Nutrition_profile_updated2.csv", index=False)
+print("Processing complete; file saved as Nutrition_profile_updated2.csv")

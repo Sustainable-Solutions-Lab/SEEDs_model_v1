@@ -3,6 +3,7 @@
 Create a country mask exactly aligned with the LUH2 grid using the Shapefile ID1 field.
 Output NetCDF dimensions: (lat, lon); id1 is int32, with zero for ocean/no country.
 """
+from config_paths import get_data_path
 
 import os
 import tempfile
@@ -17,9 +18,9 @@ from shapely.geometry import base as shp_base
 from config_paths import get_luh2_data_base, get_src_base
 
 # Paths; adjust as needed.
-luh2_nc_path = Path(get_luh2_data_base()) / "LUH2_GCB2019_states.nc4"
-shp_path     = Path(get_src_base()) / "World_map" / "polygon" / "World_polygon.shp"
-out_nc       = Path(get_src_base()) / "mask_LUH2_025d.nc"
+luh2_nc_path = Path(get_data_path('luh2_gcb2019_states_nc4'))
+shp_path     = Path(get_data_path('world_polygon_shp'))
+out_nc       = Path(get_data_path('mask_luh2_025d_nc'))
 
 
 if os.environ.get("NZF_PROJ_LIB"):
@@ -66,7 +67,7 @@ def get_lat_lon(ds):
         for lo in ['longitude','lon','LON','Longitude']:
             if la in ds and lo in ds and ds[la].ndim == 2 and ds[lo].ndim == 2:
                 return _from_2D(ds, la, lo)
-    raise RuntimeError("未能解析 LUH2 的经纬度坐标（支持 1D/2D）。")
+    raise RuntimeError("Failed to parse LUH2 latitude/longitude coordinates (supports 1D/2D).")
 
 def geotransform_from_centers(lat, lon):
     dlon = float(np.min(np.abs(np.diff(lon))))
@@ -99,7 +100,7 @@ def main():
     # 2) Read the Shapefile, ensure ID1, and project to WGS84 using pyproj+shapely to avoid to_crs/VectorTranslate issues.
     gdf = gpd.read_file(shp_path)
     if 'ID1' not in gdf.columns:
-        raise KeyError("Shapefile 中未找到字段 'ID1'。")
+        raise KeyError("Field 'ID1' not found in shapefile.")
     gdf['ID1'] = gdf['ID1'].fillna(0).astype(np.int32)
 
     from pyproj import CRS, Transformer
@@ -115,7 +116,7 @@ def main():
                          -90-1e-6 <= miny <=  90+1e-6 and
                          -90-1e-6 <= maxy <=  90+1e-6)
         if not looks_lonlat:
-            raise ValueError("Shapefile 无 CRS 且坐标范围不像经纬度，无法假设为 WGS84。")
+            raise ValueError("Shapefile has no CRS and coordinate bounds do not resemble lon/lat; cannot assume WGS84.")
         gdf.set_crs(target_crs, inplace=True)
     else:
         src = CRS.from_user_input(gdf.crs)
@@ -140,7 +141,7 @@ def main():
                     )
                 )
                 if not looks_wgs84:
-                    raise RuntimeError("无法构建到 WGS84 的坐标转换，请检查 Shapefile 的坐标系定义。") from exc
+                    raise RuntimeError("Failed to build coordinate transformation to WGS84; check shapefile CRS definition.") from exc
         if needs_transform and tr is not None:
             def _trf(geom: shp_base.BaseGeometry):
                 if geom is None or geom.is_empty:
@@ -161,7 +162,7 @@ def main():
 
     vds = gdal.OpenEx(tmp_gpkg, gdal.OF_VECTOR)
     if vds is None:
-        raise RuntimeError(f"无法打开临时 GPKG：{tmp_gpkg}")
+        raise RuntimeError(f"Failed to open temporary GPKG: {tmp_gpkg}")
     vlyr = vds.GetLayer(0)
 
     # 4) Prepare an EPSG:4326 raster aligned with LUH2.

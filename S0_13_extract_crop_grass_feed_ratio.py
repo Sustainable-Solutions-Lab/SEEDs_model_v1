@@ -266,7 +266,7 @@ def build_schema_codebook() -> pd.DataFrame:
     rows = [
         ("Species_System","BOVD/BOVO/SGTD/SGTO"),
         ("Region","CIS/EAS/EUR/LAM/MNA/NAM/OCE/SAS/SEA/SSA/WRD"),
-        ("Subtype","LGA/LGH/LGT/MRA/MRH/MRT/Other/URBAN（S11还含ANY聚合）"),
+        ("Subtype","LGA/LGH/LGT/MRA/MRH/MRT/Other/URBAN (S11 also includes ANY aggregate)"),
         ("solCHO","soluble carbohydrates"),
         ("solCP","soluble crude protein"),
         ("Ash","ash"),
